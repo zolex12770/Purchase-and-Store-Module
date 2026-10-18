@@ -9,6 +9,18 @@
  * by the backend (domain/status.ts and the CHECK constraints) is listed here,
  * and status is never colour alone: each one also carries an icon and a
  * sentence-case label.
+ *
+ * The workflow statuses use the owner's own plain words, written as the owner wrote
+ * them (2026-10-18): "Waiting for Approval", "Partly Ordered", "Partly Received",
+ * "Partly Issued", "Completed" for every fully done state (fully ordered, fully
+ * received, fully issued; the requisition's store column ISSUED) and "Needs
+ * Attention" for a document sent back for correction (RETURNED), the reason in the
+ * badge's tooltip. Only the words changed: the codes, their tones and the rules that
+ * set them did not. The other attention-tone codes keep their own words, because each
+ * names the attention needed and the screens around them use the same words: On hold
+ * (QC: "QC on hold" on the GRN screens, "On Hold" on the QC page), Below reorder
+ * (stock), Mismatch / Not in sheet / Only in ERP (the sheet check), Partial / Warning
+ * / Conflict (sync jobs) and the Medium severity.
  */
 import {
   PencilLine, Clock3, CheckCircle2, XCircle, Undo2, Ban, Lock, Send, CircleDashed,
@@ -48,29 +60,30 @@ const m = (tone: Tone, label: string, icon: LucideIcon, extra: Partial<StatusMet
 const STATUS: Record<string, StatusMeta> = {
   /* Documents: indent, PO, requisition, GRN (backend domain/status.ts) */
   DRAFT: m('neutral', 'Draft', PencilLine),
-  PENDING_APPROVAL: m('pending', 'Pending approval', Clock3),
+  PENDING_APPROVAL: m('pending', 'Waiting for Approval', Clock3),
   APPROVED: m('success', 'Approved', CheckCircle2),
   REJECTED: m('danger', 'Rejected', XCircle),
-  RETURNED: m('attention', 'Returned for correction', Undo2),
+  RETURNED: m('attention', 'Needs Attention', Undo2, { description: 'Returned for correction' }),
   CANCELLED: m('void', 'Cancelled', Ban, { strike: true }),
   CLOSED: m('closed', 'Closed', Lock),
   OPEN: m('info', 'Open', Send, { description: 'Issued to the supplier, awaiting receipt' }),
-  PARTIALLY_RECEIVED: m('progress', 'Partially received', CircleDashed),
+  PARTIALLY_RECEIVED: m('progress', 'Partly Received', CircleDashed),
   COMPLETED: m('success', 'Completed', CheckCheck),
   SHORT_CLOSED: m('closed', 'Short-closed', LockKeyhole, { attention: true, description: 'Closed with quantity still unreceived' }),
   POSTED: m('success', 'Posted', Stamp),
-  PARTIALLY_ISSUED: m('progress', 'Partially issued', CircleDashed),
-  FULLY_ISSUED: m('success', 'Fully issued', PackageCheck),
+  PARTIALLY_ISSUED: m('progress', 'Partly Issued', CircleDashed),
+  FULLY_ISSUED: m('success', 'Completed', PackageCheck, { description: 'Every line fully issued' }),
 
   /* Line and derived states */
   AWAITING_RECEIPT: m('info', 'Awaiting receipt', Hourglass),
-  FULLY_ORDERED: m('success', 'Fully ordered', CheckCheck),
-  PARTIALLY_ORDERED: m('progress', 'Partially ordered', CircleDashed),
+  FULLY_ORDERED: m('success', 'Completed', CheckCheck, { description: 'Fully ordered' }),
+  PARTIALLY_ORDERED: m('progress', 'Partly Ordered', CircleDashed),
   NOT_ORDERED: m('neutral', 'Not ordered', Circle),
 
-  /* HOD and Store bare statuses (requisition table) */
+  /* HOD and Store bare statuses (requisition table). PENDING is both "waiting for the
+     HOD" and "waiting for the store", so it keeps its one neutral word. */
   PENDING: m('pending', 'Pending', Clock3),
-  ISSUED: m('success', 'Issued', PackageCheck),
+  ISSUED: m('success', 'Completed', PackageCheck, { description: 'Everything asked for has been issued' }),
 
   /* Store issues, direct issues and count adjustments */
   REVERSED: m('void', 'Reversed', RotateCcw, { strike: true, description: 'Undone by a reversal entry; kept on record' }),

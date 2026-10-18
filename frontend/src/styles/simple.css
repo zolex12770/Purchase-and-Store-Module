@@ -73,8 +73,10 @@
   font-size: var(--fs-13); font-weight: var(--fw-semibold); color: var(--text-link);
 }
 
-/* Step 1, Step 2, Step 3. */
-.step-bar { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; margin-bottom: var(--space-4); }
+/* 1. Select Items -> 2. Check Quantity -> 3. Confirm -> 4. Print/View (StepBar). */
+.step-bar { margin-bottom: var(--space-4); }
+.step-bar-list { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; list-style: none; margin: 0; padding: 0; }
+.step-bar-step { display: inline-flex; align-items: center; gap: var(--space-2); }
 .step-bar-item {
   display: inline-flex; align-items: center; gap: var(--space-2); height: 32px; padding: 0 var(--space-3) 0 var(--space-1);
   border-radius: var(--radius-full); border: 1px solid var(--border);
@@ -82,14 +84,25 @@
   font-size: var(--fs-13); font-weight: var(--fw-semibold);
 }
 .step-bar-item .step-no {
-  display: grid; place-items: center; width: 24px; height: 24px; border-radius: 50%;
+  display: grid; place-items: center; flex: 0 0 auto; width: 24px; height: 24px; border-radius: 50%;
   background: var(--surface-sunken); color: var(--text-2); font-size: var(--fs-12); font-weight: var(--fw-semibold);
 }
 .step-bar-item.is-current { border-color: var(--accent-border); background: var(--accent-subtle); color: var(--accent-text); }
 .step-bar-item.is-current .step-no { background: var(--accent); color: #ffffff; }
 .step-bar-item.is-done { color: var(--tone-success-fg); border-color: var(--tone-success-border); background: var(--tone-success-bg); }
 .step-bar-item.is-done .step-no { background: var(--tone-success-solid); color: #ffffff; }
-.step-bar-sep { color: var(--text-4); }
+.step-bar-sep { color: var(--text-4); flex: 0 0 auto; }
+/* A phone: one row of numbered columns, the name under its number. */
+@media (max-width: 640px) {
+  .step-bar-list { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-1); align-items: stretch; }
+  .step-bar-step { display: flex; }
+  .step-bar-sep, .step-bar-item .step-done { display: none; }
+  .step-bar-item {
+    flex: 1 1 auto; flex-direction: column; justify-content: flex-start; gap: 4px;
+    height: auto; min-height: 60px; padding: 6px 4px; border-radius: var(--radius-md);
+    text-align: center; font-size: var(--fs-12); line-height: 1.25; overflow-wrap: anywhere;
+  }
+}
 
 /* Pick-list grouped by document (an indent and its items, a PO and its items). */
 .pick-wrap { max-height: 60vh; overflow: auto; border-top: 1px solid var(--border-subtle); }

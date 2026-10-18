@@ -97,7 +97,7 @@ describe('relativeTime', () => {
 
 describe('status helpers', () => {
   it('give the same words and tone as the status map', () => {
-    expect(statusLabel('PARTIALLY_RECEIVED')).toBe('Partially received');
+    expect(statusLabel('PARTIALLY_RECEIVED')).toBe('Partly Received');
     expect(statusTone('SHORT_CLOSED')).toBe('closed');
     expect(statusLabel('SOMETHING_NEW')).toBe('Something new');
   });

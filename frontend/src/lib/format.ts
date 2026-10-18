@@ -213,7 +213,7 @@ export const STATUS_TONE: Record<string, Tone> = Object.fromEntries(
   KNOWN_STATUSES.map((s) => [s, statusMeta(s).tone]),
 );
 
-/** `PENDING_APPROVAL` → `Pending approval`; the same words StatusBadge shows. */
+/** `PENDING_APPROVAL` → `Waiting for Approval`; the same words StatusBadge shows. */
 export function statusLabel(status: string | null | undefined): string {
   return statusMeta(status).label;
 }

@@ -30,9 +30,35 @@ describe('statusMeta', () => {
   });
 
   it('reads values the way the screens send them: any case, spaces or hyphens', () => {
-    expect(statusMeta('pending approval').label).toBe('Pending approval');
+    expect(statusMeta('pending approval').label).toBe('Waiting for Approval');
     expect(statusMeta('Partially-Received').tone).toBe('progress');
     expect(statusMeta('  posted ').label).toBe('Posted');
+  });
+
+  // W0 (2026-10-18): the owner's plain words for the workflow statuses. Only the words
+  // changed; the codes and their tones are as they were.
+  it('says the workflow statuses in the owner\'s words', () => {
+    const shown = (code: string) => ({ label: statusMeta(code).label, tone: statusMeta(code).tone });
+    expect(shown('PENDING_APPROVAL')).toEqual({ label: 'Waiting for Approval', tone: 'pending' });
+    expect(shown('PARTIALLY_ORDERED')).toEqual({ label: 'Partly Ordered', tone: 'progress' });
+    expect(shown('PARTIALLY_RECEIVED')).toEqual({ label: 'Partly Received', tone: 'progress' });
+    expect(shown('PARTIALLY_ISSUED')).toEqual({ label: 'Partly Issued', tone: 'progress' });
+    for (const done of ['COMPLETED', 'FULLY_ORDERED', 'FULLY_ISSUED', 'ISSUED']) {
+      expect(shown(done), done).toEqual({ label: 'Completed', tone: 'success' });
+    }
+    expect(shown('RETURNED')).toEqual({ label: 'Needs Attention', tone: 'attention' });
+    // The reason stays one hover away.
+    expect(statusMeta('RETURNED').description).toBe('Returned for correction');
+    expect(statusMeta('FULLY_ORDERED').description).toBe('Fully ordered');
+  });
+
+  it('keeps the words that name what needs attention, and the shared PENDING', () => {
+    expect(statusMeta('ON_HOLD').label).toBe('On hold');
+    expect(statusMeta('BELOW_REORDER').label).toBe('Below reorder');
+    expect(statusMeta('MISMATCH').label).toBe('Mismatch');
+    expect(statusMeta('MEDIUM').label).toBe('Medium');
+    // PENDING is both the HOD's and the store's column: it cannot say whose wait it is.
+    expect(statusMeta('PENDING').label).toBe('Pending');
   });
 
   it('renders an unknown status neutral with its own words, never blank', () => {

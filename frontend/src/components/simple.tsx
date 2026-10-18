@@ -105,22 +105,48 @@ export function ChoiceCards({ choices, onChoose }: { choices: Choice[]; onChoose
 
 /* ── Step bar ────────────────────────────────────────────────────────────── */
 
-export function StepBar({ steps, current }: { steps: string[]; current: number }) {
+/** The owner's four steps for every pick-and-save flow: Indent → PO, PO → GRN, Requisition → Issue. */
+export const WORKFLOW_STEPS = ['Select Items', 'Check Quantity', 'Confirm', 'Print/View'] as const;
+
+/**
+ * Numbered steps with the current one marked: 1. Select Items → 2. Check Quantity →
+ * 3. Confirm → 4. Print/View.
+ *
+ *   <StepBar current={1} />                                   the owner's four steps
+ *   <StepBar steps={['Fill PO details', 'Check and save']} current={0} />   a screen's own words
+ *
+ * `current` is the 0-based step the user is on; steps before it show as done, and
+ * `current = steps.length` shows every step done. Every step keeps its number (a done
+ * one is green with a tick), so the user can say "I am on step 2".
+ *
+ * An ordered list in a navigation landmark named by `label`: a screen reader hears
+ * the position ("2 of 4"), "current step" on the current one and "done" on the ones
+ * before it. Below 640 px the steps share one row as numbered columns, the name under
+ * its number, rather than wrapping into rows of pills with arrows at line starts.
+ */
+export function StepBar({
+  steps = WORKFLOW_STEPS, current, label = 'Steps',
+}: { steps?: readonly string[]; current: number; label?: string }) {
   return (
-    <div className="step-bar" aria-label="Steps">
-      {steps.map((label, i) => {
-        const state = i < current ? 'is-done' : i === current ? 'is-current' : '';
-        return (
-          <span key={label} className="row" style={{ gap: 'var(--sp-2)' }}>
-            {i > 0 && <ArrowRight size={14} className="step-bar-sep" aria-hidden />}
-            <span className={`step-bar-item ${state}`} aria-current={i === current ? 'step' : undefined}>
-              <span className="step-no">{i < current ? <Check size={14} /> : i + 1}</span>
-              {label}
-            </span>
-          </span>
-        );
-      })}
-    </div>
+    <nav className="step-bar" aria-label={label}>
+      <ol className="step-bar-list">
+        {steps.map((name, i) => {
+          const done = i < current;
+          const state = done ? 'is-done' : i === current ? 'is-current' : '';
+          return (
+            <li key={i} className="step-bar-step" aria-current={i === current ? 'step' : undefined}>
+              {i > 0 && <ArrowRight size={14} className="step-bar-sep" aria-hidden />}
+              <span className={`step-bar-item ${state}`}>
+                <span className="step-no">{i + 1}</span>
+                <span className="step-name">{name}</span>
+                {done && <Check size={14} className="step-done" aria-hidden />}
+                {done && <span className="sr-only"> (done)</span>}
+              </span>
+            </li>
+          );
+        })}
+      </ol>
+    </nav>
   );
 }
 
@@ -159,7 +185,7 @@ export function SelectionBar({
 /** A status word is only useful to the reader if it is one they would say. */
 export function receiptStatusLabel(lineStatus: string): string {
   if (lineStatus === 'AWAITING_RECEIPT') return 'Nothing received yet';
-  if (lineStatus === 'PARTIALLY_RECEIVED') return 'Part received';
+  if (lineStatus === 'PARTIALLY_RECEIVED') return 'Partly Received'; // the owner's word, as in lib/status.ts
   if (lineStatus === 'COMPLETED') return 'Fully received';
   if (lineStatus === 'CLOSED') return 'Closed';
   return lineStatus.replace(/_/g, ' ').toLowerCase();

@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   groupRows, groupState, toggleOne, toggleGroup, documentCount, lockedSupplier,
+  countWords, selectionCountText, selectionText, selectAll, clearSelection, skippedText,
 } from './pickSelection';
 import { consolidateEligibleLines, type EligibleIndentLine } from './consolidateIndentLines';
 
@@ -138,5 +139,96 @@ describe('selection feeds PO consolidation', () => {
     const c = lines.find((l) => l.itemId === 300)!;
     expect(c.poQty).toBe('20');
     expect(c.sources.map((s) => s.indentId)).toEqual([2]);
+  });
+});
+
+/* W0 (2026-10-18): the owner's selection count, and Select All / Clear Selection over the listed documents. */
+
+describe('the selection count, in the owner\'s words', () => {
+  it('counts with the right singular and plural', () => {
+    expect(countWords(1, 'PO')).toBe('1 PO');
+    expect(countWords(3, 'PO')).toBe('3 POs');
+    expect(countWords(1, 'item')).toBe('1 item');
+    expect(countWords(0, 'item')).toBe('0 items');
+    expect(countWords(2, { one: 'Requisition', many: 'Requisitions' })).toBe('2 Requisitions');
+    expect(countWords(2, { one: 'box', many: 'boxes' })).toBe('2 boxes');
+  });
+
+  it('says "3 Indents selected, 7 items selected", "1 PO selected, 1 item selected" and "Nothing selected yet"', () => {
+    expect(selectionCountText(7, { count: 3, noun: 'Indent' })).toBe('3 Indents selected, 7 items selected');
+    expect(selectionCountText(1, { count: 1, noun: 'PO' })).toBe('1 PO selected, 1 item selected');
+    expect(selectionCountText(5, { count: 2, noun: 'PO' })).toBe('2 POs selected, 5 items selected');
+    expect(selectionCountText(0, { count: 0, noun: 'Indent' })).toBe('Nothing selected yet');
+    // Lines of one document (the requisition issue): the items alone.
+    expect(selectionCountText(1)).toBe('1 item selected');
+    expect(selectionCountText(4)).toBe('4 items selected');
+    expect(selectionCountText(0)).toBe('Nothing selected yet');
+  });
+
+  it('counts the ticked lines and the documents they come from', () => {
+    let picked = toggleGroup(new Map<number, Line>(), doc10, idOf);
+    picked = toggleOne(picked, rows[3]!, idOf);
+    expect(selectionText(picked, docOf, 'Indent')).toBe('2 Indents selected, 4 items selected');
+    expect(selectionText(new Map<number, Line>(), docOf, 'PO')).toBe('Nothing selected yet');
+  });
+});
+
+describe('Select All and Clear Selection over the listed documents', () => {
+  const groups = groupRows(rows, docOf);
+
+  it('ticks every line of every listed document', () => {
+    const { picked, added, skipped } = selectAll(new Map<number, Line>(), groups, idOf);
+    expect([...picked.keys()].sort()).toEqual([1, 2, 3, 4, 5]);
+    expect(added).toBe(5);
+    expect(skipped).toEqual([]);
+    for (const g of groups) expect(groupState(picked, g.rows, idOf)).toBe('all');
+  });
+
+  it('keeps what was ticked, and leaves documents that are not listed alone', () => {
+    const outside = L(99, 77);
+    const before = new Map<number, Line>([[outside.id, outside], [2, rows[1]!]]);
+    const { picked, added } = selectAll(before, [groups[0]!], idOf);
+    expect([...picked.keys()].sort((a, b) => a - b)).toEqual([1, 2, 3, 99]);
+    expect(added).toBe(2);
+    expect(before.size).toBe(2); // never mutated
+  });
+
+  it('leaves the lines that cannot be picked unticked, and says why', () => {
+    const whyNot = (l: Line) => (l.id === 5 ? 'Nothing left to order' : null);
+    const { picked, skipped } = selectAll(new Map<number, Line>(), groups, idOf, whyNot);
+    expect([...picked.keys()].sort()).toEqual([1, 2, 3, 4]);
+    expect(skipped).toEqual([{ row: rows[4], reason: 'Nothing left to order' }]);
+    expect(skippedText(skipped)).toBe('1 item was not selected: Nothing left to order (1).');
+  });
+
+  it('applies a rule that depends on the selection as it grows: the first supplier ticked decides', () => {
+    // Two POs of supplier 1 and one of supplier 2, listed supplier 2 first.
+    const mixed = [L(11, 30, 2), L(12, 30, 2), L(13, 40, 1), L(14, 50, 1)];
+    const supplierOf = (l: Line) => l.supplier;
+    const oneSupplier = (l: Line, soFar: ReadonlyMap<number, Line>) => {
+      const locked = lockedSupplier(soFar, supplierOf);
+      return locked !== null && supplierOf(l) !== locked ? 'Another supplier' : null;
+    };
+    const fresh = selectAll(new Map<number, Line>(), groupRows(mixed, docOf), idOf, oneSupplier);
+    expect([...fresh.picked.keys()]).toEqual([11, 12]);
+    expect(fresh.skipped.map((s) => s.row.id)).toEqual([13, 14]);
+    expect(skippedText(fresh.skipped)).toBe('2 items were not selected: Another supplier (2).');
+
+    // A line of supplier 1 already ticked: supplier 1 decides.
+    const already = new Map<number, Line>([[13, mixed[2]!]]);
+    const kept = selectAll(already, groupRows(mixed, docOf), idOf, oneSupplier);
+    expect([...kept.picked.keys()].sort()).toEqual([13, 14]);
+    expect(kept.skipped.map((s) => s.reason)).toEqual(['Another supplier', 'Another supplier']);
+  });
+
+  it('a second Select All adds nothing; Clear Selection empties it', () => {
+    const first = selectAll(new Map<number, Line>(), groups, idOf);
+    const again = selectAll(first.picked, groups, idOf);
+    expect(again.added).toBe(0);
+    expect(again.picked.size).toBe(5);
+    const cleared = clearSelection<Line>();
+    expect(cleared.size).toBe(0);
+    expect(selectionText(cleared, docOf, 'PO')).toBe('Nothing selected yet');
+    expect(skippedText([])).toBe('');
   });
 });
