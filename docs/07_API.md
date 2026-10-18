@@ -60,6 +60,35 @@ Responses carry pagination in `meta`:
 `sortBy` is resolved against a **server-controlled allow-list** — a sort column can
 never be parameterised in SQL, so this is the only safe way to build `ORDER BY`.
 
+### Idempotency-Key: one save per submission (migration 035)
+
+A create or post that carries the header `Idempotency-Key: <uuid>` runs **once per key
+and user**. The client makes one key per form submission and sends the same key on every
+retry of it (a time-out, a lost answer, a reload and the same entry again); the frontend
+does this through `lib/submission.ts` (`useSubmitOnce`). Without the header a route
+behaves exactly as before.
+
+| The request | The answer |
+|---|---|
+| first one with the key | runs; a 2xx JSON answer is kept for 24 hours |
+| the same key, method, URL and body again | the kept answer (same status and body), header `Idempotent-Replay: true`; nothing runs |
+| the same key while the first is still running | waits for the first (up to 45 s), then its answer; `409 CONFLICT`, `details.idempotency = "IN_PROGRESS"` if still running |
+| the same key with another body or URL | `422 VALIDATION_ERROR`, `details.idempotency = "KEY_REUSED"`; nothing runs |
+| the first was refused or failed before saving anything | nothing was kept: the retry runs normally |
+| the first saved and then failed, or the server stopped while it ran | `409 CONFLICT`, `details.idempotency = "UNCERTAIN"` on every retry: never run again |
+| another user's key | independent: keys belong to one user |
+
+A key is 8 to 128 letters, digits, `-` or `_` (a UUID); anything else is `422`. Answers
+older than 24 hours are deleted by the 10-minute maintenance check. Routes that take the
+header: `POST /indents`, `POST /purchase-orders` and `/:id/issue|cancel|short-close`,
+`POST /grn`, `PUT /grn/:id`, `POST /grn/:id/post|cancel`, `POST /requisitions`,
+`POST /requisitions/:id/issue`, `POST /requisitions/:id/issues/:issueId/reverse`,
+`POST /inventory/direct-issues` and `/:id/cancel`, `POST /inventory/adjustments` and
+`/:id/reverse`, `POST /inventory/categories/:category/transactions`,
+`POST /inventory/transactions/:id/reverse`, `POST /inventory/auto-indents/:id/convert`,
+`POST /qc/inspections/:id/decide`. A route opts in with `idempotent()`
+(`backend/src/core/idempotency.ts`), after its permission check and before `validateBody`.
+
 ---
 
 ## 2. Authentication — `/auth`

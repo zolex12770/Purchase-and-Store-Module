@@ -6,6 +6,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 
 ---
 
+## [Unreleased] — W0, 18 October 2026: one save per submission, shared screen pieces
+
+### Added
+
+- **Idempotency keys (migration 035, `backend/src/core/idempotency.ts`).** A create or
+  post sent with `Idempotency-Key` runs once per key and user; a repeat gets the first
+  answer (`Idempotent-Replay: true`), the same key with other details is refused 422, a
+  repeat while the first runs waits for it. Opted in on every PO, GRN, indent,
+  requisition, issue, stock count, ERP movement, reversal and QC-decision route; no
+  header, no change. Answers are kept 24 hours (the maintenance check purges them).
+- **`useSubmitOnce` (`frontend/src/lib/submission.ts`).** A double-click guard plus one
+  key per submission that survives retries and a reload; wired into Direct Issue, the
+  stock count, the ERP movement, their reversals and the auto-indent convert.
+- **Shared screen pieces for the PO, GRN and requisition screens:** the numbered
+  `StepBar` (owner's steps 1. Select Items → 2. Check Quantity → 3. Confirm →
+  4. Print/View, `aria-current`, one row of columns on a phone), the selection count
+  in the owner's words and Select All / Clear Selection helpers (`lib/pickSelection.ts`),
+  and the owner's status words in `lib/status.ts` (Waiting for Approval, Partly
+  Ordered / Received / Issued, Completed, Needs Attention; codes unchanged).
+
+---
+
 ## [1.1.0] — 25 August 2026
 
 Production hardening: complete UI transformation, data purification tooling,
