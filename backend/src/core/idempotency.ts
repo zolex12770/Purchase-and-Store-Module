@@ -26,7 +26,7 @@
  *   first request with a key          runs; a 2xx JSON answer is kept for 24 hours
  *   the same key and the same request the kept answer, with Idempotent-Replay: true;
  *                                     nothing runs, nothing is written
- *   the same key while the first runs waits for the first (up to WAIT_MS), then the
+ *   the same key while the first runs waits for the first (up to 45 s), then the
  *                                     kept answer; 409 if it is still running then
  *   the same key, another body or URL 422, nothing runs
  *   the first failed and saved nothing (a refusal, a crash before any commit):
@@ -53,11 +53,12 @@ export const REPLAY_HEADER = 'Idempotent-Replay';
 /** A UUID, or any token of 8 to 128 letters, digits, '-' and '_'. */
 const KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/;
 
-/** How long a repeat waits for the first request. Below the client's 90 s limit, so
-    the repeat itself still gets an answer. */
-const WAIT_MS = 45_000;
-/** How often a repeat looks again when the first runs in another process (DB_DRIVER=pg). */
-const POLL_MS = 250;
+/**
+ * waitMs: how long a repeat waits for the first request; below the client's 90 s limit,
+ * so the repeat itself still gets an answer. pollMs: how often it looks again when the
+ * first runs in another process (DB_DRIVER=pg). An object so the tests can shorten the wait.
+ */
+export const idempotencyTiming = { waitMs: 45_000, pollMs: 250 };
 /** How long an answer is kept. */
 export const IDEMPOTENCY_RETENTION_HOURS = 24;
 
@@ -143,7 +144,7 @@ async function waitFor(promise: Promise<void> | undefined, ms: number): Promise<
 async function claim(
   userId: number, key: string, fp: Fingerprint,
 ): Promise<{ kind: 'claimed'; id: string } | { kind: 'replay'; row: KeyRow }> {
-  const deadline = Date.now() + WAIT_MS;
+  const deadline = Date.now() + idempotencyTiming.waitMs;
   for (;;) {
     const inserted = await queryOne<{ id: string }>(
       `INSERT INTO idempotency_keys (user_id, idempotency_key, method, route_path, body_hash)
@@ -172,7 +173,7 @@ async function claim(
     if (!first && new Date(row.created_at).getTime() < PROCESS_STARTED_AT) throw uncertain();
     const left = deadline - Date.now();
     if (left <= 0) throw stillRunning();
-    await waitFor(first, first ? left : Math.min(POLL_MS, left));
+    await waitFor(first, first ? left : Math.min(idempotencyTiming.pollMs, left));
   }
 }
 

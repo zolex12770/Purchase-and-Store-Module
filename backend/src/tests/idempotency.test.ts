@@ -13,7 +13,8 @@
  *      GRN without an invoice number, GRN post, GRN saved with post, requisition issue,
  *      the reversals that return stock);
  *   2. the same key with another body or URL: 422 in plain words, nothing runs;
- *   3. two identical requests at once: one document, both get its answer;
+ *   3. two identical requests at once: one document, both get its answer (the repeat
+ *      waits for the first; past the wait it is refused 409 and gets the answer later);
  *   4. the same key from two users: independent;
  *   5. no header: today's behaviour, duplicate and all;
  *   6. a first attempt refused without saving leaves nothing, so its retry runs; one
@@ -466,6 +467,9 @@ describe('a first attempt that failed', () => {
     let probe: Express;
     let failAfterCommit = false;
     let failBeforeCommit = false;
+    /** Holds the slow route before it saves, until the test lets it go. */
+    let release: () => void = () => undefined;
+    let gate: Promise<void> = Promise.resolve();
 
     beforeAll(async () => {
       const { idempotent } = await import('../core/idempotency.js');
@@ -480,6 +484,11 @@ describe('a first attempt that failed', () => {
         if (failBeforeCommit) throw new Error('crash before the commit');
         await withTransaction(async (tx) => { await tx.query('INSERT INTO idem_probe (note) VALUES ($1)', [String(req.body.note)]); });
         if (failAfterCommit) throw new Error('crash after the commit');
+        sendCreated(res, { saved: req.body.note });
+      }));
+      probe.post('/slow', idempotent(), asyncHandler(async (req, res) => {
+        await gate;
+        await withTransaction(async (tx) => { await tx.query('INSERT INTO idem_probe (note) VALUES ($1)', [String(req.body.note)]); });
         sendCreated(res, { saved: req.body.note });
       }));
       probe.use((err: Error & { status?: number; details?: unknown; code?: string }, _req: Request, res: Response, _next: NextFunction) => {
@@ -515,6 +524,42 @@ describe('a first attempt that failed', () => {
       const retry = await request(probe).post('/probe').set(KEY, key).send({ note: 'before' });
       expect(retry.status).toBe(201);
       expect(await probeRows('before')).toBe(1);
+    });
+
+    // The choice the brief left open: a repeat while the first still runs WAITS for it (the
+    // twins above get the first answer), and is refused 409 only past the wait (45 s; shortened here).
+    it('still running past the wait: the repeat is refused 409 in plain words, and gets the answer once it is saved', async () => {
+      const { idempotencyTiming } = await import('../core/idempotency.js');
+      const savedWait = idempotencyTiming.waitMs;
+      idempotencyTiming.waitMs = 400;
+      gate = new Promise<void>((resolve) => { release = resolve; });
+      try {
+        const key = newKey();
+        const first = request(probe).post('/slow').set(KEY, key).send({ note: 'slow' }).then((r) => r);
+        // The first has claimed the key and is held before it saves.
+        for (let i = 0; i < 100 && (await keyRow(adminUserId, key)).length === 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+        expect(await keyRow(adminUserId, key)).toEqual([{ state: 'IN_PROGRESS' }]);
+
+        const started = Date.now();
+        const repeat = await request(probe).post('/slow').set(KEY, key).send({ note: 'slow' });
+        expect(repeat.status).toBe(409);
+        expect(repeat.body.error.details).toEqual({ idempotency: 'IN_PROGRESS' });
+        expect(repeat.body.error.message).toBe(
+          'Your earlier attempt is still being saved. Wait a minute, then open the list to check it before trying again.',
+        );
+        expect(Date.now() - started).toBeGreaterThanOrEqual(350);
+        expect(await probeRows('slow')).toBe(0);
+
+        release();
+        expect((await first).status).toBe(201);
+        const later = await request(probe).post('/slow').set(KEY, key).send({ note: 'slow' });
+        expect(later.status).toBe(201);
+        expect(later.headers['idempotent-replay']).toBe('true');
+        expect(await probeRows('slow')).toBe(1);
+      } finally {
+        release();
+        idempotencyTiming.waitMs = savedWait;
+      }
     });
 
     it('cut off by a server restart (a claim older than this process, still running): refused 409', async () => {
