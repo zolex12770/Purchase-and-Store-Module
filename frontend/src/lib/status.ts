@@ -81,7 +81,8 @@ const STATUS: Record<string, StatusMeta> = {
   NOT_ORDERED: m('neutral', 'Not ordered', Circle),
 
   /* HOD and Store bare statuses (requisition table). PENDING is both "waiting for the
-     HOD" and "waiting for the store", so it keeps its one neutral word. */
+     HOD" and "waiting for the store", so it keeps its one word here; the HOD column
+     says "Waiting for Approval" through hodStatusLabel() below. */
   PENDING: m('pending', 'Pending', Clock3),
   ISSUED: m('success', 'Completed', PackageCheck, { description: 'Everything asked for has been issued' }),
 
@@ -167,6 +168,19 @@ export function statusMeta(status: string | null | undefined): StatusMeta {
 
 /** Every status key this map knows (for tests and the status legend). */
 export const KNOWN_STATUSES: readonly string[] = Object.keys(STATUS);
+
+/**
+ * The requisition's HOD column in the owner's words. Its PENDING (the requisition is
+ * waiting for its HOD: draft, submitted or returned, backend migration 015) is the same
+ * bare code as the store column's PENDING (waiting to be issued), so the map above can
+ * only call both "Pending". Pass this as the badge's label on the HOD column:
+ *
+ *   <StatusBadge status={r.hod_status} label={hodStatusLabel(r.hod_status)} />
+ */
+export function hodStatusLabel(status: string | null | undefined): string {
+  const key = (status ?? '').trim().toUpperCase();
+  return key === 'PENDING' ? 'Waiting for Approval' : statusMeta(status).label;
+}
 
 /**
  * The stock status to SHOW for an item. The backend classifies by reorder

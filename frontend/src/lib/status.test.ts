@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   KNOWN_STATUSES, statusMeta, stockStatusKey, movementMeta, categoryIdentity, severityTone, sentenceCase,
-  LEDGER_TXN_TYPES,
+  LEDGER_TXN_TYPES, hodStatusLabel,
 } from './status';
 
 const TONES = ['neutral', 'pending', 'attention', 'info', 'progress', 'success', 'danger', 'closed', 'void', 'warning'];
@@ -50,6 +50,15 @@ describe('statusMeta', () => {
     // The reason stays one hover away.
     expect(statusMeta('RETURNED').description).toBe('Returned for correction');
     expect(statusMeta('FULLY_ORDERED').description).toBe('Fully ordered');
+  });
+
+  it("gives the requisition's HOD column its own words for the PENDING it shares with the store column", () => {
+    expect(hodStatusLabel('PENDING')).toBe('Waiting for Approval');
+    expect(hodStatusLabel('APPROVED')).toBe('Approved');
+    expect(hodStatusLabel('REJECTED')).toBe('Rejected');
+    expect(hodStatusLabel(null)).toBe('—');
+    // The badge keeps the code's tone: the same amber as PENDING_APPROVAL.
+    expect(statusMeta('PENDING').tone).toBe(statusMeta('PENDING_APPROVAL').tone);
   });
 
   it('keeps the words that name what needs attention, and the shared PENDING', () => {
