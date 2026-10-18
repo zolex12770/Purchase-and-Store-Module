@@ -19,6 +19,7 @@ import {
 import { NotFoundError, ValidationError, BusinessRuleError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { actorFrom, auditIn } from '../../core/audit.js';
+import { idempotent } from '../../core/idempotency.js';
 import { inwardGrnLine, type GrnLineForStock } from '../../domain/stock.js';
 import { toQty, dec } from '../../domain/money.js';
 import { toDateOnly } from '../../domain/numbering.js';
@@ -236,6 +237,7 @@ const decisionSchema = z.object({
 router.post(
   '/inspections/:id/decide',
   requireAnyPermission('qc.inspect', 'qc.approve'),
+  idempotent(),
   validateBody(decisionSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);

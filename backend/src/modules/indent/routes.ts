@@ -16,6 +16,7 @@ import {
 import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission, hasPermission } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
+import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
 import {
   assertIndentTransition, assertIndentEditable, assertNotAlready, type IndentStatus,
@@ -431,6 +432,7 @@ async function resolveLineItems(tx: Parameters<typeof txQuery>[0], lines: Indent
 router.post(
   '/',
   requirePermission('indent.create'),
+  idempotent(),
   validateBody(indentSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as IndentBody;

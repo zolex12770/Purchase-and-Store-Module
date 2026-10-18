@@ -8,12 +8,14 @@
  * The same check keeps the planner statistics current, which the embedded engine
  * never does on its own (db/statistics.ts, C01): each tick analyses the tables that
  * changed by more than autovacuum's rule allows, and the tick that took an automatic
- * backup analyses every table.
+ * backup analyses every table. Each tick also deletes the idempotency answers older
+ * than 24 hours (core/idempotency.ts, migration 035).
  */
 import { query, queryOne } from '../../db/index.js';
 import { logger } from '../../core/logger.js';
 import { analyseEveryTable, analyseStaleTables, type AnalyseOutcome } from '../../db/statistics.js';
 import { createBackup, applyRetention, isBackupRunning } from './backup-service.js';
+import { purgeExpiredIdempotencyKeys } from '../../core/idempotency.js';
 
 const CHECK_MS = 10 * 60 * 1000;
 const FIRST_CHECK_MS = 2 * 60 * 1000;
@@ -61,8 +63,11 @@ export async function runScheduledBackupIfDue(): Promise<'TAKEN' | 'NOT_DUE' | '
   return 'TAKEN';
 }
 
-/** One check: the backup when it is due, then the planner statistics. Exported for the tests. */
-export async function runScheduledMaintenance(): Promise<{ backup: 'TAKEN' | 'NOT_DUE' | 'SKIPPED' | 'FAILED'; statistics: AnalyseOutcome }> {
+/** One check: the backup when it is due, then the planner statistics, then the expired
+    idempotency answers. Exported for the tests. */
+export async function runScheduledMaintenance(): Promise<{
+  backup: 'TAKEN' | 'NOT_DUE' | 'SKIPPED' | 'FAILED'; statistics: AnalyseOutcome; idempotencyKeysPurged: number | null;
+}> {
   let backup: 'TAKEN' | 'NOT_DUE' | 'SKIPPED' | 'FAILED';
   try {
     backup = await runScheduledBackupIfDue();
@@ -77,7 +82,14 @@ export async function runScheduledMaintenance(): Promise<{ backup: 'TAKEN' | 'NO
   const statistics = backup === 'TAKEN'
     ? await analyseEveryTable('after the automatic backup')
     : await analyseStaleTables('periodic check');
-  return { backup, statistics };
+  // A kept answer is for the retries of one form submission; after 24 hours it only takes room.
+  let idempotencyKeysPurged: number | null = null;
+  try {
+    idempotencyKeysPurged = await purgeExpiredIdempotencyKeys();
+  } catch (err) {
+    logger.warn('Expired idempotency keys were not purged — will retry', { error: err instanceof Error ? err.message : String(err) });
+  }
+  return { backup, statistics, idempotencyKeysPurged };
 }
 
 async function tick(): Promise<void> {

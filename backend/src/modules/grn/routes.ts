@@ -32,6 +32,7 @@ import {
 import { NotFoundError, BusinessRuleError, ValidationError } from '../../core/errors.js';
 import { requirePermission } from '../../auth/middleware.js';
 import { audit, auditIn, actorFrom } from '../../core/audit.js';
+import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp, toDateOnly } from '../../domain/numbering.js';
 import { assertGrnTransition, assertGrnEditable, assertNotAlready, statusLabel, type GrnStatus } from '../../domain/status.js';
 import {
@@ -1037,6 +1038,7 @@ const qcHoldNote = (heldForQc: number) => (heldForQc > 0
 router.post(
   '/',
   requirePermission('grn.create'),
+  idempotent(),
   validateBody(grnSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as GrnBody;
@@ -1419,6 +1421,7 @@ async function updatePostedGrn(
 router.put(
   '/:id',
   requirePermission('grn.edit'),
+  idempotent(),
   validateBody(grnSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -1524,6 +1527,7 @@ router.put(
 router.post(
   '/:id/post',
   requirePermission('grn.approve'),
+  idempotent(),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
 
@@ -1563,6 +1567,7 @@ router.post(
 router.post(
   '/:id/cancel',
   requirePermission('grn.approve'),
+  idempotent(),
   validateBody(z.object({ reason: z.string().trim().max(1000).optional() })),
   asyncHandler(async (req, res) => {
     const id = idParam(req);

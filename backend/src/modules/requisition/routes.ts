@@ -19,6 +19,7 @@ import {
 import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError, ConflictError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { auditIn, audit, actorFrom } from '../../core/audit.js';
+import { idempotent } from '../../core/idempotency.js';
 import { sendPrintDocument } from '../../core/html.js';
 import { nextDocumentNumber, dateStamp, timeStamp, toDateOnly } from '../../domain/numbering.js';
 import {
@@ -474,6 +475,7 @@ async function writeRequisitionLines(tx: Queryable, requisitionId: number, lines
 router.post(
   '/',
   requirePermission('requisition.create'),
+  idempotent(),
   validateBody(requisitionSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as RequisitionBody;
@@ -840,6 +842,7 @@ const issueSchema = z.object({
 router.post(
   '/:id/issue',
   requirePermission('requisition.issue'),
+  idempotent(),
   validateBody(issueSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -951,6 +954,7 @@ router.post(
   '/:id/issues/:issueId/reverse',
   // Whoever may issue may take an issue back — the same Store right.
   requirePermission('requisition.issue'),
+  idempotent(),
   validateBody(reverseIssueSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);

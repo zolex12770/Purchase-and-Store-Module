@@ -116,7 +116,8 @@ export function createApp(): Express {
         cb(AuthorizationError(`This app is not permitted to load from ${origin}.`));
       },
       credentials: true,
-      exposedHeaders: ['x-request-id', 'content-disposition'],
+      // idempotent-replay: the answer is the one a first, identical request got (core/idempotency.ts).
+      exposedHeaders: ['x-request-id', 'content-disposition', 'idempotent-replay'],
     }),
   );
 

@@ -5,6 +5,7 @@
  * used anywhere in this codebase (SRS §25).
  */
 import { getDatabase, type Queryable, type Database } from './driver.js';
+import { noteTransactionCommitted } from '../core/request-scope.js';
 
 export { getDatabase, closeDatabase, databaseLabel, type Queryable, type Database } from './driver.js';
 
@@ -37,7 +38,11 @@ export async function execute(sql: string, params: unknown[] = []): Promise<numb
 /** Run `fn` inside a transaction (see ADR-005 for why this is mandatory for documents). */
 export async function withTransaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> {
   const db: Database = await getDatabase();
-  return db.transaction(fn);
+  const result = await db.transaction(fn);
+  // A request that fails after this point may have saved its document: an idempotent
+  // retry of it must not run again (core/idempotency.ts).
+  noteTransactionCommitted();
+  return result;
 }
 
 /**
@@ -48,7 +53,10 @@ export async function withTransaction<T>(fn: (tx: Queryable) => Promise<T>): Pro
  * and not the other; PGlite runs one transaction at a time, so there it changes nothing.
  */
 export async function withSnapshot<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> {
-  return withTransaction(async (tx) => {
+  // Not through withTransaction: a read-only snapshot saves nothing, so it must not
+  // count as a commit for the idempotency middleware.
+  const db: Database = await getDatabase();
+  return db.transaction(async (tx) => {
     await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
     return fn(tx);
   });

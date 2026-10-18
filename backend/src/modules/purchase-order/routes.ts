@@ -33,6 +33,7 @@ import {
 import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError } from '../../core/errors.js';
 import { requirePermission, hasPermission } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
+import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
 import { assertPoTransition, assertPoEditable, assertNotAlready, statusLabel, type PoStatus } from '../../domain/status.js';
 import {
@@ -745,6 +746,7 @@ function assertMayIssue(req: Parameters<typeof hasPermission>[0]): void {
 router.post(
   '/',
   requirePermission('po.create'),
+  idempotent(),
   validateBody(poSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as PoBody;
@@ -965,6 +967,7 @@ const reasonSchema = z.object({ reason: z.string().trim().max(1000).optional() }
 router.post(
   '/:id/issue',
   requirePermission('po.approve'),
+  idempotent(),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
     const result = await withTransaction(async (tx) => {
@@ -1014,6 +1017,7 @@ router.post(
 router.post(
   '/:id/cancel',
   requirePermission('po.approve'),
+  idempotent(),
   validateBody(reasonSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -1079,6 +1083,7 @@ router.post(
 router.post(
   '/:id/short-close',
   requirePermission('po.approve'),
+  idempotent(),
   validateBody(reasonSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);

@@ -17,6 +17,7 @@ import {
 import { NotFoundError, ValidationError, BusinessRuleError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { actorFrom, auditIn } from '../../core/audit.js';
+import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
 import { toQty } from '../../domain/money.js';
 import { issueDirectStoreLine, reverseDirectStoreLine } from '../../domain/stock.js';
@@ -153,6 +154,7 @@ router.post(
   // Issuing deducts stock: the Store's own right, not auto_indent.approve / item.create
   // (which let Purchase users post issues).
   requirePermission('direct_issue.create'),
+  idempotent(),
   validateBody(createDirectIssueSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof createDirectIssueSchema>;
@@ -296,6 +298,7 @@ router.post(
 router.post(
   '/:id/cancel',
   requirePermission('direct_issue.create'),
+  idempotent(),
   validateBody(z.object({
     reason: z.string().trim().min(5, 'Give the reason for cancelling (at least 5 characters).').max(500),
   })),

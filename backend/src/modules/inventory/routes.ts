@@ -22,6 +22,7 @@ import {
 import { NotFoundError, ValidationError, BusinessRuleError, ConflictError, AuthorizationError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { actorFrom, auditIn, audit } from '../../core/audit.js';
+import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
 import { toQty, toRate } from '../../domain/money.js';
 import { toShortUom } from '../../domain/uom.js';
@@ -867,6 +868,7 @@ const reverseSchema = z.object({
 router.post(
   '/adjustments/:id/reverse',
   requirePermission('inventory.adjust'),
+  idempotent(),
   validateBody(reverseSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -900,6 +902,7 @@ router.post(
 router.post(
   '/transactions/:id/reverse',
   requirePermission('inventory.adjust'),
+  idempotent(),
   validateBody(reverseSchema),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -922,6 +925,7 @@ router.post(
   // Posting an adjustment changes stock directly: inventory.adjust only (it was
   // also open to auto_indent.approve, i.e. Purchase Heads).
   requirePermission('inventory.adjust'),
+  idempotent(),
   validateBody(createAdjustmentSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as z.infer<typeof createAdjustmentSchema>;
@@ -1534,6 +1538,7 @@ router.post(
 router.post(
   '/auto-indents/:id/convert',
   requirePermission('indent.create'),
+  idempotent(),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
 
@@ -2154,6 +2159,7 @@ router.get(
 router.post(
   '/categories/:category/transactions',
   requirePermission('inventory.adjust'),
+  idempotent(),
   asyncHandler(async (req, res) => {
     const rawCategory = (req.params.category || '').toUpperCase();
     const parseCat = categoryParam.safeParse(rawCategory);
