@@ -86,4 +86,13 @@ describe('a submission sent with an idempotency key', () => {
     expect((keyedErr as ApiError).message).toBe('The server took too long to answer. Press the button again: it will not be saved twice.');
     expect((await plain as ApiError).message).toBe('The server took too long to answer. Please try again.');
   });
+
+  it('says pressing again is safe when the connection failed', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    const keyed = await api.post('/grn', {}, { idempotencyKey: 'k-0000-0004' }).catch((e: unknown) => e) as ApiError;
+    expect(shown(keyed)).toEqual({ isApiError: true, status: 0, code: 'NETWORK_ERROR' });
+    expect(keyed.message).toMatch(/^Cannot reach the server\. Check the network connection, then press the button again: it will not be saved twice\./);
+    const plain = await api.post('/grn', {}).catch((e: unknown) => e) as ApiError;
+    expect(plain.message).toBe('Cannot reach the server. Check the network connection; if it persists, ask the administrator to check that the ERP is running.');
+  });
 });

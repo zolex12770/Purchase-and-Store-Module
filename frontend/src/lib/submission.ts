@@ -33,6 +33,11 @@
  *     second, identical issue is allowed; it is a new press after a confirmed save).
  *   · `renew()` starts a new submission by hand, for a change the payload does not
  *     show (rarely needed).
+ *   · A payload that carries a figure read from the server (a stale check: the stock
+ *     count's expectedSystemQty, the requisition issue's expectedIssuedQty) must not
+ *     have that figure read again after a failure that may have saved — see
+ *     isOutcomeUnknown: the first save moved it, and the retry would be a new payload,
+ *     a new key, and a second document.
  *   · The server's refusals arrive as ordinary errors with plain messages:
  *     409 "still being saved" or "may already be saved" (details.idempotency
  *     IN_PROGRESS / UNCERTAIN; the key is kept, so pressing again cannot save twice),
@@ -200,6 +205,21 @@ export class SubmitGuard {
 /** True for the server's "this key was used with other details" refusal. */
 export function isKeyReused(error: unknown): boolean {
   return error instanceof ApiError && error.details?.idempotency === 'KEY_REUSED';
+}
+
+/**
+ * True when a failed submission may still have been saved: no answer came back (a
+ * time-out, a lost connection), the server failed (5xx), or it is still saving or
+ * cannot tell (409 IN_PROGRESS / UNCERTAIN). Keep the form exactly as it was sent
+ * then: a figure in the payload that was read from the server (a stale check such as
+ * expectedSystemQty or expectedIssuedQty) must NOT be read again, or the press after
+ * it is a different payload, a new key, and a second save. Re-read only after a
+ * definite refusal (any other 4xx), which saved nothing.
+ */
+export function isOutcomeUnknown(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return true;
+  if (error.status === 0 || error.status >= 500) return true;
+  return error.details?.idempotency === 'IN_PROGRESS' || error.details?.idempotency === 'UNCERTAIN';
 }
 
 /**

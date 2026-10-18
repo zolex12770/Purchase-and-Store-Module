@@ -256,13 +256,16 @@ const TOOK_TOO_LONG_KEYED = 'The server took too long to answer. Press the butto
  * passed on, and a download that took over 90 s ended without a file or a word (C12
  * follow-up). No caller can abort a download, so an AbortError there was never one.
  */
-function noAnswer(err: unknown, limit?: TimeLimit, tooLong = TOOK_TOO_LONG): unknown {
+function noAnswer(err: unknown, limit?: TimeLimit, tooLong = TOOK_TOO_LONG, keyed = false): unknown {
   if (limit?.timedOut) return new ApiError(0, 'TIMEOUT', tooLong);
   if (limit?.cancelled) return err;
   return new ApiError(
     0,
     'NETWORK_ERROR',
-    'Cannot reach the server. Check the network connection; if it persists, ask the administrator to check that the ERP is running.',
+    keyed
+      ? 'Cannot reach the server. Check the network connection, then press the button again: it will not be saved twice. '
+        + 'If it persists, ask the administrator to check that the ERP is running.'
+      : 'Cannot reach the server. Check the network connection; if it persists, ask the administrator to check that the ERP is running.',
   );
 }
 
@@ -285,7 +288,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
   } catch (err) {
-    throw noAnswer(err, limit, idempotencyKey ? TOOK_TOO_LONG_KEYED : TOOK_TOO_LONG);
+    throw noAnswer(err, limit, idempotencyKey ? TOOK_TOO_LONG_KEYED : TOOK_TOO_LONG, Boolean(idempotencyKey));
   } finally {
     limit.done();
   }

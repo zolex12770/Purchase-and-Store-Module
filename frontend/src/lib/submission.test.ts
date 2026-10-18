@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   SubmissionKey, SubmitGuard, newSubmissionKey, payloadSignature, pressSubmit, afterSubmission, isKeyReused,
-  type KeyStorage,
+  isOutcomeUnknown, type KeyStorage,
 } from './submission';
 import { ApiError } from './api';
 
@@ -199,6 +199,19 @@ describe('pressSubmit and afterSubmission: what useSubmitOnce does on each press
     afterSubmission(guard, keys, { ok: true });
     pressSubmit(guard, keys, payload, (v) => sent.push(v.key));
     expect(sent[1]).not.toBe(sent[0]);
+  });
+
+  // The stock count carries the book stock it was entered against; reading it again after a
+  // save that may have happened made the next press a new payload, a new key and a second count.
+  it('tells an answer that may have saved from a definite refusal', () => {
+    expect(isOutcomeUnknown(new ApiError(0, 'TIMEOUT', 'too long'))).toBe(true);
+    expect(isOutcomeUnknown(new ApiError(0, 'NETWORK_ERROR', 'no connection'))).toBe(true);
+    expect(isOutcomeUnknown(new ApiError(500, 'SERVER_ERROR', 'boom'))).toBe(true);
+    expect(isOutcomeUnknown(new ApiError(409, 'CONFLICT', 'still saving', [], { idempotency: 'IN_PROGRESS' }))).toBe(true);
+    expect(isOutcomeUnknown(new ApiError(409, 'CONFLICT', 'may be saved', [], { idempotency: 'UNCERTAIN' }))).toBe(true);
+    expect(isOutcomeUnknown(new TypeError('Failed to fetch'))).toBe(true);
+    expect(isOutcomeUnknown(new ApiError(409, 'CONFLICT', 'book stock moved', [], { bookStock: '26.0000' }))).toBe(false);
+    expect(isOutcomeUnknown(new ApiError(422, 'BUSINESS_RULE_VIOLATION', 'not enough stock'))).toBe(false);
   });
 
   it('a KEY_REUSED refusal starts a new submission', () => {

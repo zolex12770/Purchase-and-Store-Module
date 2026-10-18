@@ -33,7 +33,7 @@ import {
 import { qty, formatDate, formatDateTime, count, money, moneyCompact, toShortUom } from '../../lib/format';
 import { LEDGER_TXN_TYPES, movementMeta, statusMeta } from '../../lib/status';
 import { countAfterBookRead } from '../../lib/inventoryForms';
-import { useSubmitOnce } from '../../lib/submission';
+import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
 import { CategoryWorkspaceView, describeSync, type InventoryCategoryKey } from './CategoryWorkspaceView';
 
 /* ── Type Interfaces ────────────────────────────────────────────────────────── */
@@ -565,7 +565,10 @@ export default function InventoryStockPage() {
       if (err instanceof ApiError && err.status === 409 && err.details?.bookStock !== undefined) {
         setAdjRefused({ shown: Number(err.details.shown), bookStock: Number(err.details.bookStock) });
       }
-      void qc.invalidateQueries({ queryKey: ['inventory-adj-book-stock'] });
+      // Not after an answer that may have posted (a time-out, a lost connection): the book
+      // stock it would read is the one this count just set, so pressing again would post a
+      // second, zero-variance count under a new key instead of finding the first.
+      if (!isOutcomeUnknown(err)) void qc.invalidateQueries({ queryKey: ['inventory-adj-book-stock'] });
     },
   });
 
