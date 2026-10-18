@@ -95,7 +95,8 @@
 /* A phone: one row of numbered columns, the name under its number. */
 @media (max-width: 640px) {
   .step-bar-list { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-1); align-items: stretch; }
-  .step-bar-step { display: flex; }
+  /* Every column as tall as the tallest name, its number at the top. */
+  .step-bar-step { display: flex; align-items: stretch; }
   .step-bar-sep, .step-bar-item .step-done { display: none; }
   .step-bar-item {
     flex: 1 1 auto; flex-direction: column; justify-content: flex-start; gap: 4px;
