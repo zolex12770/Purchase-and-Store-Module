@@ -17,6 +17,7 @@ import { useDebounced } from '../../components/simple';
 import { qty, formatDate, formatDateTime, count, money, moneyCompact, toShortUom } from '../../lib/format';
 import { describeSync, type SyncResult } from '../../lib/describeSync';
 import { rowById, rateAfterItemChoice } from '../../lib/inventoryForms';
+import { useSubmitOnce } from '../../lib/submission';
 
 export type InventoryCategoryKey = 'RM' | 'FG' | 'WIP' | 'TRADING' | 'GENERAL';
 
@@ -436,9 +437,12 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
     onError: (err) => toast.fromError(err, `Failed to sync ${category} from Google Sheet`),
   });
 
-  // 5. Movement Mutation
-  const movementMutation = useMutation({
-    mutationFn: (payload: {
+  // 5. Movement. The form posted on every submit: a double click or a double Enter recorded
+  // the receipt twice, and a retry after a time-out recorded it again. Now one press is sent
+  // at a time, and the same movement sent again answers with the first one.
+  const movement = useSubmitOnce({
+    formId: `erp-movement-${category}`,
+    send: (payload: {
       itemId: number;
       txnType: string;
       direction: 'IN' | 'OUT' | 'ADJUST';
@@ -452,8 +456,8 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
       toLocation?: string;
       department?: string;
       notes?: string;
-    }) => api.post(`/inventory/categories/${category}/transactions`, payload),
-    onSuccess: (res: any) => {
+    }, key) => api.post<{ message?: string }>(`/inventory/categories/${category}/transactions`, payload, { idempotencyKey: key }),
+    onSuccess: (res) => {
       toast.success(res.message || 'Movement recorded successfully');
       setIsMoveModalOpen(false);
       setMoveItem(null);
@@ -470,10 +474,11 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
     onError: (err) => toast.fromError(err, 'Failed to record stock movement'),
   });
 
-  // 6. Reverse a movement entered in the ERP (the sheet's own rows change only in the sheet)
-  const reverseTxnMutation = useMutation({
-    mutationFn: ({ id, reason }: { id: number; reason: string }) =>
-      api.post<{ message: string }>(`/inventory/transactions/${id}/reverse`, { reason }),
+  // 6. Reverse a movement entered in the ERP (the sheet's own rows change only in the sheet), once
+  const reverseTxn = useSubmitOnce({
+    formId: `erp-movement-reverse-${category}`,
+    send: ({ id, reason }: { id: number; reason: string }, key) =>
+      api.post<{ message: string }>(`/inventory/transactions/${id}/reverse`, { reason }, { idempotencyKey: key }),
     onSuccess: (res) => {
       toast.success(res.message);
       setReversingTxn(null);
@@ -529,7 +534,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
     const rNum = moveRate ? Number(moveRate) : undefined;
     const amount = rNum !== undefined ? qNum * rNum : undefined;
 
-    movementMutation.mutate({
+    movement.submit({
       itemId: moveItem.id,
       txnType: moveTxnType,
       direction: moveDirection,
@@ -1387,8 +1392,8 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
               <Button
                 variant="danger"
                 disabled={txnReverseReason.trim().length < 5}
-                loading={reverseTxnMutation.isPending}
-                onClick={() => reverseTxnMutation.mutate({ id: reversingTxn.id, reason: txnReverseReason.trim() })}
+                loading={reverseTxn.isPending}
+                onClick={() => reverseTxn.submit({ id: reversingTxn.id, reason: txnReverseReason.trim() })}
               >
                 Reverse movement
               </Button>
@@ -1569,7 +1574,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
               <Button
                 variant={moveDirection === 'IN' ? 'primary' : 'danger'}
                 type="submit"
-                loading={movementMutation.isPending}
+                loading={movement.isPending}
               >
                 Record {moveDirection === 'IN' ? 'Receipt' : 'Issue'}
               </Button>

@@ -33,6 +33,7 @@ import {
 import { qty, formatDate, formatDateTime, count, money, moneyCompact, toShortUom } from '../../lib/format';
 import { LEDGER_TXN_TYPES, movementMeta, statusMeta } from '../../lib/status';
 import { countAfterBookRead } from '../../lib/inventoryForms';
+import { useSubmitOnce } from '../../lib/submission';
 import { CategoryWorkspaceView, describeSync, type InventoryCategoryKey } from './CategoryWorkspaceView';
 
 /* ── Type Interfaces ────────────────────────────────────────────────────────── */
@@ -535,12 +536,16 @@ export default function InventoryStockPage() {
 
   /* ── Mutations ──────────────────────────────────────────────────────────── */
 
-  // Stock Adjustment Submit
-  const adjustmentMutation = useMutation({
-    mutationFn: (payload: {
+  // Stock Adjustment Submit. Posted once per count: a double click sends nothing more, and
+  // the same count sent again (a time-out, a reload) answers with the first adjustment. The
+  // book-stock check below would refuse such a repeat as "Nothing was posted" although the
+  // first had posted; a count equal to the book stock it would not refuse at all.
+  const adjustment = useSubmitOnce({
+    formId: 'stock-count',
+    send: (payload: {
       itemId: number; actualStockQty: number; expectedSystemQty: number; reason: string; findings: string; remarks: string;
-    }) =>
-      api.post<{ adjustmentNo: string; deltaQty: string; message: string }>('/inventory/adjustments', payload),
+    }, key) =>
+      api.post<{ adjustmentNo: string; deltaQty: string; message: string }>('/inventory/adjustments', payload, { idempotencyKey: key }),
     onSuccess: (res) => {
       toast.success(res.message);
       setIsAdjModalOpen(false);
@@ -564,10 +569,11 @@ export default function InventoryStockPage() {
     },
   });
 
-  // Stock Adjustment Reverse — undoes the count through its own reversal ledger entry
-  const reverseAdjMutation = useMutation({
-    mutationFn: ({ id, reason }: { id: number; reason: string }) =>
-      api.post<{ message: string }>(`/inventory/adjustments/${id}/reverse`, { reason }),
+  // Stock Adjustment Reverse — undoes the count through its own reversal ledger entry, once.
+  const reverseAdj = useSubmitOnce({
+    formId: 'stock-count-reverse',
+    send: ({ id, reason }: { id: number; reason: string }, key) =>
+      api.post<{ message: string }>(`/inventory/adjustments/${id}/reverse`, { reason }, { idempotencyKey: key }),
     onSuccess: (res) => {
       toast.success(res.message);
       setReversingAdj(null);
@@ -619,9 +625,11 @@ export default function InventoryStockPage() {
     onError: (err) => toast.fromError(err, 'Failed to reject auto indent'),
   });
 
-  // Auto Indent Convert
-  const convertMutation = useMutation({
-    mutationFn: (id: number) => api.post<{ indentId: number; indentNo: string; message: string }>(`/inventory/auto-indents/${id}/convert`),
+  // Auto Indent Convert: creates an indent, once per press.
+  const convert = useSubmitOnce({
+    formId: 'auto-indent-convert',
+    send: ({ id }: { id: number }, key) =>
+      api.post<{ indentId: number; indentNo: string; message: string }>(`/inventory/auto-indents/${id}/convert`, undefined, { idempotencyKey: key }),
     onSuccess: (res) => {
       toast.success(res.message);
       void qc.invalidateQueries({ queryKey: ['auto-indents'] });
@@ -1277,8 +1285,8 @@ export default function InventoryStockPage() {
                 variant="primary"
                 size="sm"
                 icon={<ArrowRight size={13} />}
-                loading={convertMutation.isPending}
-                onClick={() => convertMutation.mutate(r.id)}
+                loading={convert.isPending}
+                onClick={() => convert.submit({ id: r.id })}
               >
                 Convert to Indent
               </Button>
@@ -2225,10 +2233,10 @@ export default function InventoryStockPage() {
               <Button
                 variant="primary"
                 disabled={!selectedAdjItem || adjBookStock === null || adjActualCount === '' || Number(adjActualCount) < 0 || !adjReason.trim()}
-                loading={adjustmentMutation.isPending}
+                loading={adjustment.isPending}
                 onClick={() => {
                   if (!selectedAdjItem || adjBookStock === null) return;
-                  adjustmentMutation.mutate({
+                  adjustment.submit({
                     itemId: selectedAdjItem.id,
                     actualStockQty: Number(adjActualCount),
                     // The figure shown: the server refuses the count if the stock is no longer it.
@@ -2460,8 +2468,8 @@ export default function InventoryStockPage() {
               <Button
                 variant="danger"
                 disabled={reverseReason.trim().length < 5}
-                loading={reverseAdjMutation.isPending}
-                onClick={() => reverseAdjMutation.mutate({ id: reversingAdj.id, reason: reverseReason.trim() })}
+                loading={reverseAdj.isPending}
+                onClick={() => reverseAdj.submit({ id: reversingAdj.id, reason: reverseReason.trim() })}
               >
                 Reverse adjustment
               </Button>

@@ -9,12 +9,13 @@
  *  - Printable issue slip generation and audit history.
  */
 import { useState, useMemo, useRef } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Plus, Printer, Eye, Search, Trash2,
 } from 'lucide-react';
 import { api, qs, fetchHtml, type PageMeta } from '../../lib/api';
 import { latestOnly } from '../../lib/latestOnly';
+import { useSubmitOnce } from '../../lib/submission';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
@@ -61,6 +62,17 @@ interface DirectIssueDetail extends DirectIssueHeader {
     uom_code: string;
     remarks: string;
   }[];
+}
+
+/** What POST /inventory/direct-issues takes: only what the user entered. */
+interface DirectIssuePayload {
+  recipientUserId: number;
+  departmentId: number | null;
+  costCentreId: number | null;
+  issueDate: string;
+  purpose: string;
+  remarks: string;
+  lines: { itemId: number; issueQty: number; remarks: string }[];
 }
 
 interface LineDraft {
@@ -142,10 +154,13 @@ export default function DirectIssuePage() {
   // Mutation: Create Direct Issue
   // Posting deducts stock, and the button disabled itself only after the next
   // render, so a quick second click posted a second issue: the same hole as the
-  // requisition issue (E2E S4-12). The ref is set before the request goes.
-  const submitting = useRef(false);
-  const createMutation = useMutation({
-    mutationFn: (payload: any) => api.post<{ id: number; issueNo: string; message: string }>('/inventory/direct-issues', payload),
+  // requisition issue (E2E S4-12). useSubmitOnce sends nothing while a press is out,
+  // and the issue's key makes a retry of the same details (after a time-out, or a
+  // reload and the same entry again) answer with the first issue instead of a second.
+  const createIssue = useSubmitOnce({
+    formId: 'direct-issue',
+    send: (payload: DirectIssuePayload, key) =>
+      api.post<{ id: number; issueNo: string; message: string }>('/inventory/direct-issues', payload, { idempotencyKey: key }),
     onSuccess: (res) => {
       toast.success(res.message);
       setNewModalOpen(false);
@@ -155,7 +170,6 @@ export default function DirectIssuePage() {
       void qc.invalidateQueries({ queryKey: ['direct-issues'] });
     },
     onError: (err) => toast.fromError(err, 'Failed to post direct issue'),
-    onSettled: () => { submitting.current = false; },
   });
 
   // The slip is fetched with the session's token and shown in a preview. Opened
@@ -198,9 +212,11 @@ export default function DirectIssuePage() {
 
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
-  const cancelMutation = useMutation({
-    mutationFn: (p: { id: number; reason: string }) =>
-      api.post<{ message: string }>(`/inventory/direct-issues/${p.id}/cancel`, { reason: p.reason }),
+  // Returns stock: sent once, and a repeat answers "cancelled" rather than "already cancelled".
+  const cancelIssue = useSubmitOnce({
+    formId: 'direct-issue-cancel',
+    send: (p: { id: number; reason: string }, key) =>
+      api.post<{ message: string }>(`/inventory/direct-issues/${p.id}/cancel`, { reason: p.reason }, { idempotencyKey: key }),
     onSuccess: (res) => {
       toast.success(res.message);
       setCancelOpen(false);
@@ -282,7 +298,6 @@ export default function DirectIssuePage() {
   };
 
   const handleSubmitNewIssue = () => {
-    if (submitting.current) return;
     if (!recipientUserId) {
       toast.error('Recipient is required', 'Please select an authorized employee recipient.');
       return;
@@ -305,8 +320,8 @@ export default function DirectIssuePage() {
       }
     }
 
-    submitting.current = true;
-    createMutation.mutate({
+    // Only what the user entered: the same entry pressed again carries the same key.
+    createIssue.submit({
       recipientUserId,
       departmentId,
       costCentreId,
@@ -314,7 +329,7 @@ export default function DirectIssuePage() {
       purpose,
       remarks: formRemarks,
       lines: validLines.map((l) => ({
-        itemId: l.itemId,
+        itemId: l.itemId!,
         issueQty: Number(l.issueQty),
         remarks: l.remarks,
       })),
@@ -579,7 +594,7 @@ export default function DirectIssuePage() {
       <Modal
         open={newModalOpen}
         onClose={() => setNewModalOpen(false)}
-        busy={createMutation.isPending}
+        busy={createIssue.isPending}
         title="New Direct Issue from Store"
         size="lg"
       >
@@ -777,9 +792,9 @@ export default function DirectIssuePage() {
             <Button
               variant="primary"
               onClick={handleSubmitNewIssue}
-              disabled={createMutation.isPending}
+              disabled={createIssue.isPending}
             >
-              {createMutation.isPending ? 'Posting Issue…' : 'Issue Material & Deduct Stock'}
+              {createIssue.isPending ? 'Posting Issue…' : 'Issue Material & Deduct Stock'}
             </Button>
           </div>
         </div>
@@ -894,9 +909,9 @@ export default function DirectIssuePage() {
             <Button variant="ghost" onClick={() => setCancelOpen(false)}>Keep the issue</Button>
             <Button
               variant="danger"
-              loading={cancelMutation.isPending}
+              loading={cancelIssue.isPending}
               disabled={cancelReason.trim().length < 5}
-              onClick={() => cancelMutation.mutate({ id: detailData.id, reason: cancelReason.trim() })}
+              onClick={() => cancelIssue.submit({ id: detailData.id, reason: cancelReason.trim() })}
             >
               Cancel issue
             </Button>
