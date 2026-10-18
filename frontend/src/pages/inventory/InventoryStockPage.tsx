@@ -2190,7 +2190,7 @@ export default function InventoryStockPage() {
                   style={{ width: 180 }}
                 >
                   <option value="">All Statuses</option>
-                  <option value="PENDING_APPROVAL">Pending Approval</option>
+                  <option value="PENDING_APPROVAL">{statusMeta('PENDING_APPROVAL').label}</option>
                   <option value="STORE_APPROVED">Store Approved</option>
                   <option value="PURCHASE_APPROVED,APPROVED">Purchase Approved</option>
                   <option value="CONVERTED">Converted to Indent</option>
