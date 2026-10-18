@@ -486,6 +486,8 @@ describe('a first attempt that failed', () => {
         if (failAfterCommit) throw new Error('crash after the commit');
         sendCreated(res, { saved: req.body.note });
       }));
+      // A file, not JSON: never kept, never replayed.
+      probe.post('/file', idempotent(), (_req, res) => { res.type('text/csv').send(Buffer.from('item,qty\nA,1\n')); });
       probe.post('/slow', idempotent(), asyncHandler(async (req, res) => {
         await gate;
         await withTransaction(async (tx) => { await tx.query('INSERT INTO idem_probe (note) VALUES ($1)', [String(req.body.note)]); });
@@ -524,6 +526,18 @@ describe('a first attempt that failed', () => {
       const retry = await request(probe).post('/probe').set(KEY, key).send({ note: 'before' });
       expect(retry.status).toBe(201);
       expect(await probeRows('before')).toBe(1);
+    });
+
+    it('a file answer is never kept or replayed', async () => {
+      const key = newKey();
+      const first = await request(probe).post('/file').set(KEY, key).send({});
+      expect(first.status).toBe(200);
+      expect(first.text).toBe('item,qty\nA,1\n');
+      expect(await keyRow(adminUserId, key)).toEqual([]);
+      const again = await request(probe).post('/file').set(KEY, key).send({});
+      expect(again.status).toBe(200);
+      expect(again.headers['idempotent-replay']).toBeUndefined();
+      expect(await countOf('SELECT COUNT(*) AS n FROM idempotency_keys WHERE response_json::text LIKE $1', ['%item,qty%'])).toBe(0);
     });
 
     // The choice the brief left open: a repeat while the first still runs WAITS for it (the
