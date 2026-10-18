@@ -49,3 +49,41 @@ describe('a request that gets no answer', () => {
     expect(shown(await api.post('/requisitions', {}).catch((e: unknown) => e))).toEqual({ isApiError: true, status: 0, code: 'NETWORK_ERROR' });
   });
 });
+
+// W0 (2026-10-18): a create or post carries its submission's Idempotency-Key, so the server
+// runs it once however often it is sent (backend core/idempotency.ts).
+describe('a submission sent with an idempotency key', () => {
+  const answered = () => vi.fn(async (_url: string, _init: RequestInit) =>
+    new Response(JSON.stringify({ success: true, data: { id: 1 } }), { status: 201, headers: { 'content-type': 'application/json' } }));
+  const headersOf = (fetchMock: ReturnType<typeof answered>, call = 0) =>
+    fetchMock.mock.calls[call]![1].headers as Record<string, string>;
+
+  it('sends the key as the Idempotency-Key header on post and put', async () => {
+    const fetchMock = answered();
+    vi.stubGlobal('fetch', fetchMock);
+    await api.post('/inventory/direct-issues', { a: 1 }, { idempotencyKey: 'k-0000-0001' });
+    await api.put('/grn/5', { post: true }, { idempotencyKey: 'k-0000-0002' });
+    expect(headersOf(fetchMock, 0)['Idempotency-Key']).toBe('k-0000-0001');
+    expect(headersOf(fetchMock, 1)['Idempotency-Key']).toBe('k-0000-0002');
+    expect(fetchMock.mock.calls[0]![1].body).toBe(JSON.stringify({ a: 1 }));
+  });
+
+  it('sends no such header without a key (every other call is unchanged)', async () => {
+    const fetchMock = answered();
+    vi.stubGlobal('fetch', fetchMock);
+    await api.post('/inventory/direct-issues', { a: 1 });
+    expect('Idempotency-Key' in headersOf(fetchMock)).toBe(false);
+  });
+
+  it('says pressing again is safe when it timed out', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', neverAnswers(() => new DOMException('The user aborted a request.', 'AbortError')));
+    const keyed = api.post('/grn', {}, { idempotencyKey: 'k-0000-0003' }).catch((e: unknown) => e);
+    const plain = api.post('/grn', {}).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(90_000);
+    const keyedErr = await keyed;
+    expect(shown(keyedErr)).toEqual({ isApiError: true, status: 0, code: 'TIMEOUT' });
+    expect((keyedErr as ApiError).message).toBe('The server took too long to answer. Press the button again: it will not be saved twice.');
+    expect((await plain as ApiError).message).toBe('The server took too long to answer. Please try again.');
+  });
+});

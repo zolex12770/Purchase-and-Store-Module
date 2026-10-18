@@ -152,8 +152,19 @@ interface RequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal;
+  /**
+   * Sent as the Idempotency-Key header: the server runs a request once per key and
+   * answers a repeat with the first answer (backend core/idempotency.ts). One key per
+   * form submission, the same on every retry of it: lib/submission.ts makes and keeps it.
+   */
+  idempotencyKey?: string;
   /** Internal: prevents infinite refresh recursion. */
   _retried?: boolean;
+}
+
+/** What a create or post may pass to api.post / api.put. */
+export interface SendOptions {
+  idempotencyKey?: string;
 }
 
 async function toApiError(res: Response): Promise<ApiError> {
@@ -230,6 +241,8 @@ function withTimeout(signal?: AbortSignal): TimeLimit {
 }
 
 const TOOK_TOO_LONG = 'The server took too long to answer. Please try again.';
+/** A submission sent with an idempotency key may be sent again safely: the server runs it once. */
+const TOOK_TOO_LONG_KEYED = 'The server took too long to answer. Press the button again: it will not be saved twice.';
 
 /**
  * A fetch that never got an answer, as the error a screen can show: the caller's own
@@ -254,7 +267,7 @@ function noAnswer(err: unknown, limit?: TimeLimit, tooLong = TOOK_TOO_LONG): unk
 }
 
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, signal, _retried } = options;
+  const { method = 'GET', body, signal, idempotencyKey, _retried } = options;
 
   const limit = withTimeout(signal);
   let res: Response;
@@ -266,11 +279,13 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       headers: {
         'Content-Type': 'application/json',
         ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        // The retry after a refresh (below) passes the same options, so it carries the same key.
+        ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
   } catch (err) {
-    throw noAnswer(err, limit);
+    throw noAnswer(err, limit, idempotencyKey ? TOOK_TOO_LONG_KEYED : TOOK_TOO_LONG);
   } finally {
     limit.done();
   }
@@ -333,8 +348,9 @@ export const api = {
   get: <T>(path: string, signal?: AbortSignal) => request<T>(path, { signal }),
   getWithMeta: <T, M = Record<string, unknown>>(path: string, signal?: AbortSignal) =>
     requestWithMeta<T, M>(path, { signal }),
-  post: <T>(path: string, body?: unknown) => request<T>(path, { method: 'POST', body }),
-  put: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PUT', body }),
+  /** `options.idempotencyKey`: see RequestOptions; a create or post gets it from lib/submission.ts. */
+  post: <T>(path: string, body?: unknown, options: SendOptions = {}) => request<T>(path, { method: 'POST', body, ...options }),
+  put: <T>(path: string, body?: unknown, options: SendOptions = {}) => request<T>(path, { method: 'PUT', body, ...options }),
   patch: <T>(path: string, body?: unknown) => request<T>(path, { method: 'PATCH', body }),
   del: <T>(path: string) => request<T>(path, { method: 'DELETE' }),
 };
