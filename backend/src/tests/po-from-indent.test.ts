@@ -287,5 +287,12 @@ describe('a Direct PO keeps its origin (requirement C)', () => {
     expect(directRow).toContain('Direct PO');
     expect(indentRow).toContain('From Indent');
     expect(indentRow).not.toContain('Direct PO');
+
+    // The list's "Made from" filter: the export keeps the same orders and says the filter in words.
+    const onlyDirect = await request(app).get(api(`/io/export/purchase-orders?format=csv&supplierId=${sup.C}&sourceMode=DIRECT`)).set(auth(adminToken));
+    expect(onlyDirect.status).toBe(200);
+    expect(onlyDirect.text).toContain('Source: Direct PO');
+    expect(onlyDirect.text).toContain(direct.body.data.po_no);
+    expect(onlyDirect.text).not.toContain(fromIndent.body.data.po_no);
   });
 });

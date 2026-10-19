@@ -67,7 +67,11 @@ const NOT_FILTERS = new Set(['format', 'page', 'pageSize', 'sortBy', 'sortDir', 
 /** Switches a list turns on with 'true'; 'false' is the same as leaving them off. */
 const SWITCHES = new Set(['overdue', 'pendingOnly', 'excludeCancelled', 'eligibleOnly']);
 /** Filters whose value is written in the words the list shows for it. */
-const VALUE_WORDS: Record<string, Record<string, string>> = { receiptEvidence: RECEIPT_EVIDENCE_LABEL };
+const VALUE_WORDS: Record<string, Record<string, string>> = {
+  receiptEvidence: RECEIPT_EVIDENCE_LABEL,
+  // The PO list's "Made from" filter, in the words of its Source column (not DIRECT / INDENT).
+  sourceMode: { DIRECT: 'Source: Direct PO', INDENT: 'Source: From Indent' },
+};
 
 /** Human-readable description of the filters actually applied (SRS §35) — every one of the list's. */
 function describeFilters(f: Record<string, unknown>): string {
