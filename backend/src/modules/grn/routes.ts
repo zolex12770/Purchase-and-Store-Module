@@ -786,6 +786,38 @@ const grnSchema = z.object({
 
 type GrnBody = z.infer<typeof grnSchema>;
 
+/**
+ * What one GRN takes from each PO line in all. A PO line may be received on several
+ * lines of one GRN (two lots, two batches), but each line used to be checked against
+ * the outstanding balance on its own, so 6 + 6 of 10 outstanding was saved and posted
+ * as 12 received (W2, 2026-10-19). assertGrnReceiptAllowed checks each line; this
+ * checks the lines of one PO line together.
+ */
+class PoLineTakes {
+  private readonly taken = new Map<number, { qty: ReturnType<typeof dec>; lines: number }>();
+
+  /** Adds a line's quantity and refuses the GRN when its PO line's lines together exceed what is outstanding. */
+  add(balance: PoLineBalance, lineQty: string, alreadyOnThisGrn = '0'): void {
+    const key = Number(balance.po_line_id);
+    const before = this.taken.get(key) ?? { qty: dec(0), lines: 0 };
+    const now = { qty: before.qty.plus(dec(lineQty)), lines: before.lines + 1 };
+    this.taken.set(key, now);
+    const outstanding = dec(balance.pending_grn_qty).plus(dec(alreadyOnThisGrn));
+    if (now.lines > 1 && now.qty.greaterThan(outstanding)) {
+      throw BusinessRuleError(
+        `${balance.item_code} of PO ${balance.po_no} (line ${balance.line_no}) is on this GRN more than once: ` +
+        `together ${toQty(now.qty)}, but only ${toQty(outstanding)} is outstanding ` +
+        `(ordered ${toQty(balance.po_qty)} − received ${toQty(balance.received_qty)}). ` +
+        'Enter less on one of those lines, or remove one of them.',
+        {
+          itemCode: balance.item_code, poNo: balance.po_no, lineNo: balance.line_no,
+          requested: toQty(now.qty), outstanding: toQty(outstanding), lines: now.lines,
+        },
+      );
+    }
+  }
+}
+
 interface ResolvedLine {
   line: GrnBody['lines'][number];
   poLineBalance: PoLineBalance | null; // null for a Direct-mode line
@@ -809,11 +841,14 @@ async function resolveGrnLines(
   const resolved: ResolvedLine[] = [];
   const poIdsTouched = new Set<number>();
   const supplierIdsSeen = new Map<number, string>(); // supplierId -> a PO/label naming it, for the error message
+  const takes = new PoLineTakes();
 
   for (const [i, line] of lines.entries()) {
     if (mode === 'PO') {
       const balance = await lockPoLineBalance(tx, line.poLineId!);
-      assertGrnReceiptAllowed(balance, toQty(line.grnQty), priorQtyByPoLine.get(line.poLineId!) ?? '0');
+      const prior = priorQtyByPoLine.get(line.poLineId!) ?? '0';
+      assertGrnReceiptAllowed(balance, toQty(line.grnQty), prior);
+      takes.add(balance, toQty(line.grnQty), prior);
       poIdsTouched.add(Number(balance.po_id));
       supplierIdsSeen.set(Number(balance.supplier_id), balance.po_no);
       resolved.push({
@@ -1004,10 +1039,14 @@ async function postGrn(
   if (lines.length === 0) throw BusinessRuleError('Add at least one line before posting this GRN.');
 
   const poIds = new Set<number>();
+  // A draft's lines of one PO line can fit when it is saved and no longer fit together
+  // when it is posted, once another receipt has taken part of the line meanwhile.
+  const takes = new PoLineTakes();
   for (const line of lines) {
     if (line.po_line_id == null) continue;
     const balance = await lockPoLineBalance(tx, line.po_line_id);
     assertGrnReceiptAllowed(balance, line.grn_qty, '0');
+    takes.add(balance, line.grn_qty);
     poIds.add(Number(balance.po_id));
   }
 
