@@ -327,7 +327,8 @@ export default function GrnDetail() {
         )}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
+      {/* min(): a 400 px column is wider than a phone, and the page scrolled sideways at 390 px. */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
         <Card>
           <CardHeader title="Receipt details" />
           <CardBody>

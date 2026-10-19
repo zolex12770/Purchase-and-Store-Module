@@ -232,6 +232,10 @@ export default function GrnForm() {
   const [review, setReview] = useState<{ post: boolean } | null>(null);
   // What the last Select All left out and why, under the list until the selection changes.
   const [pickNote, setPickNote] = useState<{ tone: 'info' | 'warning'; text: string } | null>(null);
+  // A save whose answer never came: said inside the check, beside the button to press
+  // again. As a toast (it stays until closed) it sat over that very button (W2 run 1).
+  const [noAnswer, setNoAnswer] = useState<string | null>(null);
+  const closeReview = () => { setReview(null); setNoAnswer(null); };
   // Optional per-line details (batch, packing, labels, location, remark) are
   // tucked under each line so the table shows what must be entered first.
   const [openDetails, setOpenDetails] = useState<Set<string>>(new Set());
@@ -576,7 +580,7 @@ export default function GrnForm() {
       ? api.put<GrnSaved>(`/grn/${id}`, payload, { idempotencyKey: key })
       : api.post<GrnSaved>('/grn', payload, { idempotencyKey: key })),
     onSuccess: (res, payload) => {
-      setReview(null);
+      closeReview();
       // 'Save changes' on a posted GRN also sends post: true; it was announced as 'GRN
       // posted'. Items that need quality inspection are held out of stock until QC
       // passes them.
@@ -591,7 +595,11 @@ export default function GrnForm() {
     onError: (err) => {
       // No answer, or the server cannot tell yet: the check stays open with the same
       // details, so pressing its button again sends the same key and cannot save twice.
-      if (!isOutcomeUnknown(err)) setReview(null);
+      if (isOutcomeUnknown(err)) {
+        setNoAnswer(err instanceof Error ? err.message : 'No answer came back from the server.');
+        return;
+      }
+      closeReview();
       if (err instanceof ApiError) setErrors(err.fieldErrors);
       toast.fromError(err);
     },
@@ -614,6 +622,7 @@ export default function GrnForm() {
       toast.error('Please complete the GRN', Object.values(issues)[0]);
       return;
     }
+    setNoAnswer(null);
     setReview({ post });
   }
 
@@ -1282,7 +1291,7 @@ export default function GrnForm() {
       {/* ── Final check before anything is saved ───────────────────────────── */}
       <Modal
         open={review !== null}
-        onClose={() => { if (!save.isPending) setReview(null); }}
+        onClose={() => { if (!save.isPending) closeReview(); }}
         closeOnOverlay={!save.isPending}
         busy={save.isPending}
         size="lg"
@@ -1293,7 +1302,7 @@ export default function GrnForm() {
             : 'If this is correct, it will be saved as a draft. A draft does not change stock until it is posted.'}
         footer={
           <>
-            <Button variant="ghost" disabled={save.isPending} onClick={() => setReview(null)}>Go back and change</Button>
+            <Button variant="ghost" disabled={save.isPending} onClick={closeReview}>Go back and change</Button>
             <Button variant="primary" size="lg" loading={save.isPending}
                     icon={review?.post ? <Send size={16} /> : <Save size={16} />}
                     onClick={() => { if (review) save.submit(buildPayload(review.post)); }}>
@@ -1362,6 +1371,13 @@ export default function GrnForm() {
             </tfoot>
           </table>
         </div>
+        {noAnswer && (
+          <div role="alert" style={{ marginTop: 'var(--sp-3)' }}>
+            <HelpStrip tone="warning">
+              <strong>We do not know yet if it was saved.</strong> {noAnswer}
+            </HelpStrip>
+          </div>
+        )}
       </Modal>
 
       {/* ── "Add PO items" while editing a draft ──────────────────────────────── */}
