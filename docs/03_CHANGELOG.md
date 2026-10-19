@@ -28,6 +28,34 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 
 ---
 
+## [Unreleased] — W1, 19 October 2026: Indent → Purchase Order and Direct PO
+
+### Added
+
+- **One supplier per purchase order (owner's rule B).** `POST` and `PUT
+  /purchase-orders` refuse (422, nothing saved) lines whose indents name *different*
+  suppliers, naming each supplier and its indents. An indent naming no supplier joins
+  any PO, and a PO may still go to another supplier than its indents name (a
+  suggestion), as before. Production's indents name no supplier, so no order changes.
+- **Create Purchase Order:** the owner's four steps, Select All / Clear Selection over
+  the listed indents (what was skipped is said, and why), the count "2 Indents
+  selected, 3 items selected", other suppliers' indents greyed out with the reason,
+  "Keep only <supplier> items" for a mixed selection, the indents' named supplier
+  filled in (and a different PO supplier shown plainly), the unit and what stays
+  waiting in the check before saving, and the PO saved once (`useSubmitOnce`).
+- **Saved PO:** step 4 Print/View with its button, and the other suppliers' items that
+  still wait; issue / cancel / short-close sent once.
+- **Direct PO named everywhere:** "Direct PO" / "From Indent" on the list, the PO
+  screen, the printed PO and the export (Source column and filter line); the list has
+  a "Made from" filter.
+
+### Fixed
+
+- The Indents Ready for PO supplier filter did nothing (and a second supplier answered
+  422): `eligible-lines` takes one or several `supplierId` with `matchSupplier`.
+
+---
+
 ## [1.1.0] — 25 August 2026
 
 Production hardening: complete UI transformation, data purification tooling,

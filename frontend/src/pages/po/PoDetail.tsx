@@ -273,9 +273,8 @@ export default function PoDetail() {
         }
       />
 
-      {/* Arriving straight from Create Purchase Order: say what was saved, under
-          which number, and what the next step is. */}
-      {/* Step 4 of the owner's four: the saved order, to print or view, and what comes next. */}
+      {/* Arriving straight from Create Purchase Order: step 4 of the owner's four (Print/View),
+          what was saved under which number, and what the next step is. */}
       {justSaved && (
         <>
           <StepBar current={3} label="Purchase order steps" />
