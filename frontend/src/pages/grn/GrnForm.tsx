@@ -23,15 +23,22 @@
  * server and never re-typed. Save is refused client-side the same way the
  * server refuses it — over-receipt, mixed suppliers, zero quantity — so a
  * mistake is caught before the round trip, not just after it.
+ *
+ * The owner's four steps run across this form and the GRN screen it opens:
+ * 1. Select Items → 2. Check Quantity → 3. Confirm (the check before saving)
+ * → 4. Print/View. A save is sent once (useSubmitOnce): a double click, a press
+ * after a lost answer, or the same receipt entered again after a reload is
+ * answered with the first GRN, never saved as a second one.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Save, Send, ArrowLeft, ArrowRight, AlertTriangle, X, ListPlus, PackagePlus,
+  Save, Send, ArrowLeft, ArrowRight, AlertTriangle, X, ListPlus, PackagePlus, CheckSquare,
   Truck, Info, FileText, Lock, History, Search, ChevronDown, ChevronUp, SlidersHorizontal, ClipboardCheck,
 } from 'lucide-react';
 import { api, qs, ApiError } from '../../lib/api';
+import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
@@ -48,10 +55,15 @@ import { ItemSelect, SupplierSelect } from '../../components/MasterSelect';
 import { useLookupOptions, fetchItemProfile, type SupplierOption } from '../../lib/masters';
 import { qty, money, today, text, formatDate, count } from '../../lib/format';
 import {
-  groupRows, groupState, toggleOne, toggleGroup, documentCount, lockedSupplier,
+  groupRows, groupState, toggleOne, toggleGroup, clearSelection,
 } from '../../lib/pickSelection';
+import {
+  GRN_BLOCK, grnBlockReason, grnSupplierOf, selectAllPoLines, selectAllNote, grnSelectionText, grnFormStep,
+  type GrnPickContext,
+} from '../../lib/grnPick';
 import { grnSaveOutcome } from '../../lib/grnQc';
 import { refreshAfterGrnChange } from '../../lib/grnRefresh';
+import './grn.css';
 
 type Mode = 'choose' | 'PO' | 'DIRECT';
 
@@ -118,6 +130,37 @@ interface LineDraft {
   location: string;
   remarks: string;
 }
+
+/**
+ * What POST /grn and PUT /grn/:id take: only what the user entered or picked, so the
+ * same receipt entered again carries the same idempotency key (lib/submission.ts).
+ */
+interface GrnPayload {
+  mode: 'PO' | 'DIRECT';
+  supplierId?: number | null;
+  grnTypeId: number | null;
+  grnDate: string;
+  invoiceNo: string;
+  invoiceDate: string | null;
+  challanNo: string;
+  challanDate: string | null;
+  transporterName: string;
+  vehicleNo: string;
+  driverName: string;
+  lrNo: string;
+  lrDate: string | null;
+  remarks: string;
+  post: boolean;
+  lines: {
+    id: number | null; poLineId: number | null; itemId: number | null;
+    grnQty: string; invoiceQty: string | null; rate?: string;
+    batchNo: string; packageCount: string | null; packingType: string;
+    expiryDate: string | null; labelCount: string | null; labelQty: string | null;
+    location: string; remarks: string;
+  }[];
+}
+
+interface GrnSaved { id: number; grn_no: string; qc_status?: string }
 
 const newUid = () => `l-${Math.random().toString(36).slice(2)}-${Date.now()}`;
 const amountOf = (l: LineDraft) => Number(l.grnQty || 0) * Number(l.rate || 0);
@@ -187,10 +230,8 @@ export default function GrnForm() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [review, setReview] = useState<{ post: boolean } | null>(null);
-  // A second click can land before React has re-rendered the button as disabled,
-  // so 'loading' alone does not stop a double submit. This flag is set
-  // synchronously, the moment the first click is handled.
-  const submitting = useRef(false);
+  // What the last Select All left out and why, under the list until the selection changes.
+  const [pickNote, setPickNote] = useState<{ tone: 'info' | 'warning'; text: string } | null>(null);
   // Optional per-line details (batch, packing, labels, location, remark) are
   // tucked under each line so the table shows what must be entered first.
   const [openDetails, setOpenDetails] = useState<Set<string>>(new Set());
@@ -385,31 +426,53 @@ export default function GrnForm() {
 
   // The one supplier this GRN is for: what is ticked, or — when adding to a
   // GRN that already has lines — the supplier those lines belong to.
-  const lockSupplierId = lockedSupplier(picked, (r) => r.supplier_id)
-    ?? (pickerOpen && distinctSuppliers.length > 0 ? distinctSuppliers[0]![0] : null);
-  const lockSupplierName = lockSupplierId == null ? ''
-    : ([...picked.values()][0]?.supplier_name ?? distinctSuppliers.find(([sid]) => sid === lockSupplierId)?.[1] ?? '');
   const onGrnAlready = useMemo(
     () => new Set(pickerOpen ? lines.map((l) => l.poLineId).filter((v): v is number => v != null) : []),
     [lines, pickerOpen],
   );
+  const pickCtx: GrnPickContext = {
+    onGrnAlready,
+    grnSupplierId: pickerOpen && distinctSuppliers.length > 0 ? distinctSuppliers[0]![0] : null,
+  };
+  const lockSupplierId = grnSupplierOf(picked, pickCtx);
+  const lockSupplierName = lockSupplierId == null ? ''
+    : ([...picked.values()][0]?.supplier_name ?? distinctSuppliers.find(([sid]) => sid === lockSupplierId)?.[1] ?? '');
 
   /** Why a PO line cannot be ticked right now, or `null` if it can. */
-  const blockReason = (r: PoItemRow): string | null => {
-    if (onGrnAlready.has(r.po_line_id)) return 'Already on this GRN';
-    if (!r.is_receivable) return 'Nothing pending to receive';
-    if (lockSupplierId != null && r.supplier_id !== lockSupplierId) return 'Different supplier';
-    return null;
-  };
+  const blockReason = (r: PoItemRow): string | null => grnBlockReason(r, picked, pickCtx);
   const canPick = (r: PoItemRow) => blockReason(r) === null;
 
+  /** A tap on another supplier's PO says why it cannot be added, and what to do instead. */
+  const explainOtherSupplier = (r: PoItemRow) => toast.warning(
+    `${r.po_no} cannot go on this GRN`,
+    `It is from ${r.supplier_name}. One GRN is for one supplier (${lockSupplierName}). `
+    + `Save this GRN first, then make a separate GRN for ${r.po_no}.`,
+  );
+
   const pickLine = (r: PoItemRow) => {
-    if (!canPick(r) && !picked.has(r.po_line_id)) return;
+    if (!canPick(r) && !picked.has(r.po_line_id)) {
+      if (blockReason(r) === GRN_BLOCK.OTHER_SUPPLIER) explainOtherSupplier(r);
+      return;
+    }
+    setPickNote(null);
     setPicked((prev) => toggleOne(prev, r, poLineIdOf));
   };
-  const pickPo = (rows: PoItemRow[]) => setPicked((prev) => toggleGroup(prev, rows, poLineIdOf, canPick));
+  const pickPo = (rows: PoItemRow[]) => {
+    setPickNote(null);
+    setPicked((prev) => toggleGroup(prev, rows, poLineIdOf, canPick));
+  };
+  /** Select All: every listed line that can go on this GRN; the note says what was left out and why. */
+  const pickAllListed = () => {
+    const result = selectAllPoLines(picked, poGroups, pickCtx);
+    setPicked(result.picked);
+    const supplier = [...result.picked.values()][0]?.supplier_name ?? lockSupplierName;
+    setPickNote(selectAllNote(result, supplier));
+  };
+  const clearPicks = () => {
+    setPicked(clearSelection<PoItemRow>());
+    setPickNote(null);
+  };
 
-  const pickedPoCount = documentCount(picked, poIdOf);
   const pickedPoNos = useMemo(() => [...new Set([...picked.values()].map((r) => r.po_no))], [picked]);
 
   /** Step 1 -> Step 2: the ticked PO lines become the GRN lines. Anything already
@@ -428,7 +491,7 @@ export default function GrnForm() {
     const already = new Set(lines.map((l) => l.poLineId));
     const added = [...picked.values()].filter((r) => !already.has(r.po_line_id)).map(draftFromPoRow);
     setLines((ls) => [...ls, ...added]);
-    setPicked(new Map());
+    clearPicks();
     setPickerOpen(false);
     if (added.length > 0) toast.success(`${added.length} item(s) added`, 'Check the quantities before saving.');
   }
@@ -479,41 +542,45 @@ export default function GrnForm() {
   function chooseMode(next: Mode) {
     setMode(next);
     setLines([]);
-    setPicked(new Map());
+    clearPicks();
     setErrors({});
     setStep('select');
   }
 
   /* ── Save ──────────────────────────────────────────────────────────────── */
 
-  const save = useMutation({
-    mutationFn: ({ post }: { post: boolean }) => {
-      const payload = {
-        mode,
-        supplierId: mode === 'DIRECT' ? directSupplierId : undefined,
-        grnTypeId, grnDate, invoiceNo, invoiceDate: invoiceDate || null,
-        challanNo, challanDate: challanDate || null,
-        transporterName, vehicleNo, driverName, lrNo, lrDate: lrDate || null,
-        remarks, post,
-        lines: lines.map((l) => ({
-          id: l.id, poLineId: l.poLineId, itemId: l.itemId,
-          grnQty: l.grnQty, invoiceQty: l.invoiceQty || null,
-          rate: mode === 'DIRECT' ? l.rate : undefined,
-          batchNo: l.batchNo, packageCount: l.packageCount || null, packingType: l.packingType,
-          expiryDate: l.expiryDate || null, labelCount: l.labelCount || null, labelQty: l.labelQty || null,
-          location: l.location, remarks: l.remarks,
-        })),
-      };
-      return isEdit
-        ? api.put<{ id: number; grn_no: string; qc_status?: string }>(`/grn/${id}`, payload)
-        : api.post<{ id: number; grn_no: string; qc_status?: string }>('/grn', payload);
-    },
-    onSuccess: (res, vars) => {
+  const buildPayload = (post: boolean): GrnPayload => ({
+    mode: mode === 'DIRECT' ? 'DIRECT' : 'PO', // the form saves only once a mode is chosen
+    supplierId: mode === 'DIRECT' ? directSupplierId : undefined,
+    grnTypeId, grnDate, invoiceNo, invoiceDate: invoiceDate || null,
+    challanNo, challanDate: challanDate || null,
+    transporterName, vehicleNo, driverName, lrNo, lrDate: lrDate || null,
+    remarks, post,
+    lines: lines.map((l) => ({
+      id: l.id, poLineId: l.poLineId, itemId: l.itemId,
+      grnQty: l.grnQty, invoiceQty: l.invoiceQty || null,
+      rate: mode === 'DIRECT' ? l.rate : undefined,
+      batchNo: l.batchNo, packageCount: l.packageCount || null, packingType: l.packingType,
+      expiryDate: l.expiryDate || null, labelCount: l.labelCount || null, labelQty: l.labelQty || null,
+      location: l.location, remarks: l.remarks,
+    })),
+  });
+
+  // A GRN without an invoice number had no duplicate check at all, and a press after
+  // a lost answer (or the same receipt entered again after a reload) saved a second GRN
+  // and a second stock movement. One key per receipt, kept across a reload: the server
+  // answers a repeat with the first GRN.
+  const save = useSubmitOnce({
+    formId: isEdit ? `grn-edit-${id}` : 'grn-create',
+    send: (payload: GrnPayload, key) => (isEdit
+      ? api.put<GrnSaved>(`/grn/${id}`, payload, { idempotencyKey: key })
+      : api.post<GrnSaved>('/grn', payload, { idempotencyKey: key })),
+    onSuccess: (res, payload) => {
       setReview(null);
       // 'Save changes' on a posted GRN also sends post: true; it was announced as 'GRN
       // posted'. Items that need quality inspection are held out of stock until QC
       // passes them.
-      const outcome = grnSaveOutcome({ postedEdit: isPostedEdit, post: vars.post, qcStatus: res.qc_status, grnNo: res.grn_no });
+      const outcome = grnSaveOutcome({ postedEdit: isPostedEdit, post: payload.post, qcStatus: res.qc_status, grnNo: res.grn_no });
       toast.success(outcome.title, outcome.detail);
       // The GRN screen, the PO screen and the QC queue as well as the lists: the GRN
       // screen showed its copy from before the save (2026-10-17 E2E run, S3-D8).
@@ -522,7 +589,9 @@ export default function GrnForm() {
       navigate(`/grn/${res.id}`, { state: { justSaved: outcome.justSaved } });
     },
     onError: (err) => {
-      setReview(null);
+      // No answer, or the server cannot tell yet: the check stays open with the same
+      // details, so pressing its button again sends the same key and cannot save twice.
+      if (!isOutcomeUnknown(err)) setReview(null);
       if (err instanceof ApiError) setErrors(err.fieldErrors);
       toast.fromError(err);
     },
@@ -580,7 +649,23 @@ export default function GrnForm() {
                 onClick={() => setMoreFilters((v) => !v)}>
           More filters{activeFilters > 0 ? ` (${activeFilters})` : ''}
         </Button>
+        <div className="row grn-pick-actions">
+          <Button variant="secondary" icon={<CheckSquare size={15} />}
+                  disabled={!poRows.some((r) => canPick(r) && !picked.has(r.po_line_id))}
+                  title="Tick every item in the list that can go on this GRN"
+                  onClick={pickAllListed}>
+            Select All
+          </Button>
+          <Button variant="ghost" icon={<X size={15} />} disabled={picked.size === 0} onClick={clearPicks}>
+            Clear Selection
+          </Button>
+        </div>
       </div>
+      {pickNote && (
+        <div style={{ padding: '0 var(--sp-4)' }}>
+          <HelpStrip tone={pickNote.tone}>{pickNote.text}</HelpStrip>
+        </div>
+      )}
 
       {moreFilters && (
         <div className="form-grid" style={{ padding: '0 var(--sp-4) var(--sp-3)' }}>
@@ -634,7 +719,7 @@ export default function GrnForm() {
         />
       ) : (
         <div className="pick-wrap">
-          <table className="pick-table">
+          <table className="pick-table grn-pick">
             <thead>
               <tr>
                 <th style={{ width: 46 }} />
@@ -653,7 +738,7 @@ export default function GrnForm() {
                 const otherSupplier = lockSupplierId != null && head.supplier_id !== lockSupplierId;
                 return [
                   <tr key={`g${g.key}`} className={`pick-group ${pickable ? '' : 'is-blocked'}`}
-                      onClick={() => { if (pickable) pickPo(g.rows); }}>
+                      onClick={() => { if (pickable) pickPo(g.rows); else if (otherSupplier) explainOtherSupplier(head); }}>
                     <td>
                       <TriCheck state={state} disabled={!pickable} onChange={() => pickPo(g.rows)}
                                 label={`Select all pending items of PO ${head.po_no}`} />
@@ -696,14 +781,14 @@ export default function GrnForm() {
                             <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
                           )}
                           {/* The different-supplier reason is already stated once on the PO row. */}
-                          {reason && reason !== 'Different supplier' && <span className="pick-reason">{reason}</span>}
+                          {reason && reason !== GRN_BLOCK.OTHER_SUPPLIER && <span className="pick-reason">{reason}</span>}
                         </td>
-                        <td className="right num">{qty(r.po_qty)} {text(r.uom_code)}</td>
-                        <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(r.received_qty)}</td>
-                        <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
+                        <td className="right num" data-label="Ordered">{qty(r.po_qty)} {text(r.uom_code)}</td>
+                        <td className="right num" data-label="Already received" style={{ color: 'var(--text-muted)' }}>{qty(r.received_qty)}</td>
+                        <td className="right num" data-label="Pending to receive" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
                           {qty(r.pending_grn_qty)} {text(r.uom_code)}
                         </td>
-                        <td className="right num">{money(r.final_rate, 4)}</td>
+                        <td className="right num grn-pick-rate">{money(r.final_rate, 4)}</td>
                       </tr>
                     );
                   }),
@@ -796,9 +881,8 @@ export default function GrnForm() {
       {!isEdit && mode !== 'choose' && (
         <div className="row" style={{ flexWrap: 'wrap', gap: 'var(--sp-3)', marginBottom: 'var(--sp-2)' }}>
           <div className="grow">
-            {mode === 'PO'
-              ? <StepBar steps={['Choose what arrived', 'Fill receipt details', 'Check and save']} current={review ? 2 : onSelectStep ? 0 : 1} />
-              : <StepBar steps={['Fill receipt details', 'Check and save']} current={review ? 1 : 0} />}
+            {/* The owner's four steps; the fourth, Print/View, is the GRN screen a save opens. */}
+            <StepBar current={grnFormStep({ mode, selecting: onSelectStep, reviewing: review !== null, lineCount: lines.length })} />
           </div>
           <Button variant="ghost" size="sm" onClick={() => chooseMode('choose')} style={{ marginBottom: 'var(--sp-4)' }}>
             {mode === 'PO' ? 'Switch to Direct GRN or go back' : 'Switch to Against PO or go back'}
@@ -819,15 +903,13 @@ export default function GrnForm() {
 
           <SelectionBar
             empty={picked.size === 0}
-            text={picked.size === 0
-              ? 'Nothing selected yet'
-              : `${count(picked.size)} item(s) selected from ${count(pickedPoCount)} PO(s)`}
+            text={grnSelectionText(picked)}
             sub={picked.size === 0
               ? 'Tick a purchase order, or tick items, to continue.'
               : `Supplier: ${lockSupplierName} · PO: ${pickedPoNos.join(', ')}`}
           >
             {picked.size > 0 && (
-              <Button variant="ghost" icon={<X size={14} />} onClick={() => setPicked(new Map())}>Clear</Button>
+              <Button variant="ghost" icon={<X size={14} />} onClick={clearPicks}>Clear Selection</Button>
             )}
             <Button variant="primary" size="lg" disabled={picked.size === 0} iconRight={<ArrowRight size={16} />}
                     onClick={continueWithPicks}>
@@ -960,7 +1042,7 @@ export default function GrnForm() {
           actions={
             mode === 'PO' ? (
               isEdit && !isPostedEdit ? (
-                <Button variant="secondary" size="sm" icon={<ListPlus size={14} />} onClick={() => { setPicked(new Map()); setPickerOpen(true); }}>
+                <Button variant="secondary" size="sm" icon={<ListPlus size={14} />} onClick={() => { clearPicks(); setPickerOpen(true); }}>
                   Add PO items
                 </Button>
               ) : undefined
@@ -993,7 +1075,7 @@ export default function GrnForm() {
             />
           ) : (
             <div className="table-wrap" style={{ overflowX: 'auto' }}>
-              <table className="table table-compact" style={{ minWidth: 1060 }}>
+              <table className="table table-compact grn-lines">
                 <thead>
                   <tr>
                     <th style={{ width: 34 }}>#</th>
@@ -1016,14 +1098,14 @@ export default function GrnForm() {
                     const colCount = mode === 'PO' ? 11 : 10;
                     return [
                       <tr key={l.uid}>
-                        <td className="cell-muted num">{idx + 1}</td>
+                        <td className="cell-muted num grn-cell-index">{idx + 1}</td>
                         {mode === 'PO' && (
-                          <td>
+                          <td className="grn-cell-wide" data-label="PO No">
                             <div className="cell-code">{text(l.poNo)}</div>
                             {l.indentNo && <div className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }}>Indent {l.indentNo}</div>}
                           </td>
                         )}
-                        <td>
+                        <td className="grn-cell-wide" data-label={`Item ${idx + 1}`}>
                           <div className="row" style={{ gap: 4 }}>
                             <span className="cell-code">{l.itemCode}</span>
                             {l.itemId != null && (
@@ -1040,17 +1122,22 @@ export default function GrnForm() {
                             MLN: {l.mlnNo ?? 'given when posted'}
                           </div>
                         </td>
-                        <td className="right num cell-muted">{l.orderQty != null ? `${qty(l.orderQty)} ${text(l.uomCode)}` : '—'}</td>
-                        <td className="right num cell-muted">{l.previouslyReceivedQty != null ? qty(l.previouslyReceivedQty) : '—'}</td>
-                        <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
-                          {l.pendingGrnQty != null ? qty(l.pendingGrnQty) : '—'}
+                        <td className={`right num cell-muted ${l.orderQty == null ? 'grn-cell-none' : ''}`} data-label="Ordered">
+                          {l.orderQty != null ? `${qty(l.orderQty)} ${text(l.uomCode)}` : '—'}
                         </td>
-                        <td>
+                        <td className={`right num cell-muted ${l.previouslyReceivedQty == null ? 'grn-cell-none' : ''}`} data-label="Already received">
+                          {l.previouslyReceivedQty != null ? qty(l.previouslyReceivedQty) : '—'}
+                        </td>
+                        <td className={`right num ${l.pendingGrnQty == null ? 'grn-cell-none' : ''}`} data-label="Pending"
+                            style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
+                          {l.pendingGrnQty != null ? `${qty(l.pendingGrnQty)} ${text(l.uomCode)}` : '—'}
+                        </td>
+                        <td data-label="Bill Qty">
                           <Input numeric type="number" step="0.0001" min="0" className="input-sm" value={l.invoiceQty}
                                  placeholder="0" aria-label={`Bill quantity for ${l.itemCode}`}
                                  onChange={(e) => updateLine(l.uid, { invoiceQty: e.target.value })} />
                         </td>
-                        <td>
+                        <td data-label={`Received Qty *${l.uomCode ? ` (${l.uomCode})` : ''}`}>
                           <Input
                             numeric type="number" step="0.0001" min="0"
                             max={l.pendingGrnQty ?? undefined}
@@ -1073,7 +1160,7 @@ export default function GrnForm() {
                             </div>
                           )}
                         </td>
-                        <td>
+                        <td data-label="Rate">
                           {mode === 'DIRECT' ? (
                             <Input numeric type="number" step="0.0001" min="0" className="input-sm" value={l.rate}
                                    aria-label={`Rate for ${l.itemCode}`}
@@ -1082,8 +1169,8 @@ export default function GrnForm() {
                             <span className="cell-muted num" style={{ display: 'block', textAlign: 'right' }}>{money(l.rate, 4)}</span>
                           )}
                         </td>
-                        <td className="right num cell-strong">{money(amountOf(l))}</td>
-                        <td className="right">
+                        <td className="right num cell-strong" data-label="Amount">{money(amountOf(l))}</td>
+                        <td className="right grn-cell-actions">
                           <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }}>
                             <Button variant="ghost" size="sm" onClick={() => toggleDetails(l.uid)}
                                     icon={open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -1101,7 +1188,7 @@ export default function GrnForm() {
                         </td>
                       </tr>,
                       open && (
-                        <tr key={`${l.uid}-d`}>
+                        <tr key={`${l.uid}-d`} className="grn-line-details">
                           <td colSpan={colCount} style={{ background: 'var(--bg-inset)' }}>
                             <div className="form-grid" style={{ padding: 'var(--sp-2) 0' }}>
                               <Field label="Batch No"><Input className="input-sm" value={l.batchNo} onChange={(e) => updateLine(l.uid, { batchNo: e.target.value })} /></Field>
@@ -1197,6 +1284,7 @@ export default function GrnForm() {
         open={review !== null}
         onClose={() => { if (!save.isPending) setReview(null); }}
         closeOnOverlay={!save.isPending}
+        busy={save.isPending}
         size="lg"
         title="Check before you save"
         subtitle={isPostedEdit ? 'If this is correct, your changes will be saved.'
@@ -1208,16 +1296,14 @@ export default function GrnForm() {
             <Button variant="ghost" disabled={save.isPending} onClick={() => setReview(null)}>Go back and change</Button>
             <Button variant="primary" size="lg" loading={save.isPending}
                     icon={review?.post ? <Send size={16} /> : <Save size={16} />}
-                    onClick={() => {
-                      if (!review || submitting.current) return;
-                      submitting.current = true;
-                      save.mutate({ post: review.post }, { onSettled: () => { submitting.current = false; } });
-                    }}>
+                    onClick={() => { if (review) save.submit(buildPayload(review.post)); }}>
               {isPostedEdit ? 'Yes, save changes' : review?.post ? 'Yes, post GRN' : 'Yes, save draft'}
             </Button>
           </>
         }
       >
+        {/* The page's own step bar is behind this check: the user still sees where they are. */}
+        {!isEdit && <div style={{ marginBottom: 'var(--sp-3)' }}><StepBar current={2} /></div>}
         <ReviewGrid cells={[
           { label: 'Supplier', value: text(mode === 'DIRECT' ? directSupplier?.supplier_name : distinctSuppliers[0]?.[1]) },
           { label: 'GRN date', value: formatDate(grnDate) },
@@ -1288,7 +1374,7 @@ export default function GrnForm() {
         footer={
           <>
             <span className="grow" style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)' }}>
-              {count(picked.size)} item(s) selected{picked.size > 0 ? ` from ${count(pickedPoCount)} PO(s)` : ''}
+              {grnSelectionText(picked)}
             </span>
             <Button variant="ghost" onClick={() => setPickerOpen(false)}>Cancel</Button>
             <Button variant="primary" disabled={picked.size === 0} onClick={addSelectedPoLines}>
