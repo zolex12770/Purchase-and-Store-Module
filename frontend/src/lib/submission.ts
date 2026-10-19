@@ -262,8 +262,10 @@ export function useSubmitGuard(): SubmitGuard {
 
 /** The submission key of one form; with a formId it survives a reload of the page. */
 export function useSubmissionKey(formId?: string): SubmissionKey {
+  const lastFormIdRef = useRef<string | undefined>(formId);
   const ref = useRef<SubmissionKey | null>(null);
-  if (ref.current === null) {
+  if (ref.current === null || lastFormIdRef.current !== formId) {
+    lastFormIdRef.current = formId;
     ref.current = new SubmissionKey(formId ? { storageKey: `zolex.submission.${formId}`, storage: sessionStore() } : {});
   }
   return ref.current;
@@ -311,6 +313,11 @@ export function useSubmitOnce<P, R = unknown>(options: SubmitOnceOptions<P, R>) 
   const submit = useCallback((payload: P) => pressSubmit(guard, keys, payload, mutate), [guard, keys, mutate]);
   const renew = useCallback(() => keys.renew(), [keys]);
 
+  const reset = useCallback(() => {
+    keys.renew();
+    mutation.reset();
+  }, [keys, mutation]);
+
   return {
     /** Sends the payload once; false (nothing sent) while an earlier press is still out. */
     submit,
@@ -320,6 +327,6 @@ export function useSubmitOnce<P, R = unknown>(options: SubmitOnceOptions<P, R>) 
     renew,
     error: mutation.error,
     data: mutation.data,
-    reset: mutation.reset,
+    reset,
   };
 }

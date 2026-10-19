@@ -227,3 +227,116 @@ describe('pressSubmit and afterSubmission: what useSubmitOnce does on each press
     expect(sent[1]).not.toBe(sent[0]);
   });
 });
+
+describe('regression tests: form-reset submission key renewal and request identity preservation', () => {
+  const payloadA = { recipientUserId: 10, lines: [{ itemId: 101, issueQty: 5 }], purpose: 'Initial Issue' };
+  const payloadB = { recipientUserId: 10, lines: [{ itemId: 101, issueQty: 6 }], purpose: 'Modified Issue' };
+
+  it('identical consecutive new entries after successful response: receives a new submission key', () => {
+    const storage = memoryStorage();
+    const guard = new SubmitGuard();
+    const keys = new SubmissionKey({ storageKey: 'zolex.submission.direct-issue', storage, makeKey: counter });
+
+    const sent: string[] = [];
+    // 1st entry: submitted and succeeds
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    afterSubmission(guard, keys, { ok: true });
+
+    // 2nd entry: identical fields submitted consecutively for a new record
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    afterSubmission(guard, keys, { ok: true });
+
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toMatch(/^key-/);
+    expect(sent[1]).toMatch(/^key-/);
+    expect(sent[1]).not.toBe(sent[0]);
+  });
+
+  it('retrying the same logical request after a lost response preserves key, avoiding duplicate business record', () => {
+    const storage = memoryStorage();
+    const guard = new SubmitGuard();
+    const keys = new SubmissionKey({ storageKey: 'zolex.submission.direct-issue', storage, makeKey: counter });
+
+    const sent: string[] = [];
+    // 1st attempt: response lost (network error / timeout / 500)
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    afterSubmission(guard, keys, { ok: false, error: new ApiError(0, 'NETWORK_ERROR', 'Network connection lost') });
+
+    // Client retries with the same logical payload
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toBe(sent[0]); // Must preserve key!
+  });
+
+  it('closing and reopening a modal without form reset preserves key across reload/modal reopen for retry', () => {
+    const storage = memoryStorage();
+    let guard = new SubmitGuard();
+    let keys = new SubmissionKey({ storageKey: 'zolex.submission.direct-issue', storage, makeKey: counter });
+
+    const sent: string[] = [];
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    // Lost response
+    afterSubmission(guard, keys, { ok: false, error: new ApiError(0, 'TIMEOUT', 'Request timeout') });
+
+    // Modal is closed and reopened without reset (or page reloaded):
+    guard = new SubmitGuard();
+    keys = new SubmissionKey({ storageKey: 'zolex.submission.direct-issue', storage, makeKey: counter });
+
+    // User submits same pending payload again
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toBe(sent[0]); // Must be preserved across modal reopen / reload!
+  });
+
+  it('resetting a form to create a genuinely new record renews the submission key even for identical details', () => {
+    const storage = memoryStorage();
+    const guard = new SubmitGuard();
+    const keys = new SubmissionKey({ storageKey: 'zolex.submission.direct-issue', storage, makeKey: counter });
+
+    const sent: string[] = [];
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    // Failed or abandoned submission
+    afterSubmission(guard, keys, { ok: false, error: new ApiError(409, 'CONFLICT', 'Still running', [], { idempotency: 'IN_PROGRESS' }) });
+
+    // User explicitly clicks Reset Form / New Form:
+    keys.renew();
+
+    // User now enters identical details for a genuinely new record:
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).not.toBe(sent[0]); // Must be renewed!
+  });
+
+  it('a changed form payload is never sent with the old key', () => {
+    const storage = memoryStorage();
+    const guard = new SubmitGuard();
+    const keys = new SubmissionKey({ storageKey: 'zolex.submission.direct-issue', storage, makeKey: counter });
+
+    const sent: string[] = [];
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    afterSubmission(guard, keys, { ok: false, error: new ApiError(500, 'SERVER_ERROR', 'Internal error') });
+
+    // User edits the payload:
+    pressSubmit(guard, keys, payloadB, (v) => sent.push(v.key));
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).not.toBe(sent[0]); // New payload gets fresh key!
+  });
+
+  it('retrying after validation error (422) with modified payload uses new key; with same payload runs safely', () => {
+    const storage = memoryStorage();
+    const guard = new SubmitGuard();
+    const keys = new SubmissionKey({ storageKey: 'zolex.submission.direct-issue', storage, makeKey: counter });
+
+    const validationErr = new ApiError(422, 'VALIDATION_ERROR', 'Validation failed: issueQty must be positive');
+    expect(isOutcomeUnknown(validationErr)).toBe(false);
+
+    const sent: string[] = [];
+    pressSubmit(guard, keys, payloadA, (v) => sent.push(v.key));
+    afterSubmission(guard, keys, { ok: false, error: validationErr });
+
+    // User corrects the error (payload changes to payloadB)
+    pressSubmit(guard, keys, payloadB, (v) => sent.push(v.key));
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).not.toBe(sent[0]);
+  });
+});

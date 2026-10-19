@@ -5,7 +5,7 @@
  * used anywhere in this codebase (SRS §25).
  */
 import { getDatabase, type Queryable, type Database } from './driver.js';
-import { noteTransactionCommitted } from '../core/request-scope.js';
+import { noteTransactionCommitted, getCurrentClaimId } from '../core/request-scope.js';
 
 export { getDatabase, closeDatabase, databaseLabel, type Queryable, type Database } from './driver.js';
 
@@ -38,7 +38,14 @@ export async function execute(sql: string, params: unknown[] = []): Promise<numb
 /** Run `fn` inside a transaction (see ADR-005 for why this is mandatory for documents). */
 export async function withTransaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> {
   const db: Database = await getDatabase();
-  const result = await db.transaction(fn);
+  const claimId = getCurrentClaimId();
+  const result = await db.transaction(async (tx) => {
+    const res = await fn(tx);
+    if (claimId) {
+      await tx.query(`UPDATE idempotency_keys SET state = 'UNCERTAIN' WHERE id = $1`, [claimId]);
+    }
+    return res;
+  });
   // A request that fails after this point may have saved its document: an idempotent
   // retry of it must not run again (core/idempotency.ts).
   noteTransactionCommitted();

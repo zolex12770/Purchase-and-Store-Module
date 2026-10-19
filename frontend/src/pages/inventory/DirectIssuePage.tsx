@@ -235,6 +235,7 @@ export default function DirectIssuePage() {
     setPurpose('Machine maintenance & internal store issue');
     setFormRemarks('');
     setLines([{ itemId: null, itemCode: '', itemDescription: '', uomCode: '', availableStock: 0, issueQty: '1', remarks: '' }]);
+    createIssue.reset();
   };
 
   const handleLineItemSelect = (index: number, selected: ItemOption | null) => {

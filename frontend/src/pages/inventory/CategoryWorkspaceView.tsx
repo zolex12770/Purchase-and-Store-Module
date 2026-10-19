@@ -465,6 +465,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
       setMoveWeightKg('');
       setMoveNotes('');
       setMoveRefDoc('');
+      movement.reset();
       void qc.invalidateQueries({ queryKey: ['inventory-category-summary', category] });
       void qc.invalidateQueries({ queryKey: ['inventory-category-items', category] });
       void qc.invalidateQueries({ queryKey: ['inventory-category-txns', category] });
@@ -483,6 +484,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
       toast.success(res.message);
       setReversingTxn(null);
       setTxnReverseReason('');
+      reverseTxn.reset();
       void qc.invalidateQueries({ queryKey: ['inventory-category-summary', category] });
       void qc.invalidateQueries({ queryKey: ['inventory-category-items', category] });
       void qc.invalidateQueries({ queryKey: ['inventory-category-txns', category] });

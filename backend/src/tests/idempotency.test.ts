@@ -576,19 +576,81 @@ describe('a first attempt that failed', () => {
       }
     });
 
-    it('cut off by a server restart (a claim older than this process, still running): refused 409', async () => {
+    it('cut off by a server restart before commit (uncommitted IN_PROGRESS): safely reclaimed and re-executed under the same key', async () => {
       const key = newKey();
       await query(
         `INSERT INTO idempotency_keys (user_id, idempotency_key, method, route_path, body_hash, created_at)
          VALUES ($1, $2, 'POST', '/probe', $3, now() - interval '1 hour')`,
-        [adminUserId, key, (await import('../core/idempotency.js')).bodyHash({ note: 'cut off' })],
+        [adminUserId, key, (await import('../core/idempotency.js')).bodyHash({ note: 'reclaim me' })],
       );
-      const started = Date.now();
-      const retry = await request(probe).post('/probe').set(KEY, key).send({ note: 'cut off' });
+      // The claim was abandoned before commit: the retry reclaims the claim and executes successfully
+      const retry = await request(probe).post('/probe').set(KEY, key).send({ note: 'reclaim me' });
+      expect(retry.status).toBe(201);
+      expect(retry.body.data).toEqual({ saved: 'reclaim me' });
+      expect(await probeRows('reclaim me')).toBe(1);
+
+      // Subsequent retry replays the saved answer
+      const again = await request(probe).post('/probe').set(KEY, key).send({ note: 'reclaim me' });
+      expect(again.status).toBe(201);
+      expect(again.headers['idempotent-replay']).toBe('true');
+      expect(again.body).toEqual(retry.body);
+      expect(await probeRows('reclaim me')).toBe(1);
+    });
+
+    it('cut off by a server restart after commit (committed UNCERTAIN): refused 409 without executing business logic a second time', async () => {
+      const key = newKey();
+      await query(
+        `INSERT INTO idempotency_keys (user_id, idempotency_key, method, route_path, body_hash, state, created_at)
+         VALUES ($1, $2, 'POST', '/probe', $3, 'UNCERTAIN', now() - interval '1 hour')`,
+        [adminUserId, key, (await import('../core/idempotency.js')).bodyHash({ note: 'already committed' })],
+      );
+      // Simulate that the business transaction committed 1 probe row before crash
+      await query('INSERT INTO idem_probe (note) VALUES ($1)', ['already committed']);
+      expect(await probeRows('already committed')).toBe(1);
+
+      const retry = await request(probe).post('/probe').set(KEY, key).send({ note: 'already committed' });
       expect(retry.status).toBe(409);
       expect(retry.body.error.details).toEqual({ idempotency: 'UNCERTAIN' });
-      expect(Date.now() - started).toBeLessThan(5_000);
-      expect(await probeRows('cut off')).toBe(0);
+      expect(retry.body.error.message).toMatch(/may already be saved/);
+      // Business logic must NOT have executed again
+      expect(await probeRows('already committed')).toBe(1);
+    });
+
+    it('concurrent retries during restart recovery: exactly one reclaims and executes, concurrent retry gets replay', async () => {
+      const key = newKey();
+      await query(
+        `INSERT INTO idempotency_keys (user_id, idempotency_key, method, route_path, body_hash, created_at)
+         VALUES ($1, $2, 'POST', '/probe', $3, now() - interval '1 hour')`,
+        [adminUserId, key, (await import('../core/idempotency.js')).bodyHash({ note: 'concurrent reclaim' })],
+      );
+
+      const [res1, res2] = await Promise.all([
+        request(probe).post('/probe').set(KEY, key).send({ note: 'concurrent reclaim' }),
+        request(probe).post('/probe').set(KEY, key).send({ note: 'concurrent reclaim' }),
+      ]);
+
+      expect(res1.status).toBe(201);
+      expect(res2.status).toBe(201);
+      // Exactly one was the original run, the other was a replay
+      const replayCount = (res1.headers['idempotent-replay'] === 'true' ? 1 : 0) + (res2.headers['idempotent-replay'] === 'true' ? 1 : 0);
+      expect(replayCount).toBe(1);
+      // Exactly one probe row created in DB
+      expect(await probeRows('concurrent reclaim')).toBe(1);
+    });
+
+    it('completed before restart (DONE state): replays response across restart without re-executing', async () => {
+      const key = newKey();
+      await query(
+        `INSERT INTO idempotency_keys (user_id, idempotency_key, method, route_path, body_hash, state, status_code, response_json, created_at)
+         VALUES ($1, $2, 'POST', '/probe', $3, 'DONE', 201, '{"success":true,"data":{"saved":"prior done"}}'::jsonb, now() - interval '1 hour')`,
+        [adminUserId, key, (await import('../core/idempotency.js')).bodyHash({ note: 'prior done' })],
+      );
+
+      const res = await request(probe).post('/probe').set(KEY, key).send({ note: 'prior done' });
+      expect(res.status).toBe(201);
+      expect(res.headers['idempotent-replay']).toBe('true');
+      expect(res.body.data).toEqual({ saved: 'prior done' });
+      expect(await probeRows('prior done')).toBe(0);
     });
   });
 });

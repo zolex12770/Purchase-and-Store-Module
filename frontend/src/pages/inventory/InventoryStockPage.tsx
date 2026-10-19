@@ -553,6 +553,7 @@ export default function InventoryStockPage() {
       setAdjActualCount('');
       setAdjFindings('');
       setAdjRemarks('');
+      adjustment.reset();
       void qc.invalidateQueries({ queryKey: ['inventory-stock'] });
       void qc.invalidateQueries({ queryKey: ['inventory-ledger'] });
       void qc.invalidateQueries({ queryKey: ['inventory-adjustments'] });
@@ -581,6 +582,7 @@ export default function InventoryStockPage() {
       toast.success(res.message);
       setReversingAdj(null);
       setReverseReason('');
+      reverseAdj.reset();
       void qc.invalidateQueries({ queryKey: ['inventory-stock'] });
       void qc.invalidateQueries({ queryKey: ['inventory-ledger'] });
       void qc.invalidateQueries({ queryKey: ['inventory-adjustments'] });

@@ -66,7 +66,9 @@ export const IDEMPOTENCY_RETENTION_HOURS = 24;
     (The embedded database is opened by one process only; with several processes on a
     PostgreSQL server a claim made by an older process still running would be taken for
     one cut off, which refuses a repeat rather than running it twice.) */
-const PROCESS_STARTED_AT = Date.now();
+let processStartedAt = Date.now();
+export const getProcessStartedAt = () => processStartedAt;
+export const setProcessStartedAtForTest = (ms: number) => { processStartedAt = ms; };
 
 type KeyState = 'IN_PROGRESS' | 'DONE' | 'UNCERTAIN';
 
@@ -170,7 +172,25 @@ async function claim(
     if (row.state === 'UNCERTAIN') throw uncertain();
 
     const first = running.get(`${userId}:${key}`);
-    if (!first && new Date(row.created_at).getTime() < PROCESS_STARTED_AT) throw uncertain();
+    if (!first && new Date(row.created_at).getTime() < getProcessStartedAt()) {
+      // The claim is from an earlier process that terminated while IN_PROGRESS.
+      // If a transaction had committed before crash, state was atomically marked UNCERTAIN
+      // inside withTransaction. An IN_PROGRESS state proves no business transaction committed,
+      // so this request is safe to reclaim and re-execute.
+      // We reclaim atomically so concurrent retries do not execute duplicates.
+      const reclaimed = await queryOne<{ id: string }>(
+        `UPDATE idempotency_keys
+            SET created_at = now()
+          WHERE id = $1 AND state = 'IN_PROGRESS' AND created_at < $2
+         RETURNING id`,
+        [row.id, new Date(getProcessStartedAt())],
+      );
+      if (reclaimed) {
+        return { kind: 'claimed', id: String(reclaimed.id) };
+      }
+      // Another concurrent retry won the reclaim race; loop to wait for it.
+      continue;
+    }
     const left = deadline - Date.now();
     if (left <= 0) throw stillRunning();
     await waitFor(first, first ? left : Math.min(idempotencyTiming.pollMs, left));
@@ -251,7 +271,7 @@ function runClaimed(res: Response, next: NextFunction, slot: string, claimId: st
     }) as Response['send'];
 
     next();
-  });
+  }, claimId);
 }
 
 /**
