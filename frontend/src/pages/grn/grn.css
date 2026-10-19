@@ -1,0 +1,51 @@
+/* Receive Material (GRN) at tablet and phone widths (W2, 2026-10-19).
+   At 390 px the PO pick-list showed its "Pending to receive" column only after
+   scrolling the table sideways, and the receipt lines put the received-quantity
+   box 700 px to the right inside a 1,060 px table. Scoped to the GRN form. */
+
+/* Select All and Clear Selection, beside the search. */
+.grn-pick-actions { gap: var(--space-2); margin-left: auto; flex-wrap: wrap; }
+
+/* The receipt lines: a table on a wide screen ... */
+.grn-lines { min-width: 1060px; }
+
+@media (max-width: 900px) {
+  /* ... and one card per line below 900 px, every value under its own name. */
+  .grn-lines { min-width: 0; }
+  .grn-lines thead { display: none; }
+  .grn-lines, .grn-lines tbody { display: block; }
+  .grn-lines tbody tr {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border);
+  }
+  .grn-lines tbody td {
+    display: block; padding: var(--space-1); border-bottom: 0; text-align: left;
+    box-shadow: none; background: transparent;
+  }
+  .grn-lines tbody tr > td, .grn-lines tbody tr:nth-child(even) > td, .grn-lines tbody tr:hover > td { background: transparent; box-shadow: none; }
+  .grn-lines tbody td.right { text-align: left; }
+  .grn-lines tbody td[data-label]::before {
+    content: attr(data-label); display: block; margin-bottom: 2px;
+    font-size: var(--fs-12); font-weight: var(--fw-medium); color: var(--text-3);
+  }
+  .grn-lines tbody td.grn-cell-wide, .grn-lines tbody tr.grn-line-details > td { grid-column: 1 / -1; }
+  .grn-lines tbody td.grn-cell-index, .grn-lines tbody td.grn-cell-none { display: none; }
+  .grn-lines tbody td.grn-cell-actions .row { justify-content: flex-start !important; }
+  .grn-lines tbody td .input { width: 100%; }
+}
+
+@media (max-width: 640px) {
+  /* The PO pick-list: a PO, or an item and under it its three numbers in a row. */
+  .grn-pick thead { display: none; }
+  .grn-pick, .grn-pick tbody { display: block; }
+  .grn-pick tr { display: grid; grid-template-columns: 40px repeat(3, minmax(0, 1fr)); border-bottom: 1px solid var(--border-subtle); }
+  .grn-pick tr > td { display: block; border-bottom: 0; }
+  .grn-pick tr > td:first-child { grid-row: 1 / span 2; }
+  .grn-pick tr.pick-group > td:nth-child(n+2), .grn-pick tr.pick-line > td:nth-child(2) { grid-column: 2 / -1; text-align: left; }
+  .grn-pick tr.pick-line > td.right { text-align: left; }
+  .grn-pick tr.pick-line > td.grn-pick-rate { display: none; } /* the rate shows on the next step */
+  .grn-pick td[data-label]::before {
+    content: attr(data-label); display: block;
+    font-size: var(--fs-11); font-weight: var(--fw-medium); color: var(--text-3);
+  }
+}

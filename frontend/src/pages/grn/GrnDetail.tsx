@@ -4,12 +4,19 @@
  * Handles all three shapes a GRN can now have: single-PO (the old common
  * case), multi-PO (several purchase orders combined into one receipt, each
  * line still tracing its own PO), and Direct (no purchase order at all).
+ *
+ * Opened straight from Receive Material (or right after posting here), it is
+ * step 4 of the owner's four, Print/View: the step bar, what was saved, and
+ * Print / PDF / Labels within reach.
  */
 import { useEffect, useState } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Pencil, Send, Ban, Printer, Trash2, ShoppingCart, FileDown, Tag } from 'lucide-react';
 import { api } from '../../lib/api';
+import { useSubmitOnce, useSubmitGuard, isOutcomeUnknown } from '../../lib/submission';
+import { statusMeta } from '../../lib/status';
+import { grnSavedStep } from '../../lib/grnPick';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
@@ -19,7 +26,7 @@ import {
   DetailItem, DetailGrid, LoadingBlock, ErrorState,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
-import { HelpStrip } from '../../components/simple';
+import { HelpStrip, StepBar } from '../../components/simple';
 import { money, qty, formatDate, formatDateTime, count, text } from '../../lib/format';
 import { qcBadgeLabel, lineQc, hasLots, savedNote, type JustSaved } from '../../lib/grnQc';
 import { refreshAfterGrnChange } from '../../lib/grnRefresh';
@@ -101,7 +108,17 @@ interface GrnDoc {
 
 type ActionKind = 'post' | 'cancel' | 'delete';
 
+/**
+ * One screen per GRN: going from one GRN straight to another starts afresh. The router
+ * keeps the same component for /grn/:id, so the first GRN's unanswered post (and its
+ * submission key) would otherwise have been sent for the second.
+ */
 export default function GrnDetail() {
+  const { id } = useParams();
+  return <GrnDetailView key={id} />;
+}
+
+function GrnDetailView() {
   const { id } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -125,27 +142,56 @@ export default function GrnDetail() {
 
   const [action, setAction] = useState<ActionKind | null>(null);
   const [reason, setReason] = useState('');
+  // A post or cancel whose answer never came: said inside the dialog, beside the button
+  // to press again, as on Receive Material (a toast stays until closed and can cover it).
+  const [noAnswer, setNoAnswer] = useState<string | null>(null);
+  const failed = (fallback: string) => (err: unknown) => {
+    if (isOutcomeUnknown(err)) setNoAnswer(err instanceof Error ? err.message : 'No answer came back from the server.');
+    else toast.fromError(err, fallback);
+  };
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['grn-doc', id],
     queryFn: () => api.get<GrnDoc>(`/grn/${id}`),
   });
 
-  const run = useMutation({
-    mutationFn: (kind: ActionKind) =>
-      kind === 'delete'
-        ? api.del<{ message: string }>(`/grn/${id}`)
-        : api.post<{ message: string }>(`/grn/${id}/${kind}`, { reason: reason || undefined }),
-    onSuccess: (res, kind) => {
-      toast.success('GRN updated', res.message);
-      setAction(null); setReason('');
-      setJustSaved(null);
-      // The PO screen, the QC queue and the lists too: a post or a cancel moves them all.
-      void refreshAfterGrnChange(qc);
-      if (kind === 'delete') navigate('/grn');
-    },
-    onError: (err) => toast.fromError(err),
+  const done = (res: { message: string }, kind: ActionKind) => {
+    toast.success(kind === 'post' ? 'GRN posted' : kind === 'cancel' ? 'GRN cancelled' : 'Draft deleted', res.message);
+    setAction(null); setReason(''); setNoAnswer(null);
+    // Posted here: the GRN is done, so the screen shows step 4, Print/View, as after the form.
+    setJustSaved(kind === 'post' ? 'posted' : null);
+    // The PO screen, the QC queue and the lists too: a post or a cancel moves them all.
+    void refreshAfterGrnChange(qc);
+    if (kind === 'delete') navigate('/grn');
+  };
+  // Post and cancel move stock: each is sent once, and a press after a lost answer gets
+  // the first answer ("posted") instead of "already posted" (core/idempotency.ts).
+  const postGrn = useSubmitOnce({
+    formId: `grn-post-${id}`,
+    send: (payload: Record<string, never>, key) => api.post<{ message: string }>(`/grn/${id}/post`, payload, { idempotencyKey: key }),
+    onSuccess: (res) => done(res, 'post'),
+    onError: failed('The GRN was not posted'),
   });
+  const cancelGrn = useSubmitOnce({
+    formId: `grn-cancel-${id}`,
+    send: (payload: { reason: string }, key) => api.post<{ message: string }>(`/grn/${id}/cancel`, payload, { idempotencyKey: key }),
+    onSuccess: (res) => done(res, 'cancel'),
+    onError: failed('The GRN was not cancelled'),
+  });
+  // Deleting a draft moves nothing; the guard only stops a double click sending it twice.
+  const deleteGuard = useSubmitGuard();
+  const deleteDraft = useMutation({
+    mutationFn: () => api.del<{ message: string }>(`/grn/${id}`),
+    onSuccess: (res) => done(res, 'delete'),
+    onError: (err) => toast.fromError(err),
+    onSettled: () => deleteGuard.finish(),
+  });
+  const busy = postGrn.isPending || cancelGrn.isPending || deleteDraft.isPending;
+  const confirm = () => {
+    if (action === 'post') postGrn.submit({});
+    else if (action === 'cancel') cancelGrn.submit({ reason: reason.trim() });
+    else if (action === 'delete' && deleteGuard.start()) deleteDraft.mutate();
+  };
 
   if (isLoading) return <LoadingBlock label="Loading GRN…" />;
   if (error) return <ErrorState error={error} onRetry={() => void refetch()} />;
@@ -226,9 +272,28 @@ export default function GrnDetail() {
           number, where the material is now and what the next step is. Lines held for
           quality inspection are not in stock: the note said they were. */}
       {note && (
-        <HelpStrip tone="success">
-          <strong>{note.title}</strong>{' '}{note.text}
-        </HelpStrip>
+        <div className="no-print">
+          <div style={{ marginBottom: 'var(--sp-3)' }}>
+            <StepBar current={grnSavedStep(data.status)} />
+          </div>
+          <HelpStrip tone="success">
+            <strong>{note.title}</strong>{' '}{note.text}
+            {data.status !== 'DRAFT' && (
+              <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap', marginTop: 'var(--sp-2)' }}>
+                <Button variant="primary" icon={<Printer size={15} />} onClick={() => window.print()}>Print GRN</Button>
+                <Button variant="secondary" icon={<FileDown size={15} />}
+                        onClick={() => void download(`/grn/${id}/pdf`, `${data.grn_no}.pdf`)}>
+                  Download PDF
+                </Button>
+                {isPosted && hasLots(data.lines) && (
+                  <Button variant="secondary" icon={<Tag size={15} />} onClick={() => navigate(`/grn/labels?grnId=${id}`)}>
+                    Print Labels
+                  </Button>
+                )}
+              </div>
+            )}
+          </HelpStrip>
+        </div>
       )}
       {!note && isPosted && heldLines > 0 && (
         <HelpStrip>
@@ -273,13 +338,14 @@ export default function GrnDetail() {
           <StatTile
             label={isMultiPo ? 'Purchase orders' : 'Purchase order'}
             value={isMultiPo ? String(data.poNumbers.length) : (data.po_no ?? '—')}
-            sub={isMultiPo ? data.poNumbers.join(', ') : data.po_status ? `PO is ${data.po_status.replace(/_/g, ' ').toLowerCase()}` : undefined}
+            sub={isMultiPo ? data.poNumbers.join(', ') : data.po_status ? `PO status: ${statusMeta(data.po_status).label}` : undefined}
             onClick={!isMultiPo && data.po_id ? () => navigate(`/purchase-orders/${data.po_id}`) : undefined}
           />
         )}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
+      {/* min(): a 400 px column is wider than a phone, and the page scrolled sideways at 390 px. */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
         <Card>
           <CardHeader title="Receipt details" />
           <CardBody>
@@ -437,9 +503,9 @@ export default function GrnDetail() {
 
       <ConfirmDialog
         open={action !== null}
-        onClose={() => { setAction(null); setReason(''); }}
-        onConfirm={() => action && run.mutate(action)}
-        loading={run.isPending}
+        onClose={() => { if (!busy) { setAction(null); setReason(''); setNoAnswer(null); } }}
+        onConfirm={confirm}
+        loading={busy}
         title={
           action === 'post' ? 'Post this goods receipt?'
             : action === 'cancel' ? 'Cancel this goods receipt?'
@@ -451,8 +517,8 @@ export default function GrnDetail() {
         reasonLabel="Reason for reversal"
         reasonValue={reason}
         onReasonChange={setReason}
-        message={
-          action === 'post' ? (
+        message={<>
+          {action === 'post' ? (
             <>
               <strong>{qty(totalQty)}</strong> units will be recorded{isDirect ? '' : (
                 <> against {isMultiPo ? `${data.poNumbers.length} purchase orders` : <strong>{data.po_no}</strong>} and its outstanding balance will update immediately</>
@@ -467,8 +533,15 @@ export default function GrnDetail() {
             </>
           ) : (
             <>Draft <strong>{data.grn_no}</strong> will be permanently deleted.</>
-          )
-        }
+          )}
+          {noAnswer && (
+            <div role="alert" style={{ marginTop: 'var(--sp-3)' }}>
+              <HelpStrip tone="warning">
+                <strong>We do not know yet if it was saved.</strong> {noAnswer}
+              </HelpStrip>
+            </div>
+          )}
+        </>}
       />
     </>
   );
