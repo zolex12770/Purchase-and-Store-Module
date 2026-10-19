@@ -99,7 +99,7 @@ export function savedNote(args: {
   return {
     title,
     text: lots
-      ? 'It is posted and the material is added to stock. Next step: print the labels if you need them.'
+      ? 'It is posted and the material is added to stock. Next step: print the GRN, and the labels if you need them.'
       : 'It is posted.',
   };
 }

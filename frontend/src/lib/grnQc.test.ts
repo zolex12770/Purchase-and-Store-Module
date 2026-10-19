@@ -28,9 +28,9 @@ describe('the GRN screen and quality inspection', () => {
     expect(note.text).toMatch(/Print the labels of the lines in stock/);
   });
 
-  it('a GRN with nothing to inspect is in stock, as before', () => {
+  it('a GRN with nothing to inspect is in stock, as before; the next step is step 4, Print/View', () => {
     expect(savedNote({ justSaved: 'posted', grnNo: 'GRN-3', status: 'POSTED', lines: [plain], canPost: true }).text)
-      .toBe('It is posted and the material is added to stock. Next step: print the labels if you need them.');
+      .toBe('It is posted and the material is added to stock. Next step: print the GRN, and the labels if you need them.');
   });
 
   it('each line says whether it is held, decided or not inspected; the GRN its QC status', () => {
