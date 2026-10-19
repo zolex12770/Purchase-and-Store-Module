@@ -6,6 +6,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/); versions follow
 
 ---
 
+## [Unreleased] — W2, 19 October 2026: GRN against one or several POs, Direct GRN, receipt accuracy
+
+### Fixed
+
+- **One PO line on several lines of a GRN** was checked line by line, so 6 + 6 of 10
+  outstanding was saved and posted as 12 received (also on a draft edit, on lines added
+  to a posted GRN, and when a draft posted after another receipt took part of the line).
+  Together they now take no more than is outstanding.
+- **Accepted / rejected quantities on a GRN line** were checked only as a pair: an
+  accepted 15 of 10 received put 15 into stock, and a rejected quantity sent alone let
+  all of the line go in. Each is now between 0 and the received quantity, and a rejected
+  quantity needs the accepted one. (The GRN form sends neither; QC records the split.)
+- **Receive Material after a lost answer:** the message now sits inside the check,
+  beside the button to press again; as a toast it covered that button. The GRN screen no
+  longer scrolls sideways at phone width.
+
+### Changed
+
+- **Receive Material (GRN):** the owner's four steps (1. Select Items → 2. Check
+  Quantity → 3. Confirm → 4. Print/View, the GRN screen with Print GRN / Download PDF /
+  Print Labels); Select All and Clear Selection over the listed POs, with what Select All
+  left out and why (another supplier, nothing pending) and what to do; the count as
+  "2 POs selected, 5 items selected"; a tap on another supplier's PO says why it cannot
+  be added. Create, edit, post and cancel are sent once with an idempotency key: a double
+  click, a retry or the same receipt entered again after a reload gives the first GRN.
+  Below 900 px each receipt line is a card with its received quantity in view.
+
+---
+
 ## [Unreleased] — W0, 18 October 2026: one save per submission, shared screen pieces
 
 ### Added

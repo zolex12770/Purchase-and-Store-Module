@@ -251,6 +251,13 @@ line is re-validated against the live outstanding quantity, and the PO's status 
 recomputed transactionally. Cancelling a posted GRN returns the quantity and
 recomputes the status again.
 
+One PO line may be received on several lines of one GRN (two lots, two batches), but
+together they may take no more than the line has outstanding: on save, on a draft edit,
+on lines added to a posted GRN and again at post (422 otherwise). A line's `acceptedQty`
+and `rejectedQty` are each between 0 and its received quantity, add up to it when both
+are sent, and a rejected quantity needs the accepted one: the accepted quantity is what
+goes into stock.
+
 ---
 
 ## 7. Analytics — `/analytics`
