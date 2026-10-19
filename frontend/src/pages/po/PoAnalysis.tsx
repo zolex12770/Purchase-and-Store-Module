@@ -3,6 +3,7 @@
  */
 import { ModuleAnalysis } from '../../components/ModuleAnalysis';
 import { money, qty, count } from '../../lib/format';
+import { statusMeta } from '../../lib/status';
 
 export default function PoAnalysis() {
   return (
@@ -52,14 +53,9 @@ export default function PoAnalysis() {
         ],
       }}
       filterKeys={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'mainGroup', 'status', 'item']}
-      statusOptions={[
-        { value: 'DRAFT', label: 'Draft' },
-        { value: 'OPEN', label: 'Open' },
-        { value: 'PARTIALLY_RECEIVED', label: 'Partially Received' },
-        { value: 'COMPLETED', label: 'Completed' },
-        { value: 'SHORT_CLOSED', label: 'Short Closed' },
-        { value: 'CANCELLED', label: 'Cancelled' },
-      ]}
+      // In the same words as the status badges (lib/status.ts): "Partly Received".
+      statusOptions={['DRAFT', 'OPEN', 'PARTIALLY_RECEIVED', 'COMPLETED', 'SHORT_CLOSED', 'CANCELLED']
+        .map((value) => ({ value, label: statusMeta(value).label }))}
       ageingBasis="po"
       ageingTitle="Ordered value awaiting goods receipt"
       exportDataset="purchase-orders"

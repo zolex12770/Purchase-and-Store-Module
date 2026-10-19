@@ -15,12 +15,14 @@ import { useFilters } from '../../lib/useFilters';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
-import { Button, Tabs, StatusBadge, Badge, Card, CardBody } from '../../components/ui';
+import { Button, Tabs, StatusBadge, Badge, Card, CardBody, Segmented } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
 import { StatTile, LineScopeNote } from '../../components/KpiCard';
 import { ReceiptEvidenceBadges, ReceiptEvidenceTiles } from '../../components/ReceiptEvidence';
-import { money, qty, formatDate, count, text } from '../../lib/format';
+import { money, qty, formatDate, count, text, ageLabel } from '../../lib/format';
 import { isReceiptEvidence, type ReceiptEvidenceSummary } from '../../lib/receiptEvidence';
+import { statusMeta } from '../../lib/status';
+import { sourceModeLabel } from '../../lib/poFromIndent';
 
 interface PoRow {
   id: number;
@@ -53,14 +55,18 @@ interface PoRow {
   store_sheet_receipts: number;
 }
 
+// The tabs name each status in the same words as its badge (lib/status.ts): "Partly
+// Received", not "Partially Received".
 const STATUS_TABS = [
   { key: '', label: 'All' },
-  { key: 'DRAFT', label: 'Draft' },
-  { key: 'OPEN', label: 'Open' },
-  { key: 'PARTIALLY_RECEIVED', label: 'Partially Received' },
-  { key: 'COMPLETED', label: 'Completed' },
-  { key: 'SHORT_CLOSED', label: 'Short Closed' },
-  { key: 'CANCELLED', label: 'Cancelled' },
+  ...['DRAFT', 'OPEN', 'PARTIALLY_RECEIVED', 'COMPLETED', 'SHORT_CLOSED', 'CANCELLED'].map((key) => ({ key, label: statusMeta(key).label })),
+];
+
+/** Where an order came from: every one, from an indent, or a Direct PO (the list's sourceMode filter). */
+const SOURCE_OPTIONS = [
+  { value: '', label: 'All' },
+  { value: 'INDENT', label: sourceModeLabel('INDENT') },
+  { value: 'DIRECT', label: sourceModeLabel('DIRECT') },
 ];
 
 export default function PoList() {
@@ -91,6 +97,8 @@ export default function PoList() {
     userId: filters.userId, departmentId: filters.departmentId, costCentreId: filters.costCentreId,
     mainGroupId: filters.mainGroupId, subMainGroupId: filters.subMainGroupId, itemTypeId: filters.itemTypeId,
     hodId: filters.hodId, view, overdue: filters.overdue,
+    // Direct PO or From Indent: the list, its tiles and its export count the same orders.
+    sourceMode: filters.sourceMode === 'DIRECT' || filters.sourceMode === 'INDENT' ? filters.sourceMode : undefined,
     // A KPI card's scope (Purchase Orders, Total PO Value …): every order but cancelled.
     excludeCancelled: filters.excludeCancelled,
   };
@@ -140,7 +148,7 @@ export default function PoList() {
           <span className="cell-code cell-link" onClick={(e) => { e.stopPropagation(); setQuickViewId(r.id); }}>{r.po_no}</span>
           <div className="row" style={{ gap: 4, marginTop: 2 }}>
             <Badge tone={r.source_mode === 'INDENT' ? 'info' : 'neutral'} plain>
-              {r.source_mode === 'INDENT' ? 'From indent' : 'Direct'}
+              {sourceModeLabel(r.source_mode)}
             </Badge>
             {r.source_indent_count > 1 && (
               <span title={`Consolidated from ${r.source_indent_count} indents`}>
@@ -156,7 +164,7 @@ export default function PoList() {
       render: (r) => (
         <div>
           <div>{formatDate(r.po_date)}</div>
-          <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>{r.age_days}d ago</div>
+          <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>{ageLabel(r.age_days)}</div>
         </div>
       ),
     },
@@ -276,15 +284,22 @@ export default function PoList() {
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
         show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'mainGroup', 'itemType', 'item']}
         extra={
-          view === 'pending' ? (
-            <Button
-              variant={filters.overdue === 'true' ? 'danger' : 'secondary'}
-              size="sm" icon={<AlertTriangle size={13} />}
-              onClick={() => setFilters({ overdue: filters.overdue === 'true' ? undefined : 'true' })}
-            >
-              Overdue only
-            </Button>
-          ) : undefined
+          <>
+            <Segmented
+              ariaLabel="Made from" size="sm" options={SOURCE_OPTIONS}
+              value={listFilters.sourceMode ?? ''}
+              onChange={(v) => setFilters({ sourceMode: v || undefined })}
+            />
+            {view === 'pending' && (
+              <Button
+                variant={filters.overdue === 'true' ? 'danger' : 'secondary'}
+                size="sm" icon={<AlertTriangle size={13} />}
+                onClick={() => setFilters({ overdue: filters.overdue === 'true' ? undefined : 'true' })}
+              >
+                Overdue only
+              </Button>
+            )}
+          </>
         }
       />
 

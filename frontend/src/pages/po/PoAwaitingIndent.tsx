@@ -22,12 +22,12 @@ import { useFilters } from '../../lib/useFilters';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import {
-  Button, Card, LoadingBlock, EmptyState, ErrorState, Badge,
+  Button, Card, LoadingBlock, EmptyState, ErrorState, StatusBadge,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
 import { HelpStrip } from '../../components/simple';
 import { groupRows } from '../../lib/pickSelection';
-import { qty, formatDate, text } from '../../lib/format';
+import { qty, formatDate, text, ageLabel } from '../../lib/format';
 
 interface EligibleLine {
   indent_line_id: number;
@@ -58,7 +58,10 @@ export default function PoAwaitingIndent() {
     departmentId: filters.departmentId,
     costCentreId: filters.costCentreId,
     indentTypeId: filters.indentTypeId,
+    // The supplier the indent names. Without matchSupplier the server ignored it, so the
+    // filter showed every supplier's indents (and a second supplier answered 422).
     supplierId: filters.supplierId,
+    matchSupplier: filters.supplierId && filters.supplierId.length > 0 ? 'true' : undefined,
     itemId: filters.itemId,
     userId: filters.userId,
     hodId: filters.hodId,
@@ -79,6 +82,8 @@ export default function PoAwaitingIndent() {
   const rows = list.data?.data ?? [];
   const groups = useMemo(() => groupRows(rows, (r) => r.indent_id), [rows]);
   const totalPendingQty = rows.reduce((s, r) => s + Number(r.pending_qty), 0);
+  // Every listed indent names this one supplier (the filter keeps only those, and only one page is listed).
+  const oneSupplier = (filters.supplierId?.length ?? 0) === 1 && (list.data?.meta.totalPages ?? 1) <= 1;
 
   return (
     <>
@@ -98,7 +103,18 @@ export default function PoAwaitingIndent() {
       <HelpStrip>
         Press <strong>Create PO</strong> on an indent to order its items. To put <strong>many indents</strong>, or only
         <strong> some items</strong>, on one purchase order, use <strong>Create Purchase Order</strong> and tick what you need.
+        One purchase order is for one supplier: choose a supplier in the filters to see the indents that name it.
       </HelpStrip>
+
+      {/* Filtered to one supplier: its indents can go on one PO together (rule B), so offer that. */}
+      {can('po.create') && oneSupplier && groups.length > 1 && (
+        <div className="row" style={{ justifyContent: 'flex-end', marginBottom: 'var(--sp-3)' }}>
+          <Button variant="primary" icon={<ShoppingCart size={15} />}
+                  onClick={() => navigate(`/purchase-orders/new?indentId=${groups.map((g) => g.key).join(',')}`)}>
+            Create one PO for these {groups.length} indents
+          </Button>
+        </div>
+      )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
         <StatTile label="Items waiting for PO" value={String(list.data?.meta.totals?.totalLines ?? list.data?.meta.total ?? rows.length)} tone={rows.length > 0 ? 'warning' : undefined} />
@@ -145,9 +161,9 @@ export default function PoAwaitingIndent() {
                       <td colSpan={3}>
                         <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{head.indent_no}</span>
                         <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 10 }}>
-                          {formatDate(head.indent_date)} · {head.age_days} day(s) ago
+                          {formatDate(head.indent_date)} · {ageLabel(head.age_days)}
                           {head.indent_type_name ? ` · ${head.indent_type_name}` : ''}
-                          {head.suggested_supplier_name ? ` · Supplier: ${head.suggested_supplier_name}` : ''}
+                          {head.suggested_supplier_name ? ` · Supplier: ${head.suggested_supplier_name}` : ' · No supplier named'}
                         </span>
                       </td>
                       <td colSpan={3} className="right">
@@ -183,9 +199,8 @@ export default function PoAwaitingIndent() {
                           {qty(r.pending_qty)} {text(r.uom_code)}
                         </td>
                         <td>
-                          <Badge tone={Number(r.ordered_qty) > 0 ? 'progress' : 'neutral'} plain>
-                            {Number(r.ordered_qty) > 0 ? 'Part ordered' : 'Not ordered yet'}
-                          </Badge>
+                          {/* The owner's words, as the line statuses read everywhere: "Partly Ordered". */}
+                          <StatusBadge status={Number(r.ordered_qty) > 0 ? 'PARTIALLY_ORDERED' : 'NOT_ORDERED'} plain />
                         </td>
                       </tr>
                     )),
