@@ -27,7 +27,7 @@ import { ItemSelect } from '../../components/MasterSelect';
 import { matchCostCentre } from '../../lib/costCentreMatch';
 import { PageHeader } from '../../layout/AppShell';
 import {
-  Button, Card, CardBody, CardHeader, Field, Input, Select, EmptyState, LoadingBlock,
+  Button, Card, CardBody, CardHeader, Field, Input, Select, EmptyState, LoadingBlock, ErrorState,
 } from '../../components/ui';
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
 import { qty, today, text } from '../../lib/format';
@@ -82,6 +82,16 @@ export default function IndentForm() {
   // has re-rendered the button as disabled, and would otherwise save twice.
   const submitting = useRef(false);
   const deptAutoFilledRef = useRef(false);
+  const loadedRecordIdRef = useRef<string | null>(null);
+  const isDirtyRef = useRef(false);
+
+  // When id changes (navigating between indents), reset tracking so the new record can load
+  useEffect(() => {
+    if (id !== loadedRecordIdRef.current) {
+      loadedRecordIdRef.current = null;
+      isDirtyRef.current = false;
+    }
+  }, [id]);
 
   // Remarks and Expected Date are not part of the core Indent field contract —
   // each is shown only when an administrator has turned it on (Admin →
@@ -107,10 +117,16 @@ export default function IndentForm() {
     queryKey: ['indent', id],
     queryFn: () => api.get<Record<string, unknown>>(`/indents/${id}`),
     enabled: isEdit,
+    refetchOnWindowFocus: false,
   });
 
   useEffect(() => {
-    if (!existing.data) return;
+    if (!existing.data || !isEdit) return;
+    // Guard: only populate on initial load of this record ID.
+    // Background refetches (window focus, query invalidation, network recovery)
+    // must NOT overwrite fields or lines while the user is actively viewing/editing.
+    if (loadedRecordIdRef.current === id) return;
+
     const d = existing.data as {
       indent_date: string; indent_type_id: number | null; department_id: number | null;
       cost_centre_id: number | null; remarks: string; required_by_date: string | null;
@@ -139,7 +155,9 @@ export default function IndentForm() {
       departmentId: l.department_id ? Number(l.department_id) : null,
       costCentreId: l.cost_centre_id ? Number(l.cost_centre_id) : null,
     }));
-    setLines(loaded);
+    setLines(loaded.length > 0 ? loaded : [newLine()]);
+    loadedRecordIdRef.current = id ?? null;
+    isDirtyRef.current = false;
 
     // Fetch live profile (liveStockQty, pendingGrnQty) for each loaded line
     void Promise.all(loaded.map(async (l) => {
@@ -151,7 +169,7 @@ export default function IndentForm() {
         // keep fallback
       }
     }));
-  }, [existing.data]);
+  }, [existing.data, id, isEdit]);
 
   /* ── Raised By → Department auto-fill (new indent only) ──────────────────── */
   useEffect(() => {
@@ -205,11 +223,15 @@ export default function IndentForm() {
     }
   }
 
-  const updateLine = (uid: string, patch: Partial<LineDraft>) =>
+  const updateLine = (uid: string, patch: Partial<LineDraft>) => {
+    isDirtyRef.current = true;
     setLines((ls) => ls.map((l) => (l.uid === uid ? { ...l, ...patch } : l)));
+  };
 
-  const removeLine = (uid: string) =>
+  const removeLine = (uid: string) => {
+    isDirtyRef.current = true;
     setLines((ls) => (ls.length === 1 ? [newLine()] : ls.filter((l) => l.uid !== uid)));
+  };
 
   const validLines = lines.filter((l) => l.itemId && Number(l.indentQty) > 0);
   // Editing a PENDING_APPROVAL indent (the raiser fixing a mistake, or an
@@ -242,7 +264,23 @@ export default function IndentForm() {
         vars.submit ? 'Indent submitted for approval' : isEdit ? 'Indent saved' : 'Indent created',
         res.indent_no,
       );
+      // Invalidate the indents list
       void qc.invalidateQueries({ queryKey: ['indents'] });
+      // Invalidate the single indent document so any viewer or future edit gets fresh state
+      void qc.invalidateQueries({ queryKey: ['indent', String(res.id)] });
+      if (id) {
+        void qc.invalidateQueries({ queryKey: ['indent', id] });
+      }
+      void qc.invalidateQueries({ queryKey: ['indent'] });
+
+      // Directly update the query cache so IndentDetail receives the fresh saved document instantly
+      if (res && typeof res === 'object') {
+        qc.setQueryData(['indent', String(res.id)], res);
+        if (id) {
+          qc.setQueryData(['indent', id], res);
+        }
+      }
+
       navigate(`/indents/${res.id}`);
     },
     onError: (err) => {
@@ -268,6 +306,7 @@ export default function IndentForm() {
   }
 
   if (isEdit && existing.isLoading) return <LoadingBlock label="Loading indent…" />;
+  if (isEdit && existing.error) return <ErrorState error={existing.error} onRetry={() => void existing.refetch()} />;
 
   return (
     <>
@@ -311,18 +350,18 @@ export default function IndentForm() {
               <Input value={user ? `${user.employeeName} (${user.employeeId})` : ''} disabled />
             </Field>
             <Field label="Date" required>
-              <Input type="date" value={indentDate} onChange={(e) => setIndentDate(e.target.value)} />
+              <Input type="date" value={indentDate} onChange={(e) => { isDirtyRef.current = true; setIndentDate(e.target.value); }} />
             </Field>
             {requiredByVisible && (
               <Field label="Expected Date" hint="Optional">
-                <Input type="date" value={requiredByDate} onChange={(e) => setRequiredByDate(e.target.value)} />
+                <Input type="date" value={requiredByDate} onChange={(e) => { isDirtyRef.current = true; setRequiredByDate(e.target.value); }} />
               </Field>
             )}
             <Field label="Indent type" required error={errors.indentTypeId}>
               <Select
                 value={indentTypeId ?? ''} placeholder="Select type"
                 invalid={Boolean(errors.indentTypeId)}
-                onChange={(e) => setIndentTypeId(e.target.value ? Number(e.target.value) : null)}
+                onChange={(e) => { isDirtyRef.current = true; setIndentTypeId(e.target.value ? Number(e.target.value) : null); }}
                 options={indentTypes}
               />
             </Field>
@@ -331,6 +370,7 @@ export default function IndentForm() {
                       invalid={Boolean(errors.departmentId)}
                       onChange={(e) => {
                         // A new department always gets a fresh Cost Centre match.
+                        isDirtyRef.current = true;
                         costCentreManualRef.current = false;
                         setDepartmentId(e.target.value ? Number(e.target.value) : null);
                       }}
@@ -340,6 +380,7 @@ export default function IndentForm() {
               <Select value={costCentreId ?? ''} placeholder="Select cost centre"
                       invalid={Boolean(errors.costCentreId)}
                       onChange={(e) => {
+                        isDirtyRef.current = true;
                         costCentreManualRef.current = true;
                         setCostCentreId(e.target.value ? Number(e.target.value) : null);
                       }}
@@ -347,7 +388,7 @@ export default function IndentForm() {
             </Field>
             {remarksVisible && (
               <Field label="Remarks" span={2}>
-                <Input value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Purpose of this requisition" />
+                <Input value={remarks} onChange={(e) => { isDirtyRef.current = true; setRemarks(e.target.value); }} placeholder="Purpose of this requisition" />
               </Field>
             )}
           </div>
@@ -359,7 +400,7 @@ export default function IndentForm() {
         <CardHeader
           title="Item lines"
           subtitle={`${validLines.length} valid line(s)`}
-          actions={<Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => setLines((ls) => [...ls, newLine()])}>Add line</Button>}
+          actions={<Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => { isDirtyRef.current = true; setLines((ls) => [...ls, newLine()]); }}>Add line</Button>}
         />
         <CardBody flush>
           {errors.lines && (

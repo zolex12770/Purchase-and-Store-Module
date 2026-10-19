@@ -298,70 +298,78 @@ router.get(
 
 /* ── GET /indents/:id ───────────────────────────────────────────────────────── */
 
+/** Fetches the full indent document (header with balances, lines with balances, approvals, linked POs). */
+export async function getIndentDocument(id: number): Promise<Record<string, unknown> | null> {
+  const header = await queryOne<Record<string, unknown>>(
+    `SELECT h.*, it.name AS indent_type_name, d.name AS department_name,
+            cc.name AS cost_centre_name, s.supplier_name AS suggested_supplier_name,
+            u.employee_name AS requested_by_name, u.employee_id AS requested_by_code,
+            ap.employee_name AS approved_by_name, rj.employee_name AS rejected_by_name,
+            b.line_count, b.total_indent_qty, b.total_ordered_qty, b.total_pending_qty,
+            b.total_estimated_value, b.eligible_line_count
+       FROM purchase_indent_headers h
+       JOIN v_indent_header_balance b ON b.indent_id = h.id
+       LEFT JOIN lookups it ON it.id = h.indent_type_id
+       LEFT JOIN lookups d  ON d.id  = h.department_id
+       LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
+       LEFT JOIN suppliers s ON s.id = h.suggested_supplier_id
+       LEFT JOIN users u  ON u.id  = h.requested_by_user_id
+       LEFT JOIN users ap ON ap.id = h.approved_by
+       LEFT JOIN users rj ON rj.id = h.rejected_by
+      WHERE h.id = $1`,
+    [id],
+  );
+  if (!header) return null;
+
+  const lines = await query(
+    `SELECT v.*, u.code AS uom_code, u.name AS uom_name,
+            d.name AS department_name, cc.name AS cost_centre_name,
+            l.remarks, l.closed_reason
+       FROM v_indent_line_balance v
+       JOIN purchase_indent_lines l ON l.id = v.indent_line_id
+       LEFT JOIN lookups u  ON u.id  = v.uom_id
+       LEFT JOIN lookups d  ON d.id  = v.department_id
+       LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
+      WHERE v.indent_id = $1
+      ORDER BY v.line_no`,
+    [id],
+  );
+
+  const approvals = await query(
+    `SELECT a.id, a.action, a.level, a.reason, a.from_status, a.to_status, a.created_at,
+            u.employee_name AS actor_name, u.employee_id AS actor_code
+       FROM indent_approvals a
+       LEFT JOIN users u ON u.id = a.actor_user_id
+      WHERE a.indent_id = $1
+      ORDER BY a.created_at ASC, a.id ASC`,
+    [id],
+  );
+
+  // Downstream POs — the drill-down from indent to what it became (SRS §14).
+  const linkedPos = await query(
+    `SELECT DISTINCT s.po_id, s.po_no, b.po_date, b.status, b.total_amount,
+            sup.supplier_name
+       FROM v_po_line_sources s
+       JOIN v_po_header_balance b ON b.po_id = s.po_id
+       JOIN suppliers sup ON sup.id = b.supplier_id
+      WHERE s.indent_id = $1
+      ORDER BY b.po_date DESC`,
+    [id],
+  );
+
+  return { ...header, lines, approvals, linkedPurchaseOrders: linkedPos };
+}
+
+/* ── GET /indents/:id ───────────────────────────────────────────────────────── */
+
 router.get(
   '/:id',
   requirePermission('indent.view'),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
-
-    const header = await queryOne<Record<string, unknown>>(
-      `SELECT h.*, it.name AS indent_type_name, d.name AS department_name,
-              cc.name AS cost_centre_name, s.supplier_name AS suggested_supplier_name,
-              u.employee_name AS requested_by_name, u.employee_id AS requested_by_code,
-              ap.employee_name AS approved_by_name, rj.employee_name AS rejected_by_name,
-              b.line_count, b.total_indent_qty, b.total_ordered_qty, b.total_pending_qty,
-              b.total_estimated_value, b.eligible_line_count
-         FROM purchase_indent_headers h
-         JOIN v_indent_header_balance b ON b.indent_id = h.id
-         LEFT JOIN lookups it ON it.id = h.indent_type_id
-         LEFT JOIN lookups d  ON d.id  = h.department_id
-         LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
-         LEFT JOIN suppliers s ON s.id = h.suggested_supplier_id
-         LEFT JOIN users u  ON u.id  = h.requested_by_user_id
-         LEFT JOIN users ap ON ap.id = h.approved_by
-         LEFT JOIN users rj ON rj.id = h.rejected_by
-        WHERE h.id = $1`,
-      [id],
-    );
-    if (!header) throw NotFoundError('Purchase indent');
-
-    const lines = await query(
-      `SELECT v.*, u.code AS uom_code, u.name AS uom_name,
-              d.name AS department_name, cc.name AS cost_centre_name,
-              l.remarks, l.closed_reason
-         FROM v_indent_line_balance v
-         JOIN purchase_indent_lines l ON l.id = v.indent_line_id
-         LEFT JOIN lookups u  ON u.id  = v.uom_id
-         LEFT JOIN lookups d  ON d.id  = v.department_id
-         LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
-        WHERE v.indent_id = $1
-        ORDER BY v.line_no`,
-      [id],
-    );
-
-    const approvals = await query(
-      `SELECT a.id, a.action, a.level, a.reason, a.from_status, a.to_status, a.created_at,
-              u.employee_name AS actor_name, u.employee_id AS actor_code
-         FROM indent_approvals a
-         LEFT JOIN users u ON u.id = a.actor_user_id
-        WHERE a.indent_id = $1
-        ORDER BY a.created_at ASC, a.id ASC`,
-      [id],
-    );
-
-    // Downstream POs — the drill-down from indent to what it became (SRS §14).
-    const linkedPos = await query(
-      `SELECT DISTINCT s.po_id, s.po_no, b.po_date, b.status, b.total_amount,
-              sup.supplier_name
-         FROM v_po_line_sources s
-         JOIN v_po_header_balance b ON b.po_id = s.po_id
-         JOIN suppliers sup ON sup.id = b.supplier_id
-        WHERE s.indent_id = $1
-        ORDER BY b.po_date DESC`,
-      [id],
-    );
-
-    sendOk(res, { ...header, lines, approvals, linkedPurchaseOrders: linkedPos });
+    const doc = await getIndentDocument(id);
+    if (!doc) throw NotFoundError('Purchase indent');
+    sendOk(res, doc);
   }),
 );
 
@@ -505,7 +513,7 @@ router.post(
       return header.id;
     });
 
-    const created = await queryOne('SELECT * FROM purchase_indent_headers WHERE id = $1', [id]);
+    const created = await getIndentDocument(id);
     sendCreated(res, created);
   }),
 );
@@ -588,7 +596,8 @@ router.put(
       });
     });
 
-    sendOk(res, await queryOne('SELECT * FROM purchase_indent_headers WHERE id = $1', [id]));
+    const updated = await getIndentDocument(id);
+    sendOk(res, updated);
   }),
 );
 

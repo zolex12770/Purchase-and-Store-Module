@@ -1254,6 +1254,88 @@ describe('approval workflow (SRS §10)', () => {
     expect(blocked.status).toBe(403);
   });
 
+  it('reproduces and prevents Indent Edit Data Loss across sequential line edits: edit line A, save, edit line B, save, both persist with zero reversion', async () => {
+    // 1. Create an indent with multiple lines (Line A and Line B)
+    const created = await request(app).post('/api/v1/indents').set(auth(adminToken)).send({
+      indentTypeId, requiredByDate, departmentId, costCentreId, submit: false,
+      remarks: 'Initial remarks before edits',
+      lines: [
+        { itemId: itemAId, indentQty: '10', itemSpecification: 'Original Spec A' },
+        { itemId: itemBId, indentQty: '20', itemSpecification: 'Original Spec B' },
+      ],
+    });
+    expect(created.status).toBe(201);
+    const id = created.body.data.id as number;
+    expect(created.body.data.lines).toHaveLength(2);
+
+    // Initial readback
+    let doc = await request(app).get(`/api/v1/indents/${id}`).set(auth(adminToken));
+    expect(doc.status).toBe(200);
+    expect(doc.body.data.lines).toHaveLength(2);
+    expect(Number(doc.body.data.lines[0].indent_qty)).toBe(10);
+    expect(Number(doc.body.data.lines[1].indent_qty)).toBe(20);
+
+    // 2. Edit Line A: change qty from 10 to 15, spec to 'Updated Spec A'
+    // Keep Line B unchanged (qty 20, 'Original Spec B')
+    const editLineA = await request(app).put(`/api/v1/indents/${id}`).set(auth(adminToken)).send({
+      indentTypeId, requiredByDate, departmentId, costCentreId, submit: false,
+      remarks: 'Initial remarks before edits',
+      lines: [
+        { itemId: itemAId, indentQty: '15', itemSpecification: 'Updated Spec A' },
+        { itemId: itemBId, indentQty: '20', itemSpecification: 'Original Spec B' },
+      ],
+    });
+    expect(editLineA.status).toBe(200);
+    // PUT response must return the full document with updated lines
+    expect(editLineA.body.data.lines).toBeDefined();
+    expect(Number(editLineA.body.data.lines[0].indent_qty)).toBe(15);
+    expect(editLineA.body.data.lines[0].item_specification).toBe('Updated Spec A');
+
+    // 3. Reopen/readback the same indent: verify Line A remains changed and Line B is untouched
+    doc = await request(app).get(`/api/v1/indents/${id}`).set(auth(adminToken));
+    expect(doc.status).toBe(200);
+    expect(Number(doc.body.data.lines[0].indent_qty)).toBe(15);
+    expect(doc.body.data.lines[0].item_specification).toBe('Updated Spec A');
+    expect(Number(doc.body.data.lines[1].indent_qty)).toBe(20);
+    expect(doc.body.data.lines[1].item_specification).toBe('Original Spec B');
+
+    // 4. Edit Line B: change qty from 20 to 25, spec to 'Updated Spec B'
+    // Include Line A with its updated values (qty 15, 'Updated Spec A')
+    const editLineB = await request(app).put(`/api/v1/indents/${id}`).set(auth(adminToken)).send({
+      indentTypeId, requiredByDate, departmentId, costCentreId, submit: false,
+      remarks: 'Updated remarks after line B edit',
+      lines: [
+        { itemId: itemAId, indentQty: '15', itemSpecification: 'Updated Spec A' },
+        { itemId: itemBId, indentQty: '25', itemSpecification: 'Updated Spec B' },
+      ],
+    });
+    expect(editLineB.status).toBe(200);
+    expect(Number(editLineB.body.data.lines[1].indent_qty)).toBe(25);
+    expect(editLineB.body.data.lines[1].item_specification).toBe('Updated Spec B');
+
+    // 5. Reopen or refresh again: verify BOTH A and B changes persist, no reverted lines or overwritten fields
+    doc = await request(app).get(`/api/v1/indents/${id}`).set(auth(adminToken));
+    expect(doc.status).toBe(200);
+    expect(doc.body.data.remarks).toBe('Updated remarks after line B edit');
+    expect(Number(doc.body.data.lines[0].indent_qty)).toBe(15);
+    expect(doc.body.data.lines[0].item_specification).toBe('Updated Spec A');
+    expect(Number(doc.body.data.lines[1].indent_qty)).toBe(25);
+    expect(doc.body.data.lines[1].item_specification).toBe('Updated Spec B');
+
+    // 6. Inspect persisted database records directly to verify database level persistence
+    const { getDatabase } = await import('../db/driver.js');
+    const liveDb = await getDatabase();
+    const rows = await liveDb.query<{ line_no: number; indent_qty: string; item_specification: string }>(
+      'SELECT line_no, indent_qty, item_specification FROM purchase_indent_lines WHERE indent_id = $1 ORDER BY line_no',
+      [id],
+    );
+    expect(rows.rows).toHaveLength(2);
+    expect(Number(rows.rows[0].indent_qty)).toBe(15);
+    expect(rows.rows[0].item_specification).toBe('Updated Spec A');
+    expect(Number(rows.rows[1].indent_qty)).toBe(25);
+    expect(rows.rows[1].item_specification).toBe('Updated Spec B');
+  });
+
   it('unapproves an APPROVED indent back to DRAFT (never REJECTED), fully editable, and supports repeated approve/unapprove cycles', async () => {
     const { indentId } = await createApprovedIndent(itemAId, 5);
     let detail = await request(app).get(`/api/v1/indents/${indentId}`).set(auth(adminToken));
