@@ -292,8 +292,9 @@ export default function PoDetail() {
             </div>
             {othersWaiting && othersWaiting.items > 0 && (
               <div style={{ marginTop: 'var(--sp-1)' }}>
-                {countWords(othersWaiting.items, 'item')} for another supplier ({othersWaiting.suppliers.join(', ')})
-                {othersWaiting.items === 1 ? ' is' : ' are'} still waiting. Make a separate purchase order for {othersWaiting.items === 1 ? 'it' : 'them'}.
+                {countWords(othersWaiting.items, 'item')} for {othersWaiting.suppliers.length === 1 ? 'another supplier' : 'other suppliers'}
+                {' '}({othersWaiting.suppliers.join(', ')}){othersWaiting.items === 1 ? ' is' : ' are'} still waiting.
+                {' '}Make a separate purchase order for {othersWaiting.suppliers.length === 1 ? 'that supplier' : 'each supplier'}.
               </div>
             )}
             <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap', marginTop: 'var(--sp-2)' }}>
