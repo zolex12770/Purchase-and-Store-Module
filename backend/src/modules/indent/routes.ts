@@ -206,7 +206,9 @@ router.get(
 /* ── GET /indents/eligible-lines — the PO builder's source list (SRS §11.1) ─── */
 
 const eligibleSchema = z.object({
-  supplierId: z.coerce.number().int().positive().optional(),
+  // One supplier or several (the Ready-for-PO filter bar sends its list, "12,15"): a
+  // single number refused a second supplier with 422 and the page showed an error.
+  supplierId: csvIdArray,
   itemId: csvIdArray,
   indentId: csvIdArray,
   departmentId: csvIdArray,
@@ -217,7 +219,7 @@ const eligibleSchema = z.object({
   dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   search: z.string().trim().max(200).optional(),
-  /** `true` restricts to indents whose suggested supplier matches `supplierId`. */
+  /** `true` restricts to indents whose suggested supplier is one of `supplierId`. */
   matchSupplier: z.enum(['true', 'false']).default('false'),
   page: z.coerce.number().int().min(1).default(1),
   pageSize: z.coerce.number().int().min(1).max(500).default(100),
@@ -244,10 +246,8 @@ router.get(
       const p = b.push(q.hodId);
       b.addRaw(`EXISTS (SELECT 1 FROM lookups d WHERE d.id = v.department_id AND (d.extra->>'hodUserId')::bigint = ANY(${p}))`);
     }
-    // Supplier-wise consolidation: only lines whose indent suggests this supplier.
-    if (q.matchSupplier === 'true' && q.supplierId) {
-      b.add('v.suggested_supplier_id = ?', q.supplierId);
-    }
+    // Supplier-wise consolidation: only lines whose indent suggests one of these suppliers.
+    if (q.matchSupplier === 'true') b.addIn('v.suggested_supplier_id', q.supplierId);
     if (q.search) {
       const p = b.push(`%${q.search.toLowerCase()}%`);
       b.addRaw(`(lower(v.item_code) LIKE ${p} OR lower(v.item_description) LIKE ${p} OR lower(v.indent_no) LIKE ${p})`);

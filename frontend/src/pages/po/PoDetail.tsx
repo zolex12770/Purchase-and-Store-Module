@@ -7,9 +7,9 @@
  */
 import { useState, useRef } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeft, Pencil, Send, Ban, Eye, Download, Printer, Truck, Trash2, Lock, GitMerge, FileText, AlertTriangle,
+  ArrowLeft, Pencil, Send, Ban, Eye, Download, Printer, Truck, Trash2, Lock, GitMerge, FileText, AlertTriangle, ArrowRight,
 } from 'lucide-react';
 import { api, fetchHtml, downloadFile } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
@@ -19,7 +19,10 @@ import {
   Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog, DetailItem, DetailGrid, LoadingBlock, ErrorState, ProgressBar, Modal,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
-import { HelpStrip } from '../../components/simple';
+import { HelpStrip, StepBar } from '../../components/simple';
+import { useSubmitOnce } from '../../lib/submission';
+import { sourceModeLabel, type SavedPoState } from '../../lib/poFromIndent';
+import { countWords } from '../../lib/pickSelection';
 import { StoreReceiptBanners } from '../../components/ReceiptEvidence';
 import { money, qty, formatDate, formatDateTime, count, text, percent } from '../../lib/format';
 import type { StoreReceiptAwaitingLink, StoreSheetReceipt } from '../../lib/receiptEvidence';
@@ -117,12 +120,21 @@ interface PoDoc {
 
 type ActionKind = 'issue' | 'cancel' | 'short-close' | 'delete';
 
+/** One press of Issue / Cancel / Short close / Delete: the PO is part of it, so each PO's press is its own. */
+interface ActionPayload {
+  poId: string;
+  kind: ActionKind;
+  reason?: string;
+}
+
 export default function PoDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
   // Set only when arriving straight from the create screen (router state, so a
   // refresh or a link to this page does not show the 'just saved' message again).
-  const justSaved = Boolean((useLocation().state as { justSaved?: string } | null)?.justSaved);
+  const saved = useLocation().state as SavedPoState | null;
+  const justSaved = Boolean(saved?.justSaved);
+  const othersWaiting = saved?.otherSupplierWaiting;
   const { can } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
@@ -172,18 +184,24 @@ export default function PoDetail() {
     queryFn: () => api.get<PoDoc>(`/purchase-orders/${id}`),
   });
 
-  const run = useMutation({
-    mutationFn: (kind: ActionKind) =>
-      kind === 'delete'
-        ? api.del<{ message: string }>(`/purchase-orders/${id}`)
-        : api.post<{ message: string }>(`/purchase-orders/${id}/${kind}`, { reason: reason || undefined }),
-    onSuccess: (res, kind) => {
+  // Issue, cancel and short-close are sent once: a double click sends nothing the second
+  // time, and pressing again after a time-out carries the same Idempotency-Key, so the
+  // server answers "issued" / "cancelled" again instead of "already issued". Cancel
+  // releases the indent quantity it held, so a repeat must never act twice. Delete has
+  // no key (the server refuses a second delete of the same draft); it needs the guard.
+  const run = useSubmitOnce({
+    formId: 'po-action',
+    send: (p: ActionPayload, key) => (p.kind === 'delete'
+      ? api.del<{ message: string }>(`/purchase-orders/${p.poId}`)
+      : api.post<{ message: string }>(`/purchase-orders/${p.poId}/${p.kind}`, { reason: p.reason }, { idempotencyKey: key })),
+    onSuccess: (res, p) => {
       toast.success('Purchase order updated', res.message);
       setAction(null); setReason('');
       void qc.invalidateQueries({ queryKey: ['purchase-orders'] });
-      void qc.invalidateQueries({ queryKey: ['purchase-order', id] });
+      void qc.invalidateQueries({ queryKey: ['purchase-order', p.poId] });
       void qc.invalidateQueries({ queryKey: ['indents'] });
-      if (kind === 'delete') navigate('/purchase-orders');
+      void qc.invalidateQueries({ queryKey: ['indents-eligible-lines'] });
+      if (p.kind === 'delete') navigate('/purchase-orders');
     },
     onError: (err) => toast.fromError(err),
   });
@@ -209,7 +227,7 @@ export default function PoDetail() {
             {data.po_no}
             <StatusBadge status={data.status} />
             <Badge tone={data.source_mode === 'INDENT' ? 'info' : 'neutral'}>
-              {data.source_mode === 'INDENT' ? 'From indent' : 'Direct'}
+              {sourceModeLabel(data.source_mode)}
             </Badge>
             {data.sourceIndents.length > 1 && (
               <Badge tone="progress">Consolidated · {data.sourceIndents.length} indents</Badge>
@@ -225,7 +243,7 @@ export default function PoDetail() {
         actions={
           <>
             <Button variant="ghost" size="sm" icon={<ArrowLeft size={13} />} onClick={() => navigate('/purchase-orders')}>Back</Button>
-            <Button variant="secondary" size="sm" icon={<Eye size={13} />} onClick={() => void openPreview()}>Preview</Button>
+            <Button variant="secondary" size="sm" icon={<Eye size={13} />} onClick={() => void openPreview()}>Print / View</Button>
             <Button variant="secondary" size="sm" icon={<Download size={13} />} loading={downloading} onClick={() => void downloadPdf()}>Download PDF</Button>
 
             {(isDraft || isReceivable) && can('po.edit') && (
@@ -255,19 +273,39 @@ export default function PoDetail() {
         }
       />
 
-      {/* Arriving straight from Create Purchase Order: say what was saved, under
-          which number, and what the next step is. */}
+      {/* Arriving straight from Create Purchase Order: step 4 of the owner's four (Print/View),
+          what was saved under which number, and what the next step is. */}
       {justSaved && (
-        <HelpStrip tone="success">
-          <strong>Saved. Purchase order number: {data.po_no}.</strong>{' '}
-          {isDraft
-            ? (can('po.approve')
-              ? 'It is a draft. Next step: press “Issue PO” so the store can receive material against it.'
-              : 'It is a draft. Next step: a person who can issue purchase orders must issue it.')
-            : isReceivable
-              ? 'It is issued. Next step: when the material comes, the store presses “Receive Material”.'
-              : 'Nothing more is needed here.'}
-        </HelpStrip>
+        <>
+          <StepBar current={3} label="Purchase order steps" />
+          <HelpStrip tone="success">
+            <div>
+              <strong>Saved. Purchase order number: {data.po_no}.</strong>{' '}
+              {isDraft
+                ? (can('po.approve')
+                  ? 'It is a draft. Next step: press “Issue PO” so the store can receive material against it.'
+                  : 'It is a draft. Next step: a person who can issue purchase orders must issue it.')
+                : isReceivable
+                  ? 'It is issued. Next step: when the material comes, the store presses “Receive Material”.'
+                  : 'Nothing more is needed here.'}
+            </div>
+            {othersWaiting && othersWaiting.items > 0 && (
+              <div style={{ marginTop: 'var(--sp-1)' }}>
+                {countWords(othersWaiting.items, 'item')} for {othersWaiting.suppliers.length === 1 ? 'another supplier' : 'other suppliers'}
+                {' '}({othersWaiting.suppliers.join(', ')}){othersWaiting.items === 1 ? ' is' : ' are'} still waiting.
+                {' '}Make a separate purchase order for {othersWaiting.suppliers.length === 1 ? 'that supplier' : 'each supplier'}.
+              </div>
+            )}
+            <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap', marginTop: 'var(--sp-2)' }}>
+              <Button variant="primary" icon={<Printer size={16} />} onClick={() => void openPreview()}>Print / View PO</Button>
+              {othersWaiting && othersWaiting.items > 0 && can('po.create') && (
+                <Button variant="secondary" iconRight={<ArrowRight size={16} />} onClick={() => navigate('/purchase-orders/new?from=indent')}>
+                  Make the next purchase order
+                </Button>
+              )}
+            </div>
+          </HelpStrip>
+        </>
       )}
 
       {data.close_reason && (
@@ -549,11 +587,11 @@ export default function PoDetail() {
 
         <Card>
           <CardHeader icon={<FileText size={15} />} title="Source indents"
-                      subtitle={data.sourceIndents.length === 0 ? 'Direct purchase order — no originating indent' : `Consolidated from ${data.sourceIndents.length} indent(s)`} />
+                      subtitle={data.sourceIndents.length === 0 ? 'Direct PO: made without an indent' : `Made from ${countWords(data.sourceIndents.length, 'indent')}`} />
           <CardBody flush>
             {data.sourceIndents.length === 0 ? (
               <div style={{ padding: 'var(--sp-6)', textAlign: 'center', color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
-                This order was raised directly, without an originating requisition.
+                This is a Direct PO: it was made without an indent, so no indent quantity was used.
               </div>
             ) : (
               <div className="table-wrap">
@@ -583,7 +621,7 @@ export default function PoDetail() {
       <ConfirmDialog
         open={action !== null}
         onClose={() => { setAction(null); setReason(''); }}
-        onConfirm={() => action && run.mutate(action)}
+        onConfirm={() => { if (action && id) run.submit({ poId: id, kind: action, reason: reason || undefined }); }}
         loading={run.isPending}
         title={
           action === 'issue' ? 'Issue this purchase order?'

@@ -31,14 +31,14 @@
  */
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Plus, Trash2, Save, Send, ArrowLeft, ArrowRight, Info, GitMerge, ShoppingCart, Package, History, Search, X,
+  Plus, Trash2, Save, Send, ArrowLeft, ArrowRight, Info, GitMerge, ShoppingCart, Package, History, Search, X, ListChecks,
 } from 'lucide-react';
 import { api, qs, ApiError, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
-import { useLookupOptions, fetchItemProfile, type SupplierOption } from '../../lib/masters';
+import { useLookupOptions, fetchItemProfile, fetchSupplierProfile, type SupplierOption } from '../../lib/masters';
 import { ItemSelect, SupplierSelect } from '../../components/MasterSelect';
 import { PageHeader } from '../../layout/AppShell';
 import {
@@ -53,7 +53,14 @@ import { money, qty, today, text, count, formatDate } from '../../lib/format';
 import { type Charge, type ChargeMode, emptyCharge, chargePercentOf, computePoTotals, lineGstAmount } from '../../lib/poCalc';
 import { consolidateEligibleLines, reallocateSources, indentQtyOfSources, type SavedSource } from '../../lib/consolidateIndentLines';
 import { choicesKeeping } from '../../lib/choices';
-import { groupRows, groupState, toggleOne, toggleGroup, documentCount } from '../../lib/pickSelection';
+import {
+  groupRows, groupState, toggleOne, toggleGroup, selectionText, selectAll, clearSelection, skippedText, countWords,
+} from '../../lib/pickSelection';
+import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
+import {
+  splitBySupplier, heldSupplier, otherSupplierReason, keepOnlySupplier, supplierCheck, poFormStep, waitingAfter,
+  type SavedPoState,
+} from '../../lib/poFromIndent';
 
 interface SourceRef {
   indentLineId: number;
@@ -78,6 +85,8 @@ interface PoLineDraft {
   indentQty: string | null;
   poQty: string;
   uomId: number | null;
+  /** The unit's code, shown next to the quantity and in the check before saving. */
+  uomCode: string | null;
   rate: string;
   discountPct: string;
   gstPct: string;
@@ -109,10 +118,30 @@ interface EligibleLine {
   department_name: string | null;
   cost_centre_name: string | null;
   indent_type_name: string | null;
+  /** The supplier the indent names (the indent form's suggested supplier), or null. */
+  suggested_supplier_id: number | null;
   suggested_supplier_name: string | null;
 }
 
 type Mode = 'choose' | 'indent' | 'direct';
+
+/** What one Save sends: built only from what the user entered (lib/submission.ts). */
+interface PoPayload {
+  poDate: string;
+  poTypeId: number | null;
+  supplierId: number | null;
+  paymentTerms: string;
+  issue: boolean;
+  deliveryDate: string | null;
+  lines: {
+    id?: number; itemId: number | null; poQty: string; uomId: number | null; rate: string; discountPct: string; gstPct: string;
+    itemSpecification: string; deliveryDate: string | null; sources: { indentLineId: number; consumedQty: string }[];
+  }[];
+  discount: Charge;
+  freight: Charge;
+  packing: Charge;
+  insurance: Charge;
+}
 
 const lineIdOf = (l: EligibleLine) => l.indent_line_id;
 const indentIdOf = (l: EligibleLine) => l.indent_id;
@@ -125,7 +154,7 @@ const newLine = (): PoLineDraft => ({
   uid: `L${Date.now()}${Math.round(performance.now() * 1000) % 1000}`,
   id: null, receivedQty: '0',
   itemId: null, itemCode: '', itemDescription: '', itemSpecification: '',
-  indentQty: null, poQty: '', uomId: null, rate: '', discountPct: '0', gstPct: '0',
+  indentQty: null, poQty: '', uomId: null, uomCode: null, rate: '', discountPct: '0', gstPct: '0',
   liveQty: null, pendingGrnQty: null,
   sources: [], fullSources: [],
 });
@@ -203,10 +232,8 @@ export default function PoForm() {
   const [pickSearch, setPickSearch] = useState('');
   const pickTerm = useDebounced(pickSearch.trim());
   const [review, setReview] = useState<{ issue: boolean } | null>(null);
-  // A second click can land before React has re-rendered the button as disabled,
-  // so 'loading' alone does not stop a double submit. This flag is set
-  // synchronously, the moment the first click is handled.
-  const submitting = useRef(false);
+  // What the last Select All did: how many it ticked and what it left out, and why.
+  const [selectNote, setSelectNote] = useState<string | null>(null);
   const [expectedDate, setExpectedDate] = useState('');
   const [poDate, setPoDate] = useState(today());
   // PO Type is its own field, stored in its own column (purchase_order_headers.po_type_id).
@@ -246,6 +273,11 @@ export default function PoForm() {
     setSelectedSupplier(supplier);
     if (supplier && !paymentTermsManualRef.current) setPaymentTerms(supplier.payment_terms || '');
   }
+  // Set once the user picks the supplier: from then on the indents' named supplier is
+  // no longer filled in for them (below).
+  const supplierManualRef = useRef(false);
+  // The supplier filled in from the indents, so it can be taken back if those items are unticked.
+  const supplierAutoRef = useRef<number | null>(null);
 
   /* Every approved-indent LINE that still has quantity waiting for a PO — the
      server's own definition of eligible (v_indent_line_balance), so this list
@@ -259,7 +291,7 @@ export default function PoForm() {
     enabled: !isEdit && mode !== 'direct',
     staleTime: 0,
   });
-  const eligibleRows = eligible.data?.data ?? [];
+  const eligibleRows = useMemo(() => eligible.data?.data ?? [], [eligible.data]);
   const eligibleTotal = eligible.data?.meta.total ?? eligibleRows.length;
   const indentGroups = useMemo(() => groupRows(eligibleRows, indentIdOf), [eligibleRows]);
 
@@ -280,7 +312,9 @@ export default function PoForm() {
         return;
       }
       setPicked(new Map(take.map((r) => [r.indent_line_id, r])));
-      setIndentSubTab('build');
+      // Items for two named suppliers stay on step 1, where the screen says so and
+      // offers to keep one supplier's items.
+      if (splitBySupplier(take).named.length <= 1) setIndentSubTab('build');
     }).catch((err) => toast.fromError(err, 'Could not load the indent items'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, isEdit]);
@@ -297,6 +331,54 @@ export default function PoForm() {
     [pickedKey],
   );
 
+  /* One supplier per purchase order (lib/poFromIndent.ts). The first ticked line whose
+     indent names a supplier holds the PO to it; the indents naming another one are
+     greyed out with the reason, and Select All skips them. */
+  const pickedSplit = useMemo(
+    () => splitBySupplier(picked.values()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pickedKey],
+  );
+  const held = heldSupplier(picked);
+  const mixedSuppliers = pickedSplit.named.length > 1;
+  const blockedRows = useMemo(
+    () => (held ? eligibleRows.filter((r) => otherSupplierReason(r, picked, lineIdOf) !== null) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [eligibleRows, pickedKey],
+  );
+
+  /* The indents' one named supplier is filled in as the PO supplier until the user
+     picks one: the indent asked for it. It stays a suggestion (a PO may go to another
+     supplier), so the user can change it, and the screen says so if they do. */
+  const onlyNamed = pickedSplit.named.length === 1 ? pickedSplit.named[0]!.supplierId : null;
+  useEffect(() => {
+    if (isEdit || mode !== 'indent' || supplierManualRef.current) return;
+    if (onlyNamed == null) {
+      // The items that named it were unticked: take back what was filled in for them.
+      if (supplierAutoRef.current != null && supplierId === supplierAutoRef.current) chooseSupplier(null, null);
+      supplierAutoRef.current = null;
+      return;
+    }
+    if (supplierId === onlyNamed) return;
+    let cancelled = false;
+    void fetchSupplierProfile(onlyNamed).then((p) => {
+      if (cancelled || supplierManualRef.current) return;
+      supplierAutoRef.current = p.id;
+      chooseSupplier(p.id, {
+        id: p.id, supplier_code: p.supplierCode, supplier_name: p.supplierName, address: p.address, city: p.city,
+        state: p.state, payment_terms: p.paymentTerms, currency_code: p.currencyCode, gst_no: p.gstNo,
+        mobile_no: p.mobileNo, email: p.email,
+      });
+    }).catch(() => { /* not filled in: the user chooses the supplier, as before */ });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEdit, mode, onlyNamed]);
+
+  /** What the screen says about the PO supplier against the indents' named suppliers. */
+  const supplierNote = !isEdit && mode === 'indent' && picked.size > 0
+    ? supplierCheck(pickedSplit, { id: supplierId, name: selectedSupplier?.supplier_name })
+    : null;
+
   /* The ticked indent lines ARE the PO lines. Item ID is the consolidation key
      (not description text) — the same item ticked on several indents becomes
      ONE PO line with a summed quantity and every contributing indent kept as a
@@ -311,6 +393,7 @@ export default function PoForm() {
   useEffect(() => {
     if (isEdit || mode !== 'indent') return;
     const consolidated = consolidateEligibleLines([...picked.values()].sort(byIndentAge));
+    const uomCodeOf = new Map([...picked.values()].map((r) => [r.item_id, r.uom_code]));
     setLines((prev) => {
       const before = new Map(prev.map((l) => [l.itemId, l]));
       return consolidated.map((c) => {
@@ -329,6 +412,7 @@ export default function PoForm() {
           indentQty: c.indentQty,
           poQty: sameSources ? old!.poQty : c.poQty,
           uomId: c.uomId,
+          uomCode: uomCodeOf.get(c.itemId) ?? null,
           rate: old?.rate ?? c.estimatedRate ?? '',
           discountPct: old?.discountPct ?? '0',
           gstPct: old?.gstPct ?? '0',
@@ -390,14 +474,42 @@ export default function PoForm() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pendingProfileKey]);
 
-  /* One item of an indent, or the whole indent — the same map either way. */
-  const pickLine = (row: EligibleLine) => setPicked((prev) => toggleOne(prev, row, lineIdOf));
-  const pickIndent = (rows: EligibleLine[]) => setPicked((prev) => toggleGroup(prev, rows, lineIdOf));
+  /* One item of an indent, or the whole indent — the same map either way. A line of an
+     indent naming another supplier than the one held cannot be ticked. */
+  const pickLine = (row: EligibleLine) => {
+    setSelectNote(null);
+    setPicked((prev) => (prev.has(row.indent_line_id) || otherSupplierReason(row, prev, lineIdOf) === null
+      ? toggleOne(prev, row, lineIdOf) : prev));
+  };
+  const pickIndent = (rows: EligibleLine[]) => {
+    setSelectNote(null);
+    setPicked((prev) => toggleGroup(prev, rows, lineIdOf, (r) => otherSupplierReason(r, prev, lineIdOf) === null));
+  };
+
+  /* Select All over every indent listed (the search narrows it): ticks what may go on
+     this PO, and says what it left out and why. */
+  function pickAll() {
+    const r = selectAll(picked, indentGroups, lineIdOf, (row, soFar) => otherSupplierReason(row, soFar, lineIdOf));
+    setPicked(r.picked);
+    const skipped = skippedText(r.skipped);
+    setSelectNote([
+      r.added === 0 && r.skipped.length === 0 ? 'Every item in the list is already selected.' : `${countWords(r.added, 'item')} selected.`,
+      skipped,
+      skipped ? 'One purchase order is for one supplier. Make a separate purchase order for those items.' : '',
+      eligibleTotal > eligibleRows.length ? 'Only the items listed here were selected. Search to find the others.' : '',
+    ].filter(Boolean).join(' '));
+  }
+
+  function clearPicks() {
+    setPicked(clearSelection<EligibleLine>());
+    setSelectNote(null);
+  }
 
   function chooseMode(next: Mode) {
     setMode(next);
     setLines([]);
     setPicked(new Map());
+    setSelectNote(null);
     setErrors({});
     setIndentSubTab('select');
   }
@@ -415,7 +527,7 @@ export default function PoForm() {
             ? {
                 ...l,
                 itemId: p.id, itemCode: p.itemCode, itemDescription: p.itemDescription,
-                itemSpecification: p.itemSpecification, uomId: p.uomId,
+                itemSpecification: p.itemSpecification, uomId: p.uomId, uomCode: p.uomCode,
                 rate: p.live.lastPurchaseRate ?? p.standardRate ?? '',
                 liveQty: p.live.liveStockQty,
                 pendingGrnQty: p.live.pendingGrnQty,
@@ -476,6 +588,7 @@ export default function PoForm() {
         indentQty: indentQtyOfSources((l.sources ?? []) as unknown as SavedSource[]),
         poQty: String(l.po_qty ?? ''),
         uomId: l.uom_id ? Number(l.uom_id) : null,
+        uomCode: l.uom_code ? String(l.uom_code) : null,
         rate: String(l.rate ?? ''),
         discountPct: String(l.discount_pct ?? '0'),
         gstPct: String(l.gst_pct ?? '0'),
@@ -549,41 +662,59 @@ export default function PoForm() {
   const existingStatus = (existing.data as { status?: string } | undefined)?.status;
   const editingIssued = isEdit && existingStatus != null && existingStatus !== 'DRAFT';
 
-  const save = useMutation({
-    mutationFn: ({ issue }: { issue: boolean }) => {
-      const payload = {
-        poDate, poTypeId, supplierId, paymentTerms, issue,
-        // The expected date is one date for the order; it is also stamped on
-        // each line, which is what the "overdue" lists read.
-        deliveryDate: expectedDate || null,
-        lines: validLines.map((l) => ({
-          ...(l.id != null ? { id: l.id } : {}),
-          itemId: l.itemId, poQty: l.poQty, uomId: l.uomId,
-          rate: l.rate, discountPct: l.discountPct || '0', gstPct: l.gstPct || '0',
-          itemSpecification: l.itemSpecification,
-          deliveryDate: expectedDate || null,
-          sources: l.sources.map((s) => ({ indentLineId: s.indentLineId, consumedQty: s.consumedQty })),
-        })),
-        discount, freight, packing, insurance,
-      };
-      return isEdit
-        ? api.put<{ id: number; po_no: string }>(`/purchase-orders/${id}`, payload)
-        : api.post<{ id: number; po_no: string }>('/purchase-orders', payload);
-    },
-    onSuccess: (res, vars) => {
+  /** The Save, as sent: only what the user entered, so pressing again with the same
+      details is the same submission (lib/submission.ts). */
+  const buildPayload = (issue: boolean): PoPayload => ({
+    poDate, poTypeId, supplierId, paymentTerms, issue,
+    // The expected date is one date for the order; it is also stamped on
+    // each line, which is what the "overdue" lists read.
+    deliveryDate: expectedDate || null,
+    lines: validLines.map((l) => ({
+      ...(l.id != null ? { id: l.id } : {}),
+      itemId: l.itemId, poQty: l.poQty, uomId: l.uomId,
+      rate: l.rate, discountPct: l.discountPct || '0', gstPct: l.gstPct || '0',
+      itemSpecification: l.itemSpecification,
+      deliveryDate: expectedDate || null,
+      sources: l.sources.map((s) => ({ indentLineId: s.indentLineId, consumedQty: s.consumedQty })),
+    })),
+    discount, freight, packing, insurance,
+  });
+
+  // A new PO is saved once however often it is sent: a double click sends nothing the
+  // second time, and pressing again after a time-out, a lost answer or a reload of the
+  // page (same details) carries the same Idempotency-Key, so the server answers with the
+  // first PO instead of a second one drawing the indents again. The quantities drawn are
+  // read from the ticked lines as they were ticked, so a repeat sends the same payload.
+  // An edit (PUT) replaces the draft's lines and creates nothing; it only needs the guard.
+  const save = useSubmitOnce({
+    formId: isEdit ? undefined : 'po-create',
+    send: (payload: PoPayload, key) => (isEdit
+      ? api.put<{ id: number; po_no: string }>(`/purchase-orders/${id}`, payload)
+      : api.post<{ id: number; po_no: string }>('/purchase-orders', payload, { idempotencyKey: key })),
+    onSuccess: (res, payload) => {
       setReview(null);
-      toast.success(vars.issue ? 'Purchase order issued' : 'Purchase order saved', res.po_no);
+      toast.success(payload.issue ? 'Purchase order issued' : 'Purchase order saved', res.po_no);
       void qc.invalidateQueries({ queryKey: ['purchase-orders'] });
       // The PO screen and this form read ['purchase-order', id], which ['purchase-orders']
       // does not cover: after an edit the PO screen showed the copy from before it.
       void qc.invalidateQueries({ queryKey: ['purchase-order'] });
       void qc.invalidateQueries({ queryKey: ['indents'] });
+      void qc.invalidateQueries({ queryKey: ['indents-eligible-lines'] });
       void qc.invalidateQueries({ queryKey: ['home-work'] });
-      // The PO screen opens with its number and what can be done next.
-      navigate(`/purchase-orders/${res.id}`, { state: { justSaved: vars.issue ? 'issued' : 'draft' } });
+      // The PO screen opens with its number, step 4 (Print/View) and what comes next,
+      // including the other suppliers' items that still wait for their own PO.
+      const others = splitBySupplier(blockedRows);
+      const state: SavedPoState = {
+        justSaved: payload.issue ? 'issued' : 'draft',
+        ...(blockedRows.length > 0 ? { otherSupplierWaiting: { items: blockedRows.length, suppliers: others.named.map((s) => s.supplierName) } } : {}),
+      };
+      navigate(`/purchase-orders/${res.id}`, { state });
     },
     onError: (err) => {
-      setReview(null);
+      // Saved or not is not known (no answer, a server failure, still saving): the check
+      // stays open, so the same "Yes" sends the same submission again and the server
+      // answers with the first PO. A refusal saved nothing: back to the form to fix it.
+      if (!isOutcomeUnknown(err)) setReview(null);
       if (err instanceof ApiError) setErrors(err.fieldErrors);
       toast.fromError(err);
     },
@@ -612,6 +743,8 @@ export default function PoForm() {
     if (belowReceived) {
       issues.lines = `${belowReceived.itemCode || 'A line'} already has ${qty(belowReceived.receivedQty)} received — quantity cannot go below that.`;
     }
+    // One supplier per PO: the server refuses it too, and nothing is saved.
+    if (!isEdit && mode === 'indent' && mixedSuppliers) issues.lines = supplierNote?.text ?? 'One purchase order can have only one supplier.';
     setErrors(issues);
     if (Object.keys(issues).length > 0) {
       toast.error('Please complete the purchase order', Object.values(issues)[0]);
@@ -633,10 +766,18 @@ export default function PoForm() {
     : pickedIndentTypes.length === 1 ? pickedIndentTypes[0]!
       : 'Multiple';
 
-  const pickedIndentCount = documentCount(picked, indentIdOf);
+  const pickedText = selectionText(picked, indentIdOf, 'Indent');
   const onSelectStep = !isEdit && mode === 'indent' && indentSubTab === 'select';
   const showForm = isEdit || mode === 'direct' || (mode === 'indent' && indentSubTab === 'build');
-  const stepIndex = review ? 2 : onSelectStep ? 0 : 1;
+  const stepIndex = poFormStep({
+    mode: mode === 'indent' ? 'indent' : 'direct', selecting: onSelectStep, reviewing: review !== null,
+    hasItems: lines.some((l) => l.itemId != null),
+  });
+  /** The most a line may order: what its indents still have waiting (0 for a Direct PO line). */
+  const waitingOf = (l: PoLineDraft) => l.fullSources.reduce((s, x) => s + Number(x.consumedQty), 0);
+  // The check before saving shows what stays waiting on the indents (a part order) on a new PO from indents.
+  const showLeft = !isEdit && mode === 'indent';
+  const reviewCols = showLeft ? 8 : 7;
 
   const backToList = () => navigate('/purchase-orders');
 
@@ -692,7 +833,7 @@ export default function PoForm() {
                 note: eligible.isLoading ? 'Checking what is waiting…'
                   : eligible.error ? 'Could not check what is waiting.'
                     : eligibleTotal === 0 ? 'No indent items are waiting for a purchase order right now.'
-                      : `${count(eligibleTotal)} item(s) from ${count(indentGroups.length)} indent(s) are waiting.`,
+                      : `${countWords(eligibleTotal, 'item')} from ${countWords(indentGroups.length, 'Indent')} ${eligibleTotal === 1 ? 'is' : 'are'} waiting.`,
               },
               {
                 key: 'direct',
@@ -709,9 +850,8 @@ export default function PoForm() {
       {!isEdit && mode !== 'choose' && (
         <div className="row" style={{ flexWrap: 'wrap', gap: 'var(--sp-3)', marginBottom: 'var(--sp-2)' }}>
           <div className="grow">
-            {mode === 'indent'
-              ? <StepBar steps={['Choose items', 'Fill PO details', 'Check and save']} current={stepIndex} />
-              : <StepBar steps={['Fill PO details', 'Check and save']} current={review ? 1 : 0} />}
+            {/* The owner's four steps; 4. Print/View is the PO's own screen once it is saved. */}
+            <StepBar current={stepIndex} label="Purchase order steps" />
           </div>
           <Button variant="ghost" size="sm" onClick={() => chooseMode('choose')} style={{ marginBottom: 'var(--sp-4)' }}>
             {mode === 'indent' ? 'Switch to Direct PO or go back' : 'Switch to From Indent or go back'}
@@ -726,21 +866,56 @@ export default function PoForm() {
         <>
           <HelpStrip>
             <strong>Tick what you want to order.</strong> Tick an <strong>indent</strong> to take all of its items,
-            or tick single <strong>items</strong>. You can mix items from many indents — they all go on
-            <strong> one</strong> purchase order.
+            or tick single <strong>items</strong>. Items from many indents go on <strong>one</strong> purchase
+            order, if they are for <strong>one supplier</strong>.
           </HelpStrip>
 
+          {/* Items for two named suppliers (they arrived ticked from a link): one PO is for one
+              supplier, so the user keeps one supplier's items and orders the rest separately. */}
+          {mixedSuppliers && (
+            <HelpStrip tone="danger">
+              <div>{supplierNote?.text}</div>
+              <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap', marginTop: 'var(--sp-2)' }}>
+                {pickedSplit.named.map((s) => (
+                  <Button key={s.supplierId} variant="secondary" onClick={() => { setPicked((prev) => keepOnlySupplier(prev, s.supplierId)); setSelectNote(null); }}>
+                    Keep only {s.supplierName} items ({count(s.lineCount)})
+                  </Button>
+                ))}
+              </div>
+            </HelpStrip>
+          )}
+          {!mixedSuppliers && held && blockedRows.length > 0 && (
+            <HelpStrip>
+              You chose items for <strong>{held.name}</strong>. Items of indents that name another supplier are greyed out:
+              one purchase order is for one supplier. Make a separate purchase order for them after this one.
+            </HelpStrip>
+          )}
+
           <Card>
-            <div style={{ padding: 'var(--sp-3) var(--sp-4)', position: 'relative', maxWidth: 460 }}>
-              <Search size={15} style={{ position: 'absolute', left: 28, top: '50%', transform: 'translateY(-50%)', color: 'var(--ink-400)' }} aria-hidden />
-              <Input
-                value={pickSearch}
-                onChange={(e) => setPickSearch(e.target.value)}
-                placeholder="Search by indent no. or item…"
-                style={{ paddingLeft: 36, height: 42, fontSize: 'var(--text-md)' }}
-                aria-label="Search indent items"
-              />
+            <div className="row" style={{ padding: 'var(--sp-3) var(--sp-4)', gap: 'var(--sp-2)', flexWrap: 'wrap', alignItems: 'center' }}>
+              <div style={{ position: 'relative', flex: '1 1 260px', maxWidth: 460 }}>
+                <Search size={15} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--ink-400)' }} aria-hidden />
+                <Input
+                  value={pickSearch}
+                  onChange={(e) => setPickSearch(e.target.value)}
+                  placeholder="Search by indent no. or item…"
+                  style={{ paddingLeft: 36, height: 42, fontSize: 'var(--text-md)' }}
+                  aria-label="Search indent items"
+                />
+              </div>
+              {/* Select All / Clear Selection where the list starts, so they are easy to find. */}
+              <Button variant="secondary" icon={<ListChecks size={16} />} disabled={eligibleRows.length === 0} onClick={pickAll}>
+                Select All
+              </Button>
+              <Button variant="secondary" icon={<X size={16} />} disabled={picked.size === 0} onClick={clearPicks}>
+                Clear Selection
+              </Button>
             </div>
+            {selectNote && (
+              <div role="status" style={{ padding: '0 var(--sp-4) var(--sp-3)' }}>
+                <HelpStrip tone={selectNote.includes('not selected') ? 'warning' : 'success'}>{selectNote}</HelpStrip>
+              </div>
+            )}
 
             {eligible.isLoading ? (
               <LoadingBlock height={200} label="Loading indent items…" />
@@ -773,11 +948,14 @@ export default function PoForm() {
                   <tbody>
                     {indentGroups.map((g) => {
                       const head = g.rows[0]!;
-                      const state = groupState(picked, g.rows, lineIdOf);
+                      const canPick = (r: EligibleLine) => otherSupplierReason(r, picked, lineIdOf) === null;
+                      const state = groupState(picked, g.rows, lineIdOf, canPick);
+                      const pickable = g.rows.some((r) => canPick(r) || picked.has(r.indent_line_id));
                       return [
-                        <tr key={`g${g.key}`} className="pick-group" onClick={() => pickIndent(g.rows)}>
+                        <tr key={`g${g.key}`} className={`pick-group ${pickable ? '' : 'is-blocked'}`}
+                            onClick={() => { if (pickable) pickIndent(g.rows); }}>
                           <td>
-                            <TriCheck state={state} onChange={() => pickIndent(g.rows)}
+                            <TriCheck state={state} disabled={!pickable} onChange={() => pickIndent(g.rows)}
                                       label={`Select all items of indent ${head.indent_no}`} />
                           </td>
                           <td colSpan={2}>
@@ -785,21 +963,31 @@ export default function PoForm() {
                             <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 10 }}>
                               {formatDate(head.indent_date)}
                               {head.indent_type_name ? ` · ${head.indent_type_name}` : ''}
-                              {head.suggested_supplier_name ? ` · Supplier: ${head.suggested_supplier_name}` : ''}
+                              {head.suggested_supplier_name ? ` · Supplier: ${head.suggested_supplier_name}` : ' · No supplier named'}
                             </span>
+                            {!pickable && held && (
+                              <span className="pick-reason">
+                                This indent names {head.suggested_supplier_name}. One purchase order is for one supplier
+                                ({held.name}). Make a separate purchase order for it.
+                              </span>
+                            )}
                           </td>
                           <td colSpan={3} className="right" style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
-                            {state === 'all' ? 'All items selected'
-                              : state === 'some' ? 'Some items selected'
-                                : `${count(g.rows.length)} item(s) — tick to take all`}
+                            {!pickable ? 'Another supplier'
+                              : state === 'all' ? 'All items selected'
+                                : state === 'some' ? 'Some items selected'
+                                  : `${countWords(g.rows.length, 'item')} — tick to take all`}
                           </td>
                         </tr>,
                         ...g.rows.map((r) => {
                           const on = picked.has(r.indent_line_id);
+                          // The other-supplier reason is stated once, on the indent row above.
+                          const blocked = !on && !canPick(r);
                           return (
-                            <tr key={r.indent_line_id} className={`pick-line ${on ? 'is-picked' : ''}`} onClick={() => pickLine(r)}>
+                            <tr key={r.indent_line_id} className={`pick-line ${on ? 'is-picked' : ''} ${blocked ? 'is-blocked' : ''}`}
+                                onClick={() => pickLine(r)}>
                               <td style={{ paddingLeft: 26 }}>
-                                <input type="checkbox" className="pick-check" checked={on}
+                                <input type="checkbox" className="pick-check" checked={on} disabled={blocked}
                                        aria-label={`Select ${r.item_code} from indent ${r.indent_no}`}
                                        onChange={() => pickLine(r)} onClick={(e) => e.stopPropagation()} />
                               </td>
@@ -836,17 +1024,17 @@ export default function PoForm() {
 
           <SelectionBar
             empty={picked.size === 0}
-            text={picked.size === 0
-              ? 'Nothing selected yet'
-              : `${count(picked.size)} item(s) selected from ${count(pickedIndentCount)} indent(s)`}
+            text={pickedText}
             sub={picked.size === 0
               ? 'Tick an indent, or tick items, to continue.'
-              : `Indents: ${pickedIndentNos.join(', ')}`}
+              : mixedSuppliers
+                ? 'These items are for more than one supplier. Keep one supplier\'s items to continue.'
+                : `Indents: ${pickedIndentNos.join(', ')}${held ? ` · Supplier: ${held.name}` : ''}`}
           >
             {picked.size > 0 && (
-              <Button variant="ghost" icon={<X size={14} />} onClick={() => setPicked(new Map())}>Clear</Button>
+              <Button variant="ghost" icon={<X size={14} />} onClick={clearPicks}>Clear Selection</Button>
             )}
-            <Button variant="primary" size="lg" disabled={picked.size === 0} iconRight={<ArrowRight size={16} />}
+            <Button variant="primary" size="lg" disabled={picked.size === 0 || mixedSuppliers} iconRight={<ArrowRight size={16} />}
                     onClick={() => setIndentSubTab('build')}>
               Continue
             </Button>
@@ -861,8 +1049,7 @@ export default function PoForm() {
         <div className="row" style={{ gap: 8, marginBottom: 'var(--sp-4)', padding: 'var(--sp-3) var(--sp-4)', background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', flexWrap: 'wrap' }}>
           <GitMerge size={16} style={{ color: 'var(--brand-500)', flexShrink: 0 }} />
           <span style={{ fontSize: 'var(--text-md)' }}>
-            <strong>{count(picked.size)}</strong> item(s) from <strong>{count(pickedIndentCount)}</strong> indent(s):{' '}
-            {pickedIndentNos.join(', ') || '—'}
+            <strong>{pickedText}</strong>: {pickedIndentNos.join(', ') || '—'}
           </span>
           <Button variant="secondary" size="sm" icon={<ArrowLeft size={13} />} onClick={() => setIndentSubTab('select')} style={{ marginLeft: 'auto' }}>
             Change items
@@ -905,7 +1092,7 @@ export default function PoForm() {
                 value={supplierId}
                 selectedName={selectedSupplier?.supplier_name}
                 invalid={Boolean(errors.supplierId)}
-                onChange={chooseSupplier}
+                onChange={(next, supplier) => { supplierManualRef.current = true; chooseSupplier(next, supplier); }}
               />
             </Field>
             <Field label="Payment terms" hint="Defaults from the supplier — change anytime">
@@ -929,6 +1116,12 @@ export default function PoForm() {
                 <div><strong style={{ color: 'var(--text)' }}>GSTIN:</strong> {text(selectedSupplier.gst_no)}</div>
                 <div><strong style={{ color: 'var(--text)' }}>Mobile:</strong> {text(selectedSupplier.mobile_no)}</div>
                 <div><strong style={{ color: 'var(--text)' }}>Email:</strong> {text(selectedSupplier.email)}</div>
+              </div>
+            )}
+            {/* Which supplier the indents name, against the one this PO is for (rule B). */}
+            {supplierNote && (
+              <div className="field-span-full" data-testid="po-supplier-note">
+                <HelpStrip tone={supplierNote.tone}>{supplierNote.text}</HelpStrip>
               </div>
             )}
           </div>
@@ -1045,7 +1238,18 @@ export default function PoForm() {
                               || Number(l.poQty) < Number(l.receivedQty)
                             }
                             title={Number(l.receivedQty) > 0 ? `${qty(l.receivedQty)} already received — cannot go below this` : undefined}
+                            aria-label={`PO quantity for ${l.itemCode || 'this line'}`}
                           />
+                          {/* The unit, and on a new PO from indents the most it may order: what
+                              the indents still have waiting. Less is a part order; the rest stays waiting. */}
+                          {(l.uomCode || (!isEdit && l.fullSources.length > 0)) && (
+                            <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                              {[
+                                l.uomCode,
+                                !isEdit && l.fullSources.length > 0 ? `${qty(waitingOf(l))} waiting` : null,
+                              ].filter(Boolean).join(' · ')}
+                            </div>
+                          )}
                           {Number(l.receivedQty) > 0 && (
                             <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)', marginTop: 2 }}>
                               {qty(l.receivedQty)} received
@@ -1194,7 +1398,7 @@ export default function PoForm() {
           after filling the lines — nobody should have to scroll back up to save. */}
       <SelectionBar
         empty={validLines.length === 0}
-        text={validLines.length === 0 ? 'Add an item to continue' : `${count(validLines.length)} item(s) · ${money(totals.grandTotal)}`}
+        text={validLines.length === 0 ? 'Add an item to continue' : `${countWords(validLines.length, 'item')} · ${money(totals.grandTotal)}`}
         sub="Nothing is saved until you check and confirm."
       >
         <Button variant="secondary" size="lg" icon={<Save size={16} />} disabled={save.isPending} onClick={() => attemptSave(false)}>
@@ -1228,28 +1432,28 @@ export default function PoForm() {
             <Button variant="ghost" disabled={save.isPending} onClick={() => setReview(null)}>Go back and change</Button>
             <Button variant="primary" size="lg" loading={save.isPending}
                     icon={review?.issue ? <Send size={16} /> : <Save size={16} />}
-                    onClick={() => {
-                      if (!review || submitting.current) return;
-                      submitting.current = true;
-                      save.mutate({ issue: review.issue }, { onSettled: () => { submitting.current = false; } });
-                    }}>
+                    onClick={() => { if (review) save.submit(buildPayload(review.issue)); }}>
               {review?.issue ? 'Yes, issue purchase order' : editingIssued ? 'Yes, save changes' : 'Yes, save draft'}
             </Button>
           </>
         }
       >
+        {!isEdit && <StepBar current={2} label="Purchase order steps" />}
         <ReviewGrid cells={[
           { label: 'Supplier', value: text(selectedSupplier?.supplier_name) },
+          { label: 'Made from', value: mode === 'indent' ? `Indent: ${[...distinctIndents].join(', ') || '—'}` : 'Direct PO (no indent)' },
           { label: 'PO date', value: formatDate(poDate) },
           { label: 'Expected date', value: expectedDate ? formatDate(expectedDate) : 'Not given' },
           { label: 'PO type', value: text(poTypes.find((o) => o.value === poTypeId)?.label) },
           { label: 'Items', value: count(validLines.length) },
           { label: 'Grand total', value: money(totals.grandTotal) },
         ]} />
+        {/* The supplier the indents name, against this PO's supplier, said before saving. */}
+        {supplierNote && <HelpStrip tone={supplierNote.tone}>{supplierNote.text}</HelpStrip>}
         {distinctIndents.size > 0 && (
           <HelpStrip>
-            Made from indent(s): <strong>{[...distinctIndents].join(', ')}</strong>.
-            The quantity ordered here will be taken off those indents.
+            The quantity ordered here is taken off indent(s) <strong>{[...distinctIndents].join(', ')}</strong>.
+            {showLeft && ' Anything not ordered stays waiting on the indent for a later purchase order.'}
           </HelpStrip>
         )}
         <div className="table-wrap" style={{ maxHeight: 320, overflowY: 'auto' }}>
@@ -1258,6 +1462,8 @@ export default function PoForm() {
               <tr>
                 <th>Item</th>
                 <th className="right">Qty</th>
+                <th>Unit</th>
+                {showLeft && <th className="right" title="What stays waiting on the indents after this PO">Still waiting</th>}
                 <th className="right">Rate</th>
                 <th className="right">Disc %</th>
                 <th className="right">GST %</th>
@@ -1277,6 +1483,8 @@ export default function PoForm() {
                     )}
                   </td>
                   <td className="right num">{qty(l.poQty)}</td>
+                  <td>{text(l.uomCode)}</td>
+                  {showLeft && <td className="right num">{l.fullSources.length > 0 ? qty(waitingAfter(waitingOf(l), l.poQty)) : '—'}</td>}
                   <td className="right num">{money(l.rate, 4)}</td>
                   <td className="right num">{qty(l.discountPct || 0)}</td>
                   <td className="right num">{qty(l.gstPct || 0)}</td>
@@ -1286,21 +1494,21 @@ export default function PoForm() {
             </tbody>
             <tfoot>
               <tr>
-                <td colSpan={5} className="right">Subtotal</td>
+                <td colSpan={reviewCols - 1} className="right">Subtotal</td>
                 <td className="right num">{money(totals.subtotal)}</td>
               </tr>
               <tr>
-                <td colSpan={5} className="right">GST</td>
+                <td colSpan={reviewCols - 1} className="right">GST</td>
                 <td className="right num">{money(totals.totalGst)}</td>
               </tr>
               <tr>
-                <td colSpan={5} className="right">Discount / Freight / Packing / Insurance</td>
+                <td colSpan={reviewCols - 1} className="right">Discount / Freight / Packing / Insurance</td>
                 <td className="right num">
                   {money(totals.freightAmount + totals.packingAmount + totals.insuranceAmount - totals.discountAmount)}
                 </td>
               </tr>
               <tr>
-                <td colSpan={5} className="right">Grand total</td>
+                <td colSpan={reviewCols - 1} className="right">Grand total</td>
                 <td className="right num" style={{ fontSize: 'var(--text-md)' }}>{money(totals.grandTotal)}</td>
               </tr>
             </tfoot>

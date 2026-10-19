@@ -165,8 +165,8 @@ returns its full commercial profile.
 | DELETE | `/indents/:id` | `indent.delete` — drafts only |
 
 `/indents/eligible-lines` is what the PO builder consumes: approved indent lines with
-`pending_qty > 0`, optionally restricted to one supplier's suggested indents for
-supplier-wise consolidation.
+`pending_qty > 0`, optionally restricted to the indents suggesting one or several
+suppliers (`supplierId=12,15&matchSupplier=true`) for supplier-wise consolidation.
 
 The list response adds `meta.statusCounts` so the tab badges always agree with what
 the list would show.
@@ -224,7 +224,10 @@ All four creation modes of SRS §11.1 are this one payload:
 **Rules enforced:** `Σ consumedQty` must equal `poQty` exactly (otherwise a quantity
 would be untraceable); each draw is validated against the live eligible quantity
 under `SELECT … FOR UPDATE`; the source indent must be approved and the item must
-match; an issued PO cannot be edited; a PO with receipts cannot be cancelled (short
+match; one supplier per PO: sources from indents that name *different* suppliers are
+refused 422 (`details.suppliers` names each with its indents; an indent naming no
+supplier joins any PO, and the PO's own supplier may differ from the one its indents
+suggest); an issued PO cannot be edited; a PO with receipts cannot be cancelled (short
 close instead).
 
 `meta.totals` reports `value`, `received`, `pending` **excluding cancelled orders** —

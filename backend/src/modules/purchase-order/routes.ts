@@ -468,7 +468,7 @@ async function buildDocument(id: number): Promise<PoDocumentData> {
 
   const h = header as Record<string, string>;
   return {
-    po_no: h.po_no, po_date: h.po_date, po_type_name: h.po_type_name,
+    po_no: h.po_no, po_date: h.po_date, po_type_name: h.po_type_name, source_mode: h.source_mode,
     payment_terms: h.payment_terms, delivery_date: h.delivery_date, delivery_address: h.delivery_address,
     remarks: h.remarks,
     supplier_name: h.supplier_name, supplier_address: h.supplier_address, supplier_city: h.supplier_city,
@@ -597,6 +597,54 @@ const poSchema = z.object({
 
 type PoBody = z.infer<typeof poSchema>;
 
+/** "A", "A and B", "A, B and C". */
+const joinAnd = (words: string[]): string =>
+  words.length <= 1 ? (words[0] ?? '') : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
+
+/**
+ * One supplier per purchase order (the owner's rule B, 2026-10-18). A PO has one
+ * supplier, so lines whose indents name DIFFERENT suppliers may not go on one PO: the
+ * supplier one indent names would be overruled without a word. Checked before any line
+ * is written, on create and on edit; the refusal rolls the whole save back and names
+ * every supplier with its indents, so the user can make one PO per supplier.
+ *
+ * Today's behaviour is kept where no rule says otherwise: an indent that names no
+ * supplier joins any PO, and a PO may go to another supplier than the one its indents
+ * name (the indent form calls it the suggested supplier). Production's indents name no
+ * supplier at all (the 2026-10-17 backup: 0 of 1,814), so no existing order is affected.
+ */
+async function assertOneNamedSupplier(
+  tx: Parameters<typeof txQuery>[0],
+  lines: PoBody['lines'],
+): Promise<void> {
+  const indentLineIds = [...new Set(lines.flatMap((l) => l.sources.map((s) => s.indentLineId)))];
+  if (indentLineIds.length === 0) return;
+  const named = await txQuery<{ supplier_id: number; supplier_name: string; indent_no: string }>(
+    tx,
+    `SELECT DISTINCT ih.suggested_supplier_id AS supplier_id, s.supplier_name, ih.indent_no
+       FROM purchase_indent_lines il
+       JOIN purchase_indent_headers ih ON ih.id = il.indent_id
+       JOIN suppliers s ON s.id = ih.suggested_supplier_id
+      WHERE il.id = ANY($1)
+      ORDER BY s.supplier_name, ih.indent_no`,
+    [indentLineIds],
+  );
+  const bySupplier = new Map<number, { supplierId: number; supplierName: string; indentNos: string[] }>();
+  for (const row of named) {
+    const id = Number(row.supplier_id);
+    const entry = bySupplier.get(id) ?? bySupplier.set(id, { supplierId: id, supplierName: row.supplier_name, indentNos: [] }).get(id)!;
+    entry.indentNos.push(row.indent_no);
+  }
+  if (bySupplier.size <= 1) return;
+  const suppliers = [...bySupplier.values()];
+  throw BusinessRuleError(
+    `One purchase order can have only one supplier, but the indents you chose name ${suppliers.length} different suppliers: ` +
+    `${joinAnd(suppliers.map((s) => `${s.supplierName} (${s.indentNos.join(', ')})`))}. Nothing was saved. ` +
+    'Keep only one supplier\'s items on this purchase order, and make a separate purchase order for the others.',
+    { rule: 'ONE_SUPPLIER_PER_PO', suppliers },
+  );
+}
+
 /**
  * Writes PO lines and their source references, validating every indent draw under
  * a row lock. Shared by create and update so the rules cannot diverge.
@@ -617,6 +665,7 @@ async function writePoLines(
   lines: PoBody['lines'],
   receivedByLineId: Map<number, string> = new Map(),
 ): Promise<{ touchedIndents: Set<number>; totalAmount: string }> {
+  await assertOneNamedSupplier(tx, lines);
   const itemIds = [...new Set(lines.map((l) => l.itemId))];
   const items = await txQuery<{
     id: number; item_code: string; item_description: string; uom_id: number | null;
