@@ -139,6 +139,15 @@ export function supplierCheck(split: SupplierSplit, po: { id: number | null; nam
   };
 }
 
+/**
+ * What Create Purchase Order hands the saved PO's screen (router state) so its next-step
+ * message can say that other suppliers' items are still waiting for their own PO.
+ */
+export interface SavedPoState {
+  justSaved: 'issued' | 'draft';
+  otherSupplierWaiting?: { items: number; suppliers: string[] };
+}
+
 /** How the screens name where an order came from: "Direct PO" (no indent) or "From Indent". */
 export function sourceModeLabel(mode: string | null | undefined): string {
   return (mode ?? '').toUpperCase() === 'INDENT' ? 'From Indent' : 'Direct PO';
