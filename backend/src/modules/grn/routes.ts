@@ -723,7 +723,29 @@ const grnLineSchema = z.object({
   (l) => l.acceptedQty == null || l.rejectedQty == null
     || Math.abs(Number(l.acceptedQty) + Number(l.rejectedQty) - Number(l.grnQty)) < 0.0005,
   { message: 'Accepted Qty + Rejected Qty must equal Received Qty.', path: ['acceptedQty'] },
-);
+).superRefine((l, ctx) => {
+  // The stock a line puts in is its accepted quantity when one is given, else all it
+  // received (domain/stock.ts usableQtyOf). Only a pair was checked, so an accepted 15
+  // of 10 received put 15 into stock, and a rejected quantity sent alone left all 10 to
+  // go in, the rejected part too (W2, 2026-10-19). The GRN form sends neither; QC
+  // records the split of the items it inspects.
+  const given = (v: unknown) => v != null && v !== '';
+  for (const [field, label] of [['acceptedQty', 'Accepted'], ['rejectedQty', 'Rejected']] as const) {
+    if (!given(l[field])) continue;
+    const n = Number(l[field]);
+    if (!Number.isFinite(n) || n < 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: `${label} quantity cannot be negative.` });
+    } else if (n > Number(l.grnQty) + 0.00005) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message: `${label} quantity cannot be more than the received quantity.` });
+    }
+  }
+  if (given(l.rejectedQty) && Number(l.rejectedQty) > 0 && !given(l.acceptedQty)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom, path: ['acceptedQty'],
+      message: 'Enter the accepted quantity too: accepted + rejected must equal the received quantity.',
+    });
+  }
+});
 
 const grnSchema = z.object({
   mode: z.enum(['PO', 'DIRECT']).default('PO'),

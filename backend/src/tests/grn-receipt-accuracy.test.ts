@@ -186,6 +186,44 @@ describe('one PO line on several lines of one GRN', () => {
   });
 });
 
+/* ── 1b. Accepted and rejected quantities on a GRN line ─────────────────────── */
+
+describe('accepted and rejected quantities on a GRN line', () => {
+  const direct = (line: Record<string, unknown>) =>
+    request(app).post(api('/grn')).set(auth(adminToken)).send({ mode: 'DIRECT', supplierId, post: true, lines: [{ rate: '10', ...line }] });
+
+  it('are refused above the received quantity, below zero, or rejected without accepted; nothing is saved or stocked', async () => {
+    const item = await mkItem('TGRNACC-SPLIT-BAD');
+    const grns = await grnCount();
+    const cases: [Record<string, unknown>, string, RegExp][] = [
+      // Accepted alone above the received quantity went into stock as accepted: 15 in for 10 received.
+      [{ grnQty: '10', acceptedQty: '15' }, 'acceptedQty', /more than the received quantity/i],
+      [{ grnQty: '10', acceptedQty: '-1' }, 'acceptedQty', /cannot be negative/i],
+      [{ grnQty: '10', rejectedQty: '12' }, 'rejectedQty', /more than the received quantity/i],
+      // Rejected alone left the accepted quantity unset, so all 10 went into stock, the 3 rejected too.
+      [{ grnQty: '10', rejectedQty: '3' }, 'acceptedQty', /accepted quantity too/i],
+    ];
+    for (const [line, field, message] of cases) {
+      const r = await direct({ itemId: item, ...line });
+      expect(r.status, JSON.stringify(line)).toBe(422);
+      const issue = (r.body.error.issues as { field: string; message: string }[]).find((i) => i.field === `lines.0.${field}`);
+      expect(issue?.message, JSON.stringify(r.body.error)).toMatch(message);
+    }
+    expect(await grnCount()).toBe(grns);
+    expect(await stockOf(item)).toBe(0);
+    expect(await ledgerRowsOf(item)).toBe(0);
+  });
+
+  it('a split that adds up puts only the accepted quantity into stock, and accepted alone is still taken as it was', async () => {
+    const item = await mkItem('TGRNACC-SPLIT-OK');
+    expect((await direct({ itemId: item, grnQty: '10', acceptedQty: '8', rejectedQty: '2' })).status).toBe(201);
+    expect(await stockOf(item)).toBe(8);
+    expect((await direct({ itemId: item, grnQty: '5', acceptedQty: '5' })).status).toBe(201);
+    expect((await direct({ itemId: item, grnQty: '4', rejectedQty: '0' })).status).toBe(201);
+    expect(await stockOf(item)).toBe(17);
+  });
+});
+
 /* ── 2. Line-level balances across partial receipts and several GRNs ─────────── */
 
 describe('line-level balances', () => {
