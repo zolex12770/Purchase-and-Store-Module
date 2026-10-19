@@ -108,7 +108,17 @@ interface GrnDoc {
 
 type ActionKind = 'post' | 'cancel' | 'delete';
 
+/**
+ * One screen per GRN: going from one GRN straight to another starts afresh. The router
+ * keeps the same component for /grn/:id, so the first GRN's unanswered post (and its
+ * submission key) would otherwise have been sent for the second.
+ */
 export default function GrnDetail() {
+  const { id } = useParams();
+  return <GrnDetailView key={id} />;
+}
+
+function GrnDetailView() {
   const { id } = useParams();
   const navigate = useNavigate();
   const location = useLocation();

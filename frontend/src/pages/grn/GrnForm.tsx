@@ -184,7 +184,16 @@ const draftFromPoRow = (r: PoItemRow): LineDraft => ({
 const hasDetails = (l: LineDraft) =>
   Boolean(l.batchNo || l.packageCount || l.packingType || l.expiryDate || l.labelCount || l.labelQty || l.location || l.remarks);
 
+/**
+ * One form per GRN: editing another GRN starts afresh, its own submission key included
+ * (the router keeps the same component when only :id changes).
+ */
 export default function GrnForm() {
+  const { id } = useParams();
+  return <GrnFormView key={id ?? 'new'} />;
+}
+
+function GrnFormView() {
   const { id } = useParams();
   const isEdit = Boolean(id);
   const [params] = useSearchParams();
