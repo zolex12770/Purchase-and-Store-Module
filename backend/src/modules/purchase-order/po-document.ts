@@ -29,6 +29,8 @@ export interface PoDocumentData {
   po_no: string;
   po_date: string;
   po_type_name: string | null;
+  /** DIRECT (no indent) or INDENT: a Direct PO says so on paper too (owner's requirement C). */
+  source_mode: string;
   payment_terms: string;
   delivery_date: string | null;
   delivery_address: string;
@@ -106,7 +108,8 @@ export function renderPoDocumentHtml(d: PoDocumentData): string {
       <td class="r strong">${money(l.amount)}</td>
     </tr>`).join('');
 
-  const indentRefs = d.sourceIndents.map((i) => esc(i.indentNo)).join(', ') || '—';
+  const isDirect = d.source_mode === 'DIRECT';
+  const indentRefs = isDirect ? 'None (Direct PO)' : d.sourceIndents.map((i) => esc(i.indentNo)).join(', ') || '—';
 
   return `<!doctype html>
 <html>
@@ -130,6 +133,7 @@ export function renderPoDocumentHtml(d: PoDocumentData): string {
   .doc-title h1 { font-size: 17px; margin: 0; color: #1a3a6b; letter-spacing: 1px; }
   .doc-title .po-no { font-size: 12px; font-weight: 700; margin-top: 4px; }
   .doc-title .po-date { font-size: 9.5px; color: #4a5568; margin-top: 2px; }
+  .doc-title .po-origin { font-size: 10px; font-weight: 700; color: #7a1530; margin-top: 3px; letter-spacing: 0.3px; }
 
   .info-grid { display: flex; gap: 14px; margin-bottom: 14px; }
   .info-box { flex: 1; border: 1px solid #d5dbe5; border-radius: 4px; padding: 9px 11px; }
@@ -193,6 +197,7 @@ export function renderPoDocumentHtml(d: PoDocumentData): string {
       <h1>PURCHASE ORDER</h1>
       <div class="po-no">${esc(d.po_no)}</div>
       <div class="po-date">Dated ${fmtDate(d.po_date)}</div>
+      ${isDirect ? '<div class="po-origin">Direct PO</div>' : ''}
     </div>
   </div>
 

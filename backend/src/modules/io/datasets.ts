@@ -279,7 +279,9 @@ export const DATASETS: Record<string, DatasetDef> = {
         // The receipt evidence counts are each built once and looked up, as on the list.
         sql: `WITH ${EVIDENCE_COUNTS_WITH}
               SELECT h.po_no, h.po_date, h.po_time, pt.name AS po_type_name, s.supplier_name,
-                     h.status, h.source_mode,
+                     h.status,
+                     -- The words the PO screens use: the file said DIRECT / INDENT.
+                     CASE h.source_mode WHEN 'DIRECT' THEN 'Direct PO' ELSE 'From Indent' END AS source_mode,
                      (SELECT string_agg(DISTINCT src.indent_no, ', ')
                         FROM v_po_line_sources src WHERE src.po_id = h.id) AS source_indents,
                      b.line_count, b.total_po_qty, b.total_received_qty, b.total_pending_qty,
