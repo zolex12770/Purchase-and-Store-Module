@@ -569,21 +569,21 @@ describe('Requisition workflow', () => {
   /* ── HOD Status / Store Status — two independent, user-facing columns ────── */
 
   describe('HOD Status / Store Status derivation', () => {
-    it('shows hod_status=PENDING and store_status=PENDING for a freshly submitted requisition', async () => {
+    it('shows hod_status=PENDING and store_status=NOTHING_TO_ISSUE for a freshly submitted requisition', async () => {
       const created = await createRequisition(outsiderToken, '3', { submit: true });
       const detail = await request(app).get(`/api/v1/requisitions/${created.body.data.id}`).set(auth(adminToken));
       expect(detail.body.data.hod_status).toBe('PENDING');
-      expect(detail.body.data.store_status).toBe('PENDING');
+      expect(detail.body.data.store_status).toBe('NOTHING_TO_ISSUE');
     });
 
-    it('shows hod_status=PENDING for a RETURNED requisition (not a final rejection)', async () => {
+    it('shows hod_status=RETURNED for a RETURNED requisition (not a final rejection)', async () => {
       const created = await createRequisition(outsiderToken, '3', { submit: true });
       const id = created.body.data.id;
       await request(app).post(`/api/v1/requisitions/${id}/return`).set(auth(hodToken)).send({ reason: 'fix machine no.' });
       const detail = await request(app).get(`/api/v1/requisitions/${id}`).set(auth(adminToken));
       expect(detail.body.data.status).toBe('RETURNED');
-      expect(detail.body.data.hod_status).toBe('PENDING');
-      expect(detail.body.data.store_status).toBe('PENDING');
+      expect(detail.body.data.hod_status).toBe('RETURNED');
+      expect(detail.body.data.store_status).toBe('NOTHING_TO_ISSUE');
     });
 
     it('shows hod_status=REJECTED for a rejected requisition', async () => {
@@ -592,7 +592,7 @@ describe('Requisition workflow', () => {
       await request(app).post(`/api/v1/requisitions/${id}/reject`).set(auth(hodToken)).send({ reason: 'not needed' });
       const detail = await request(app).get(`/api/v1/requisitions/${id}`).set(auth(adminToken));
       expect(detail.body.data.hod_status).toBe('REJECTED');
-      expect(detail.body.data.store_status).toBe('PENDING');
+      expect(detail.body.data.store_status).toBe('NOTHING_TO_ISSUE');
     });
 
     it('shows hod_status=APPROVED and store_status=PENDING once approved but not yet issued', async () => {
