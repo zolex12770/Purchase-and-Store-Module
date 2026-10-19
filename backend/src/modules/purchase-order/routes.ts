@@ -604,9 +604,9 @@ const joinAnd = (words: string[]): string =>
 /**
  * One supplier per purchase order (the owner's rule B, 2026-10-18). A PO has one
  * supplier, so lines whose indents name DIFFERENT suppliers may not go on one PO: the
- * supplier one indent names would be overruled without a word. Checked before anything
- * is written, on create and on edit, so the refusal names every supplier and its
- * indents and the user can make one PO per supplier.
+ * supplier one indent names would be overruled without a word. Checked before any line
+ * is written, on create and on edit; the refusal rolls the whole save back and names
+ * every supplier with its indents, so the user can make one PO per supplier.
  *
  * Today's behaviour is kept where no rule says otherwise: an indent that names no
  * supplier joins any PO, and a PO may go to another supplier than the one its indents
