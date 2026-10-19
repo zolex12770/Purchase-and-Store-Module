@@ -14,7 +14,7 @@ import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Pencil, Send, Ban, Printer, Trash2, ShoppingCart, FileDown, Tag } from 'lucide-react';
 import { api } from '../../lib/api';
-import { useSubmitOnce, useSubmitGuard } from '../../lib/submission';
+import { useSubmitOnce, useSubmitGuard, isOutcomeUnknown } from '../../lib/submission';
 import { statusMeta } from '../../lib/status';
 import { grnSavedStep } from '../../lib/grnPick';
 import { useDownload } from '../../lib/useDownload';
@@ -132,6 +132,13 @@ export default function GrnDetail() {
 
   const [action, setAction] = useState<ActionKind | null>(null);
   const [reason, setReason] = useState('');
+  // A post or cancel whose answer never came: said inside the dialog, beside the button
+  // to press again, as on Receive Material (a toast stays until closed and can cover it).
+  const [noAnswer, setNoAnswer] = useState<string | null>(null);
+  const failed = (fallback: string) => (err: unknown) => {
+    if (isOutcomeUnknown(err)) setNoAnswer(err instanceof Error ? err.message : 'No answer came back from the server.');
+    else toast.fromError(err, fallback);
+  };
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['grn-doc', id],
@@ -140,7 +147,7 @@ export default function GrnDetail() {
 
   const done = (res: { message: string }, kind: ActionKind) => {
     toast.success(kind === 'post' ? 'GRN posted' : kind === 'cancel' ? 'GRN cancelled' : 'Draft deleted', res.message);
-    setAction(null); setReason('');
+    setAction(null); setReason(''); setNoAnswer(null);
     // Posted here: the GRN is done, so the screen shows step 4, Print/View, as after the form.
     setJustSaved(kind === 'post' ? 'posted' : null);
     // The PO screen, the QC queue and the lists too: a post or a cancel moves them all.
@@ -153,13 +160,13 @@ export default function GrnDetail() {
     formId: `grn-post-${id}`,
     send: (payload: Record<string, never>, key) => api.post<{ message: string }>(`/grn/${id}/post`, payload, { idempotencyKey: key }),
     onSuccess: (res) => done(res, 'post'),
-    onError: (err) => toast.fromError(err, 'The GRN was not posted'),
+    onError: failed('The GRN was not posted'),
   });
   const cancelGrn = useSubmitOnce({
     formId: `grn-cancel-${id}`,
     send: (payload: { reason: string }, key) => api.post<{ message: string }>(`/grn/${id}/cancel`, payload, { idempotencyKey: key }),
     onSuccess: (res) => done(res, 'cancel'),
-    onError: (err) => toast.fromError(err, 'The GRN was not cancelled'),
+    onError: failed('The GRN was not cancelled'),
   });
   // Deleting a draft moves nothing; the guard only stops a double click sending it twice.
   const deleteGuard = useSubmitGuard();
@@ -486,7 +493,7 @@ export default function GrnDetail() {
 
       <ConfirmDialog
         open={action !== null}
-        onClose={() => { if (!busy) { setAction(null); setReason(''); } }}
+        onClose={() => { if (!busy) { setAction(null); setReason(''); setNoAnswer(null); } }}
         onConfirm={confirm}
         loading={busy}
         title={
@@ -500,8 +507,8 @@ export default function GrnDetail() {
         reasonLabel="Reason for reversal"
         reasonValue={reason}
         onReasonChange={setReason}
-        message={
-          action === 'post' ? (
+        message={<>
+          {action === 'post' ? (
             <>
               <strong>{qty(totalQty)}</strong> units will be recorded{isDirect ? '' : (
                 <> against {isMultiPo ? `${data.poNumbers.length} purchase orders` : <strong>{data.po_no}</strong>} and its outstanding balance will update immediately</>
@@ -516,8 +523,15 @@ export default function GrnDetail() {
             </>
           ) : (
             <>Draft <strong>{data.grn_no}</strong> will be permanently deleted.</>
-          )
-        }
+          )}
+          {noAnswer && (
+            <div role="alert" style={{ marginTop: 'var(--sp-3)' }}>
+              <HelpStrip tone="warning">
+                <strong>We do not know yet if it was saved.</strong> {noAnswer}
+              </HelpStrip>
+            </div>
+          )}
+        </>}
       />
     </>
   );
