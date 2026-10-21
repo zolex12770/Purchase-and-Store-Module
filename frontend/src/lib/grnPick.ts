@@ -106,3 +106,62 @@ export function grnFormStep(args: { mode: 'PO' | 'DIRECT'; selecting: boolean; r
 export function grnSavedStep(status: string): number {
   return status === 'DRAFT' ? 2 : 3;
 }
+
+/** A supplier with open, receivable purchase order items (Level 1 Supplier Selection). */
+export interface EligibleSupplier {
+  supplier_id: number;
+  supplier_name: string;
+  supplier_code: string | null;
+  supplier_city: string | null;
+  open_po_count: number;
+  pending_item_count: number;
+  total_pending_qty: string | number;
+  open_po_nos: string | null;
+}
+
+/** Summary of a purchase order group for collapsible cards (Level 2 & 3). */
+export interface PoSummaryGroup<T extends GrnPickRow> {
+  poId: number;
+  poNo: string;
+  poDate: string;
+  poTypeName: string | null;
+  supplierId: number;
+  supplierName: string;
+  supplierCode?: string | null;
+  rows: T[];
+  itemCount: number;
+  totalOrderedQty: number;
+  totalReceivedQty: number;
+  totalPendingQty: number;
+}
+
+/** Groups PO lines into rich PO summary groups for collapsible cards. */
+export function groupPoSummary<T extends GrnPickRow & {
+  po_no: string; po_date: string; po_type_name?: string | null;
+  po_qty?: string | number; received_qty?: string | number; pending_grn_qty?: string | number;
+  supplier_code?: string | null;
+}>(rows: readonly T[]): PoSummaryGroup<T>[] {
+  const map = new Map<number, T[]>();
+  for (const r of rows) {
+    const list = map.get(r.po_id);
+    if (list) list.push(r);
+    else map.set(r.po_id, [r]);
+  }
+  return [...map.entries()].map(([poId, list]) => {
+    const head = list[0]!;
+    return {
+      poId,
+      poNo: head.po_no,
+      poDate: head.po_date,
+      poTypeName: head.po_type_name ?? null,
+      supplierId: head.supplier_id,
+      supplierName: head.supplier_name,
+      supplierCode: head.supplier_code,
+      rows: list,
+      itemCount: list.length,
+      totalOrderedQty: list.reduce((s, r) => s + Number(r.po_qty || 0), 0),
+      totalReceivedQty: list.reduce((s, r) => s + Number(r.received_qty || 0), 0),
+      totalPendingQty: list.reduce((s, r) => s + Number(r.pending_grn_qty || 0), 0),
+    };
+  });
+}

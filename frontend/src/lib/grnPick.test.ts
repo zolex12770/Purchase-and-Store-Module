@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { groupRows, clearSelection, toggleOne } from './pickSelection';
 import {
   GRN_BLOCK, grnBlockReason, selectAllPoLines, selectAllNote, grnSelectionText, grnFormStep, grnSavedStep,
-  type GrnPickRow, type GrnPickContext,
+  groupPoSummary, type GrnPickRow, type GrnPickContext,
 } from './grnPick';
 
 const row = (po_line_id: number, po_id: number, supplier_id = 1, is_receivable = true): GrnPickRow => ({
@@ -81,5 +81,91 @@ describe('the owner’s four steps', () => {
   it('once saved: a posted GRN is on Print/View, a draft still waits to be confirmed', () => {
     expect(grnSavedStep('POSTED')).toBe(3);
     expect(grnSavedStep('DRAFT')).toBe(2);
+  });
+});
+
+describe('groupPoSummary helper for collapsible cards', () => {
+  it('aggregates quantities, item counts, and keeps PO metadata', () => {
+    const testRows = [
+      { po_line_id: 1, po_id: 101, po_no: 'PO-101', po_date: '2026-10-01', po_type_name: 'Raw Material', supplier_id: 5, supplier_name: 'Zeeta Supplier', supplier_code: 'ZS-01', is_receivable: true, po_qty: '100', received_qty: '20', pending_grn_qty: '80' },
+      { po_line_id: 2, po_id: 101, po_no: 'PO-101', po_date: '2026-10-01', po_type_name: 'Raw Material', supplier_id: 5, supplier_name: 'Zeeta Supplier', supplier_code: 'ZS-01', is_receivable: true, po_qty: '50', received_qty: '10', pending_grn_qty: '40' },
+      { po_line_id: 3, po_id: 102, po_no: 'PO-102', po_date: '2026-10-05', po_type_name: 'Consumables', supplier_id: 5, supplier_name: 'Zeeta Supplier', supplier_code: 'ZS-01', is_receivable: true, po_qty: '200', received_qty: '0', pending_grn_qty: '200' },
+    ];
+
+    const groups = groupPoSummary(testRows);
+    expect(groups).toHaveLength(2);
+
+    expect(groups[0]!.poId).toBe(101);
+    expect(groups[0]!.poNo).toBe('PO-101');
+    expect(groups[0]!.itemCount).toBe(2);
+    expect(groups[0]!.totalOrderedQty).toBe(150);
+    expect(groups[0]!.totalReceivedQty).toBe(30);
+    expect(groups[0]!.totalPendingQty).toBe(120);
+
+    expect(groups[1]!.poId).toBe(102);
+    expect(groups[1]!.itemCount).toBe(1);
+    expect(groups[1]!.totalOrderedQty).toBe(200);
+    expect(groups[1]!.totalPendingQty).toBe(200);
+  });
+});
+
+describe('multiple item selection lifecycle across search terms', () => {
+  interface RichPickRow extends GrnPickRow {
+    item_code: string;
+    item_description: string;
+  }
+
+  const catalog: RichPickRow[] = [
+    { po_line_id: 101, po_id: 1, supplier_id: 10, supplier_name: 'Supplier Alpha', is_receivable: true, item_code: 'ITEM-A', item_description: 'Alpha Widget' },
+    { po_line_id: 102, po_id: 1, supplier_id: 10, supplier_name: 'Supplier Alpha', is_receivable: true, item_code: 'ITEM-B', item_description: 'Beta Bolt' },
+    { po_line_id: 103, po_id: 2, supplier_id: 10, supplier_name: 'Supplier Alpha', is_receivable: true, item_code: 'ITEM-C', item_description: 'Gamma Gear' },
+    // Duplicate item code on a second PO line
+    { po_line_id: 104, po_id: 2, supplier_id: 10, supplier_name: 'Supplier Alpha', is_receivable: true, item_code: 'ITEM-A', item_description: 'Alpha Widget (Repeat Line)' },
+  ];
+
+  it('select A, search B, select B, search C, select C, clear search -> all remain selected', () => {
+    let picked = new Map<number, RichPickRow>();
+
+    // 1. Search "ITEM-A", find line 101, select it
+    const searchA = catalog.filter((r) => r.item_code.includes('ITEM-A'));
+    expect(searchA).toHaveLength(2); // line 101 and 104
+    picked = toggleOne(picked, searchA[0]!, (r) => r.po_line_id);
+    expect(picked.has(101)).toBe(true);
+    expect(picked.size).toBe(1);
+
+    // 2. Change search to "ITEM-B", find line 102, select it
+    const searchB = catalog.filter((r) => r.item_code.includes('ITEM-B'));
+    expect(searchB).toHaveLength(1);
+    picked = toggleOne(picked, searchB[0]!, (r) => r.po_line_id);
+    expect(picked.has(101)).toBe(true);
+    expect(picked.has(102)).toBe(true);
+    expect(picked.size).toBe(2);
+
+    // 3. Change search to "ITEM-C", find line 103, select it
+    const searchC = catalog.filter((r) => r.item_code.includes('ITEM-C'));
+    expect(searchC).toHaveLength(1);
+    picked = toggleOne(picked, searchC[0]!, (r) => r.po_line_id);
+    expect(picked.has(101)).toBe(true);
+    expect(picked.has(102)).toBe(true);
+    expect(picked.has(103)).toBe(true);
+    expect(picked.size).toBe(3);
+
+    // 4. Clear search (all items visible)
+    expect(catalog.every((r) => (picked.has(r.po_line_id) ? [101, 102, 103].includes(r.po_line_id) : true))).toBe(true);
+    expect([...picked.keys()]).toEqual([101, 102, 103]);
+
+    // 5. Deselect B (line 102) -> A and C remain selected
+    picked = toggleOne(picked, searchB[0]!, (r) => r.po_line_id);
+    expect(picked.has(102)).toBe(false);
+    expect(picked.has(101)).toBe(true);
+    expect(picked.has(103)).toBe(true);
+    expect(picked.size).toBe(2);
+
+    // 6. Duplicate item codes on different PO lines are distinct
+    // Ticking line 104 (second ITEM-A) does not affect line 101
+    picked = toggleOne(picked, catalog.find((r) => r.po_line_id === 104)!, (r) => r.po_line_id);
+    expect(picked.has(101)).toBe(true);
+    expect(picked.has(104)).toBe(true);
+    expect(picked.size).toBe(3);
   });
 });

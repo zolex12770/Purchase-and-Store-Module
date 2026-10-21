@@ -12,10 +12,10 @@
  * consumed by a PO — the source indent itself stays visible in Purchase Indent
  * history either way.
  */
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ClipboardList, ShoppingCart, ExternalLink } from 'lucide-react';
+import { ClipboardList, ShoppingCart, ExternalLink, ChevronDown, ChevronRight, ChevronsUpDown } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useFilters } from '../../lib/useFilters';
@@ -27,7 +27,7 @@ import {
 import { StatTile } from '../../components/KpiCard';
 import { HelpStrip } from '../../components/simple';
 import { groupRows } from '../../lib/pickSelection';
-import { qty, formatDate, text, ageLabel } from '../../lib/format';
+import { qty, formatDate, text, ageLabel, count } from '../../lib/format';
 
 interface EligibleLine {
   indent_line_id: number;
@@ -85,6 +85,19 @@ export default function PoAwaitingIndent() {
   // Every listed indent names this one supplier (the filter keeps only those, and only one page is listed).
   const oneSupplier = (filters.supplierId?.length ?? 0) === 1 && (list.data?.meta.totalPages ?? 1) <= 1;
 
+  // Collapsible state
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const allExpanded = groups.length > 0 && groups.every((g) => expanded.has(g.key));
+
+  const toggleGroup = (key: number) => setExpanded((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  const toggleAll = () => setExpanded(
+    allExpanded ? new Set() : new Set(groups.map((g) => g.key)),
+  );
+
   return (
     <>
       <PageHeader
@@ -141,74 +154,112 @@ export default function PoAwaitingIndent() {
               : 'Every approved indent already has its purchase order. A new indent appears here once it is approved.'}
           />
         ) : (
-          <div className="pick-wrap" style={{ maxHeight: 'none' }}>
-            <table className="pick-table">
-              <thead>
-                <tr>
-                  <th>Indent / Item</th>
-                  <th>Department</th>
-                  <th className="right">Asked</th>
-                  <th className="right">Already ordered</th>
-                  <th className="right">Waiting to order</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {groups.map((g) => {
-                  const head = g.rows[0]!;
-                  return [
-                    <tr key={`g${g.key}`} className="pick-group" style={{ cursor: 'default' }}>
-                      <td colSpan={3}>
-                        <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{head.indent_no}</span>
-                        <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 10 }}>
-                          {formatDate(head.indent_date)} · {ageLabel(head.age_days)}
-                          {head.indent_type_name ? ` · ${head.indent_type_name}` : ''}
-                          {head.suggested_supplier_name ? ` · Supplier: ${head.suggested_supplier_name}` : ' · No supplier named'}
-                        </span>
-                      </td>
-                      <td colSpan={3} className="right">
-                        <div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                          <Button variant="ghost" size="sm" icon={<ExternalLink size={13} />}
-                                  onClick={() => navigate(`/indents/${head.indent_id}`)}>
-                            Open indent
-                          </Button>
-                          {can('po.create') && (
-                            <Button variant="primary" icon={<ShoppingCart size={15} />}
-                                    onClick={() => navigate(`/purchase-orders/new?indentId=${head.indent_id}`)}>
-                              Create PO
-                            </Button>
-                          )}
+          <>
+            {/* Expand All / Collapse All toolbar */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', padding: 'var(--sp-2) var(--sp-4)', borderBottom: '1px solid var(--border-subtle)' }}>
+              <Button variant="ghost" size="sm" icon={<ChevronsUpDown size={14} />} onClick={toggleAll}>
+                {allExpanded ? 'Collapse all' : 'Expand all'}
+              </Button>
+            </div>
+
+            <div style={{ padding: 'var(--sp-2) 0' }}>
+              {groups.map((g) => {
+                const head = g.rows[0]!;
+                const isOpen = expanded.has(g.key);
+                const groupPendingQty = g.rows.reduce((s, r) => s + Number(r.pending_qty), 0);
+                return (
+                  <div key={g.key} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                    {/* Collapsible indent header */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => toggleGroup(g.key)}
+                      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleGroup(g.key); } }}
+                      style={{
+                        display: 'flex', alignItems: 'center', gap: 'var(--sp-3)',
+                        padding: 'var(--sp-3) var(--sp-4)', cursor: 'pointer',
+                        background: isOpen ? 'var(--bg-inset)' : 'transparent',
+                        transition: 'background 0.15s',
+                      }}
+                    >
+                      {isOpen
+                        ? <ChevronDown size={16} style={{ color: 'var(--ink-400)', flexShrink: 0 }} />
+                        : <ChevronRight size={16} style={{ color: 'var(--ink-400)', flexShrink: 0 }} />
+                      }
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{head.indent_no}</span>
+                          <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
+                            {formatDate(head.indent_date)} · {ageLabel(head.age_days)}
+                            {head.indent_type_name ? ` · ${head.indent_type_name}` : ''}
+                            {head.suggested_supplier_name ? ` · Supplier: ${head.suggested_supplier_name}` : ' · No supplier named'}
+                          </span>
                         </div>
-                      </td>
-                    </tr>,
-                    ...g.rows.map((r) => (
-                      <tr key={r.indent_line_id}>
-                        <td style={{ paddingLeft: 26 }}>
-                          <div className="cell-code">{r.item_code}</div>
-                          <div style={{ fontWeight: 600 }}>{r.item_description}</div>
-                          {r.item_specification && (
-                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
-                          )}
-                        </td>
-                        <td style={{ color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
-                          {[r.department_name, r.cost_centre_name].filter(Boolean).join(' · ') || '—'}
-                        </td>
-                        <td className="right num">{qty(r.indent_qty)} {text(r.uom_code)}</td>
-                        <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(r.ordered_qty)}</td>
-                        <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
-                          {qty(r.pending_qty)} {text(r.uom_code)}
-                        </td>
-                        <td>
-                          {/* The owner's words, as the line statuses read everywhere: "Partly Ordered". */}
-                          <StatusBadge status={Number(r.ordered_qty) > 0 ? 'PARTIALLY_ORDERED' : 'NOT_ORDERED'} plain />
-                        </td>
-                      </tr>
-                    )),
-                  ];
-                })}
-              </tbody>
-            </table>
-          </div>
+                        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                          {count(g.rows.length)} item(s) · <span style={{ fontWeight: 700, color: 'var(--warning-700)' }}>{qty(groupPendingQty)}</span> waiting
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: 6, flexShrink: 0, flexWrap: 'wrap' }} onClick={(e) => e.stopPropagation()}>
+                        <Button variant="ghost" size="sm" icon={<ExternalLink size={13} />}
+                                onClick={() => navigate(`/indents/${head.indent_id}`)}>
+                          Open indent
+                        </Button>
+                        {can('po.create') && (
+                          <Button variant="primary" size="sm" icon={<ShoppingCart size={15} />}
+                                  onClick={() => navigate(`/purchase-orders/new?indentId=${head.indent_id}`)}>
+                            Create PO
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Expanded item details */}
+                    {isOpen && (
+                      <div style={{ padding: '0 var(--sp-4) var(--sp-3)', paddingLeft: 'calc(var(--sp-4) + 28px)' }}>
+                        <table className="table table-compact" style={{ width: '100%' }}>
+                          <thead>
+                            <tr>
+                              <th>Item</th>
+                              <th>Department</th>
+                              <th className="right">Asked</th>
+                              <th className="right">Already ordered</th>
+                              <th className="right">Waiting to order</th>
+                              <th>Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {g.rows.map((r) => (
+                              <tr key={r.indent_line_id}>
+                                <td>
+                                  <div className="cell-code">{r.item_code}</div>
+                                  <div style={{ fontWeight: 600 }}>{r.item_description}</div>
+                                  {r.item_specification && (
+                                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
+                                  )}
+                                </td>
+                                <td style={{ color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
+                                  {[r.department_name, r.cost_centre_name].filter(Boolean).join(' · ') || '—'}
+                                </td>
+                                <td className="right num">{qty(r.indent_qty)} {text(r.uom_code)}</td>
+                                <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(r.ordered_qty)}</td>
+                                <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
+                                  {qty(r.pending_qty)} {text(r.uom_code)}
+                                </td>
+                                <td>
+                                  {/* The owner's words, as the line statuses read everywhere: "Partly Ordered". */}
+                                  <StatusBadge status={Number(r.ordered_qty) > 0 ? 'PARTIALLY_ORDERED' : 'NOT_ORDERED'} plain />
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
         {list.data?.meta && list.data.meta.totalPages > 1 && (
           <div className="row" style={{ justifyContent: 'space-between', padding: 'var(--sp-3) var(--sp-4)', borderTop: '1px solid var(--border)' }}>

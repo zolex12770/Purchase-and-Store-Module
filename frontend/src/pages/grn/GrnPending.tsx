@@ -9,10 +9,10 @@
  * ticked. The supplier-consistency and quantity rules are enforced there and on
  * the server; this page only decides where the user starts.
  */
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { PackageSearch, Truck, ExternalLink } from 'lucide-react';
+import { PackageSearch, Truck, ExternalLink, ChevronDown, ChevronRight, ChevronsUpDown } from 'lucide-react';
 import { api, qs } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useFilters } from '../../lib/useFilters';
@@ -79,6 +79,19 @@ export default function GrnPending() {
   const totalPendingValue = rows.reduce((s, r) => s + (Number(r.pending_grn_qty) * (Number(r.amount) / Number(r.po_qty || 1))), 0);
   const distinctSuppliers = new Set(rows.map((r) => r.supplier_id)).size;
 
+  // Collapsible state: expanded PO groups
+  const [expanded, setExpanded] = useState<Set<number>>(new Set());
+  const allExpanded = groups.length > 0 && groups.every((g) => expanded.has(g.key));
+
+  const toggleGroup = (key: number) => setExpanded((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  const toggleAll = () => setExpanded(
+    allExpanded ? new Set() : new Set(groups.map((g) => g.key)),
+  );
+
   const receive = (poId: number) => navigate(`/grn/new?poId=${poId}`);
 
   return (
@@ -128,68 +141,106 @@ export default function GrnPending() {
               : 'Every issued purchase order has been fully received.'}
           />
         ) : (
-          <div className="pick-wrap" style={{ maxHeight: 'none' }}>
-            <table className="pick-table">
-              <thead>
-                <tr>
-                  <th>Purchase order / Item</th>
-                  <th className="right">Ordered</th>
-                  <th className="right">Already received</th>
-                  <th className="right">Pending to receive</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {groups.map((g) => {
-                  const head = g.rows[0]!;
-                  return [
-                    <tr key={`g${g.key}`} className="pick-group" style={{ cursor: 'default' }}>
-                      <td colSpan={3}>
-                        <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{head.po_no}</span>
-                        <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 10 }}>
-                          {formatDate(head.po_date)} · {head.age_days} day(s) ago · {head.supplier_name}
-                          {head.po_type_name ? ` · ${head.po_type_name}` : ''}
-                        </span>
-                      </td>
-                      <td colSpan={2} className="right">
-                        <div className="row" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
-                          <Button variant="ghost" size="sm" icon={<ExternalLink size={13} />}
-                                  onClick={() => navigate(`/purchase-orders/${head.po_id}`)}>
-                            Open PO
-                          </Button>
-                          {can('grn.create') && (
-                            <Button variant="primary" icon={<Truck size={15} />} onClick={() => receive(head.po_id)}>
-                              Receive Material
-                            </Button>
-                          )}
+          <>
+            {/* Expand All / Collapse All toolbar */}
+            <div style={{ display: 'flex', justifyContent: 'flex-end', padding: 'var(--sp-2) var(--sp-4)', borderBottom: '1px solid var(--border-subtle)' }}>
+              <Button variant="ghost" size="sm" icon={<ChevronsUpDown size={14} />} onClick={toggleAll}>
+                {allExpanded ? 'Collapse all' : 'Expand all'}
+              </Button>
+            </div>
+
+            <div style={{ padding: 'var(--sp-2) 0' }}>
+              {groups.map((g) => {
+                const head = g.rows[0]!;
+                const isOpen = expanded.has(g.key);
+                const groupPendingQty = g.rows.reduce((s, r) => s + Number(r.pending_grn_qty), 0);
+                return (
+                  <div key={g.key} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                    {/* Collapsible PO header card */}
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => toggleGroup(g.key)}
+                      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleGroup(g.key); } }}
+                      style={{
+                        display: 'flex', alignItems: 'center', gap: 'var(--sp-3)',
+                        padding: 'var(--sp-3) var(--sp-4)', cursor: 'pointer',
+                        background: isOpen ? 'var(--bg-inset)' : 'transparent',
+                        transition: 'background 0.15s',
+                      }}
+                    >
+                      {isOpen
+                        ? <ChevronDown size={16} style={{ color: 'var(--ink-400)', flexShrink: 0 }} />
+                        : <ChevronRight size={16} style={{ color: 'var(--ink-400)', flexShrink: 0 }} />
+                      }
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                          <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{head.po_no}</span>
+                          <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
+                            {formatDate(head.po_date)} · {head.age_days} day(s) ago · {head.supplier_name}
+                            {head.po_type_name ? ` · ${head.po_type_name}` : ''}
+                          </span>
                         </div>
-                      </td>
-                    </tr>,
-                    ...g.rows.map((r) => (
-                      <tr key={r.po_line_id}>
-                        <td style={{ paddingLeft: 26 }}>
-                          <div className="cell-code">{r.item_code}</div>
-                          <div style={{ fontWeight: 600 }}>{r.item_description}</div>
-                          {r.item_specification && (
-                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
-                          )}
-                          {r.indent_no && (
-                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Indent {r.indent_no}</div>
-                          )}
-                        </td>
-                        <td className="right num">{qty(r.po_qty)} {text(r.uom_code)}</td>
-                        <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(r.received_qty)}</td>
-                        <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
-                          {qty(r.pending_grn_qty)} {text(r.uom_code)}
-                        </td>
-                        <td><ReceiptBadge status={r.line_status} /></td>
-                      </tr>
-                    )),
-                  ];
-                })}
-              </tbody>
-            </table>
-          </div>
+                        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                          {count(g.rows.length)} item(s) · <span style={{ fontWeight: 700, color: 'var(--warning-700)' }}>{qty(groupPendingQty)}</span> pending
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: 6, flexShrink: 0, flexWrap: 'wrap' }} onClick={(e) => e.stopPropagation()}>
+                        <Button variant="ghost" size="sm" icon={<ExternalLink size={13} />}
+                                onClick={() => navigate(`/purchase-orders/${head.po_id}`)}>
+                          Open PO
+                        </Button>
+                        {can('grn.create') && (
+                          <Button variant="primary" size="sm" icon={<Truck size={15} />} onClick={() => receive(head.po_id)}>
+                            Receive Material
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Expanded item details */}
+                    {isOpen && (
+                      <div style={{ padding: '0 var(--sp-4) var(--sp-3)', paddingLeft: 'calc(var(--sp-4) + 28px)' }}>
+                        <table className="table table-compact" style={{ width: '100%' }}>
+                          <thead>
+                            <tr>
+                              <th>Item</th>
+                              <th className="right">Ordered</th>
+                              <th className="right">Already received</th>
+                              <th className="right">Pending to receive</th>
+                              <th>Status</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {g.rows.map((r) => (
+                              <tr key={r.po_line_id}>
+                                <td>
+                                  <div className="cell-code">{r.item_code}</div>
+                                  <div style={{ fontWeight: 600 }}>{r.item_description}</div>
+                                  {r.item_specification && (
+                                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
+                                  )}
+                                  {r.indent_no && (
+                                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Indent {r.indent_no}</div>
+                                  )}
+                                </td>
+                                <td className="right num">{qty(r.po_qty)} {text(r.uom_code)}</td>
+                                <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(r.received_qty)}</td>
+                                <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
+                                  {qty(r.pending_grn_qty)} {text(r.uom_code)}
+                                </td>
+                                <td><ReceiptBadge status={r.line_status} /></td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
         {rows.length >= 500 && (
           <div style={{ padding: 'var(--sp-3) var(--sp-4)', fontSize: 'var(--text-sm)', color: 'var(--text-muted)', borderTop: '1px solid var(--border-subtle)' }}>

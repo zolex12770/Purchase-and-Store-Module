@@ -35,7 +35,8 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Save, Send, ArrowLeft, ArrowRight, AlertTriangle, X, ListPlus, PackagePlus, CheckSquare,
-  Truck, Info, FileText, Lock, History, Search, ChevronDown, ChevronUp, SlidersHorizontal, ClipboardCheck,
+  Truck, Info, FileText, Lock, History, Search, ChevronDown, ChevronUp, ChevronRight, SlidersHorizontal, ClipboardCheck,
+  Building, MapPin, ChevronsUpDown,
 } from 'lucide-react';
 import { api, qs, ApiError } from '../../lib/api';
 import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
@@ -59,7 +60,7 @@ import {
 } from '../../lib/pickSelection';
 import {
   GRN_BLOCK, grnBlockReason, grnSupplierOf, selectAllPoLines, selectAllNote, grnSelectionText, grnFormStep,
-  type GrnPickContext,
+  type GrnPickContext, type EligibleSupplier, groupPoSummary,
 } from '../../lib/grnPick';
 import { grnSaveOutcome } from '../../lib/grnQc';
 import { refreshAfterGrnChange } from '../../lib/grnRefresh';
@@ -266,14 +267,24 @@ function GrnFormView() {
   const [pDateTo, setPDateTo] = useState('');
   const [pView, setPView] = useState<'pending' | 'all'>('pending');
 
+  /* ── Level 1: Supplier selection (progressive dependent selection) ────── */
+  const [selectedSupplier, setSelectedSupplier] = useState<EligibleSupplier | null>(null);
+  const [supplierSearch, setSupplierSearch] = useState('');
+  const supplierSearchTerm = useDebounced(supplierSearch.trim());
+  // Collapsible PO groups in Level 2/3
+  const [expandedPoIds, setExpandedPoIds] = useState<Set<number>>(new Set());
+
   const onSelectStep = !isEdit && mode === 'PO' && step === 'select';
 
   /* Every receivable PO line — the server's own definition (v_po_line_balance),
-     so this list can never offer something the save would then refuse. */
+     so this list can never offer something the save would then refuse.
+     When a supplier is selected (Level 2+), scope to that supplier only. */
   const poItems = useQuery({
-    queryKey: ['grn', 'po-items', pTerm, pSupplierId, pPoTypeId, pDateFrom, pDateTo, pView],
+    queryKey: ['grn', 'po-items', pTerm, selectedSupplier?.supplier_id ?? pSupplierId, pPoTypeId, pDateFrom, pDateTo, pView],
     queryFn: () => api.get<PoItemRow[]>(`/grn/po-items${qs({
-      search: pTerm || undefined, supplierId: pSupplierId ?? undefined, poTypeId: pPoTypeId ?? undefined,
+      search: pTerm || undefined,
+      supplierId: selectedSupplier?.supplier_id ?? pSupplierId ?? undefined,
+      poTypeId: pPoTypeId ?? undefined,
       dateFrom: pDateFrom || undefined, dateTo: pDateTo || undefined, view: pView, limit: 500,
     })}`),
     enabled: (!isEdit && mode !== 'DIRECT') || pickerOpen,
@@ -281,7 +292,51 @@ function GrnFormView() {
   });
   const poRows = poItems.data ?? [];
   const poGroups = useMemo(() => groupRows(poRows, poIdOf), [poRows]);
+  const poSummaryGroups = useMemo(() => groupPoSummary(poRows), [poRows]);
   const activeFilters = [pSupplierId, pPoTypeId, pDateFrom, pDateTo, pView === 'all' ? 1 : null].filter(Boolean).length;
+
+  /* ── Level 1: Eligible suppliers (progressive dependent selection) ────── */
+  const eligibleSuppliers = useQuery({
+    queryKey: ['grn', 'eligible-suppliers', supplierSearchTerm],
+    queryFn: () => api.get<EligibleSupplier[]>(`/grn/eligible-suppliers${qs({
+      search: supplierSearchTerm || undefined,
+    })}`),
+    enabled: onSelectStep && selectedSupplier === null,
+    staleTime: 30_000,
+  });
+
+  /** Select a supplier to proceed to Level 2 (PO items for that supplier). */
+  function selectSupplier(s: EligibleSupplier) {
+    setSelectedSupplier(s);
+    // Scope PO items query to this supplier — clear any manual supplier filter
+    setPSupplierId(s.supplier_id);
+    setPSupplierName(s.supplier_name);
+    setPSearch('');
+    setExpandedPoIds(new Set());
+    clearPicks();
+  }
+
+  /** Go back to Level 1 supplier selection. Confirms if items are picked. */
+  function changeSupplier() {
+    if (picked.size > 0 && !window.confirm(`${picked.size} item(s) are selected. Changing the supplier will clear your selection. Continue?`)) return;
+    setSelectedSupplier(null);
+    setPSupplierId(null);
+    setPSupplierName('');
+    setPSearch('');
+    setExpandedPoIds(new Set());
+    clearPicks();
+  }
+
+  // Collapsible PO group helpers
+  const togglePoGroup = (poId: number) => setExpandedPoIds((prev) => {
+    const next = new Set(prev);
+    if (next.has(poId)) next.delete(poId); else next.add(poId);
+    return next;
+  });
+  const allPosExpanded = poSummaryGroups.length > 0 && poSummaryGroups.every((g) => expandedPoIds.has(g.poId));
+  const toggleAllPos = () => setExpandedPoIds(
+    allPosExpanded ? new Set() : new Set(poSummaryGroups.map((g) => g.poId)),
+  );
 
   // PO Type options: the sheet's "PO Type" column (falls back to the Indent
   // Type list this filter used before, until that column has been synced).
@@ -558,6 +613,11 @@ function GrnFormView() {
     clearPicks();
     setErrors({});
     setStep('select');
+    setSelectedSupplier(null);
+    setSupplierSearch('');
+    setExpandedPoIds(new Set());
+    setPSupplierId(null);
+    setPSupplierName('');
   }
 
   /* ── Save ──────────────────────────────────────────────────────────────── */
@@ -908,32 +968,308 @@ function GrnFormView() {
         </div>
       )}
 
-      {/* ── Step 1 (Against PO): tick what arrived ─────────────────────────────── */}
+      {/* ── Step 1 (Against PO): progressive supplier → PO → item selection ── */}
       {onSelectStep && (
         <>
-          <HelpStrip>
-            <strong>Tick what has arrived.</strong> Tick a <strong>purchase order</strong> to take all of its pending items,
-            or tick single <strong>items</strong>. You can mix items from many POs of the <strong>same supplier</strong> —
-            they all go on <strong>one</strong> GRN.
-          </HelpStrip>
+          {/* Level 1: Choose a supplier */}
+          {selectedSupplier === null ? (
+            <>
+              <HelpStrip>
+                <strong>Step 1: Choose the supplier</strong> whose material has arrived.
+                Once you pick a supplier, you will see their pending purchase orders and can tick what came.
+              </HelpStrip>
 
-          <Card>{pickerList}</Card>
+              <Card>
+                <div style={{ padding: 'var(--sp-3) var(--sp-4)', borderBottom: '1px solid var(--border-subtle)' }}>
+                  <div style={{ position: 'relative', maxWidth: 460 }}>
+                    <Search size={15} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--ink-400)' }} aria-hidden />
+                    <Input
+                      value={supplierSearch}
+                      onChange={(e) => setSupplierSearch(e.target.value)}
+                      placeholder="Search supplier by name, code, or PO number…"
+                      style={{ paddingLeft: 36, height: 42, fontSize: 'var(--text-md)' }}
+                      aria-label="Search suppliers with pending material"
+                    />
+                  </div>
+                </div>
 
-          <SelectionBar
-            empty={picked.size === 0}
-            text={grnSelectionText(picked)}
-            sub={picked.size === 0
-              ? 'Tick a purchase order, or tick items, to continue.'
-              : `Supplier: ${lockSupplierName} · PO: ${pickedPoNos.join(', ')}`}
-          >
-            {picked.size > 0 && (
-              <Button variant="ghost" icon={<X size={14} />} onClick={clearPicks}>Clear Selection</Button>
-            )}
-            <Button variant="primary" size="lg" disabled={picked.size === 0} iconRight={<ArrowRight size={16} />}
-                    onClick={continueWithPicks}>
-              Continue
-            </Button>
-          </SelectionBar>
+                {eligibleSuppliers.isLoading ? (
+                  <LoadingBlock height={200} label="Loading suppliers with pending material…" />
+                ) : eligibleSuppliers.error ? (
+                  <ErrorState error={eligibleSuppliers.error} onRetry={() => void eligibleSuppliers.refetch()} />
+                ) : (eligibleSuppliers.data ?? []).length === 0 ? (
+                  <EmptyState
+                    icon={<Truck />}
+                    title={supplierSearchTerm ? 'No supplier matches' : 'No material is pending'}
+                    message={supplierSearchTerm
+                      ? 'Try a different supplier name, code, or PO number.'
+                      : 'Every issued purchase order has been fully received. If material came without a PO, use Direct GRN.'}
+                    action={supplierSearchTerm ? (
+                      <Button variant="secondary" onClick={() => setSupplierSearch('')}>Clear search</Button>
+                    ) : undefined}
+                  />
+                ) : (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 'var(--sp-3)', padding: 'var(--sp-3) var(--sp-4)' }}>
+                    {(eligibleSuppliers.data ?? []).map((s) => (
+                      <div
+                        key={s.supplier_id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => selectSupplier(s)}
+                        onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectSupplier(s); } }}
+                        style={{
+                          border: '1px solid var(--border)', borderRadius: 'var(--radius-md)',
+                          padding: 'var(--sp-3) var(--sp-4)', cursor: 'pointer',
+                          transition: 'border-color 0.15s, box-shadow 0.15s',
+                          background: 'var(--bg-surface)',
+                        }}
+                        className="grn-supplier-card"
+                      >
+                        <div style={{ display: 'flex', alignItems: 'flex-start', gap: 'var(--sp-3)' }}>
+                          <div style={{ width: 40, height: 40, borderRadius: 'var(--radius-sm)', background: 'var(--brand-50)', display: 'flex', alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}>
+                            <Building size={20} style={{ color: 'var(--brand-600)' }} />
+                          </div>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontWeight: 700, fontSize: 'var(--text-md)', lineHeight: 1.3 }}>{s.supplier_name}</div>
+                            <div style={{ display: 'flex', gap: 'var(--sp-2)', flexWrap: 'wrap', marginTop: 2, fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
+                              {s.supplier_code && <span>{s.supplier_code}</span>}
+                              {s.supplier_city && (
+                                <span style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                                  <MapPin size={10} /> {s.supplier_city}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <ChevronRight size={18} style={{ color: 'var(--ink-300)', flexShrink: 0, marginTop: 4 }} />
+                        </div>
+                        <div style={{ display: 'flex', gap: 'var(--sp-4)', marginTop: 'var(--sp-3)', paddingTop: 'var(--sp-2)', borderTop: '1px solid var(--border-subtle)' }}>
+                          <div>
+                            <div style={{ fontSize: 'var(--text-2xl)', fontWeight: 700, color: 'var(--brand-600)', lineHeight: 1 }}>{s.open_po_count}</div>
+                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Open PO{s.open_po_count !== 1 ? 's' : ''}</div>
+                          </div>
+                          <div>
+                            <div style={{ fontSize: 'var(--text-2xl)', fontWeight: 700, color: 'var(--warning-700)', lineHeight: 1 }}>{s.pending_item_count}</div>
+                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Pending item{s.pending_item_count !== 1 ? 's' : ''}</div>
+                          </div>
+                          <div>
+                            <div style={{ fontSize: 'var(--text-2xl)', fontWeight: 700, lineHeight: 1 }}>{qty(s.total_pending_qty)}</div>
+                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Pending qty</div>
+                          </div>
+                        </div>
+                        {s.open_po_nos && (
+                          <div style={{ marginTop: 'var(--sp-2)', fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
+                            PO: {s.open_po_nos}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </Card>
+            </>
+          ) : (
+            /* Level 2 & 3: PO items for the selected supplier — collapsible PO cards with item checkboxes */
+            <>
+              <HelpStrip>
+                <strong>Tick what has arrived</strong> from <strong>{selectedSupplier.supplier_name}</strong>.
+                Tick a purchase order to take all of its pending items, or tick single items.
+              </HelpStrip>
+
+              {/* Active supplier banner */}
+              <div style={{
+                display: 'flex', alignItems: 'center', gap: 'var(--sp-3)', flexWrap: 'wrap',
+                padding: 'var(--sp-3) var(--sp-4)', marginBottom: 'var(--sp-3)',
+                background: 'var(--brand-50)', border: '1px solid var(--brand-200)',
+                borderRadius: 'var(--radius-sm)',
+              }}>
+                <Building size={16} style={{ color: 'var(--brand-600)', flexShrink: 0 }} />
+                <div style={{ flex: 1 }}>
+                  <span style={{ fontWeight: 700, fontSize: 'var(--text-md)' }}>{selectedSupplier.supplier_name}</span>
+                  {selectedSupplier.supplier_code && (
+                    <span style={{ marginLeft: 8, color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>{selectedSupplier.supplier_code}</span>
+                  )}
+                  {selectedSupplier.supplier_city && (
+                    <span style={{ marginLeft: 8, color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>· {selectedSupplier.supplier_city}</span>
+                  )}
+                </div>
+                <Button variant="secondary" size="sm" icon={<ArrowLeft size={13} />} onClick={changeSupplier}>
+                  Change supplier
+                </Button>
+              </div>
+
+              <Card>
+                {/* Search bar within this supplier's POs */}
+                <div className="row" style={{ padding: 'var(--sp-3) var(--sp-4)', gap: 'var(--sp-3)', flexWrap: 'wrap', borderBottom: '1px solid var(--border-subtle)' }}>
+                  <div style={{ position: 'relative', flex: '1 1 280px', maxWidth: 460 }}>
+                    <Search size={15} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--ink-400)' }} aria-hidden />
+                    <Input
+                      value={pSearch}
+                      onChange={(e) => setPSearch(e.target.value)}
+                      placeholder="Search by PO no. or item…"
+                      style={{ paddingLeft: 36, height: 42, fontSize: 'var(--text-md)' }}
+                      aria-label="Search purchase order items"
+                    />
+                  </div>
+                  <div className="row grn-pick-actions">
+                    <Button variant="secondary" icon={<CheckSquare size={15} />}
+                            disabled={!poRows.some((r) => canPick(r) && !picked.has(r.po_line_id))}
+                            title="Tick every item in the list that can go on this GRN"
+                            onClick={pickAllListed}>
+                      Select All
+                    </Button>
+                    <Button variant="ghost" icon={<X size={15} />} disabled={picked.size === 0} onClick={clearPicks}>
+                      Clear
+                    </Button>
+                    <Button variant="ghost" size="sm" icon={<ChevronsUpDown size={14} />} onClick={toggleAllPos}>
+                      {allPosExpanded ? 'Collapse' : 'Expand'}
+                    </Button>
+                  </div>
+                </div>
+                {pickNote && (
+                  <div style={{ padding: '0 var(--sp-4) var(--sp-2)' }}>
+                    <HelpStrip tone={pickNote.tone}>{pickNote.text}</HelpStrip>
+                  </div>
+                )}
+
+                {poItems.isLoading ? (
+                  <LoadingBlock height={200} label="Loading purchase order items…" />
+                ) : poItems.error ? (
+                  <ErrorState error={poItems.error} onRetry={() => void poItems.refetch()} />
+                ) : poRows.length === 0 ? (
+                  <EmptyState
+                    icon={<FileText />}
+                    title={pTerm ? 'Nothing matches' : 'No material is pending'}
+                    message={pTerm
+                      ? 'Try a different PO number or item name.'
+                      : `Every purchase order from ${selectedSupplier.supplier_name} has been fully received.`}
+                    action={pTerm ? (
+                      <Button variant="secondary" onClick={() => setPSearch('')}>Clear search</Button>
+                    ) : undefined}
+                  />
+                ) : (
+                  <div style={{ padding: 'var(--sp-2) 0' }}>
+                    {poSummaryGroups.map((g) => {
+                      const isOpen = expandedPoIds.has(g.poId);
+                      const state = groupState(picked, g.rows, poLineIdOf, canPick);
+                      const pickable = g.rows.some((r) => canPick(r) || picked.has(r.po_line_id));
+                      return (
+                        <div key={g.poId} style={{ borderBottom: '1px solid var(--border-subtle)' }}>
+                          {/* Collapsible PO header */}
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            onClick={() => togglePoGroup(g.poId)}
+                            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); togglePoGroup(g.poId); } }}
+                            style={{
+                              display: 'flex', alignItems: 'center', gap: 'var(--sp-2)',
+                              padding: 'var(--sp-3) var(--sp-4)', cursor: 'pointer',
+                              background: isOpen ? 'var(--bg-inset)' : 'transparent',
+                              transition: 'background 0.15s',
+                            }}
+                          >
+                            <div onClick={(e) => e.stopPropagation()} style={{ flexShrink: 0 }}>
+                              <TriCheck state={state} disabled={!pickable} onChange={() => pickPo(g.rows)}
+                                        label={`Select all pending items of PO ${g.poNo}`} />
+                            </div>
+                            {isOpen
+                              ? <ChevronDown size={16} style={{ color: 'var(--ink-400)', flexShrink: 0 }} />
+                              : <ChevronRight size={16} style={{ color: 'var(--ink-400)', flexShrink: 0 }} />
+                            }
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
+                                <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{g.poNo}</span>
+                                <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
+                                  {formatDate(g.poDate)}
+                                  {g.poTypeName ? ` · ${g.poTypeName}` : ''}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                                {count(g.itemCount)} item(s) ·{' '}
+                                <span style={{ fontWeight: 700, color: 'var(--warning-700)' }}>{qty(g.totalPendingQty)}</span> pending
+                                {state === 'all' ? ' · All selected' : state === 'some' ? ' · Some selected' : ''}
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Expanded item rows with checkboxes */}
+                          {isOpen && (
+                            <div style={{ padding: '0 var(--sp-4) var(--sp-3)', paddingLeft: 'calc(var(--sp-4) + 52px)' }}>
+                              <table className="table table-compact" style={{ width: '100%' }}>
+                                <thead>
+                                  <tr>
+                                    <th style={{ width: 36 }} />
+                                    <th>Item</th>
+                                    <th className="right">Ordered</th>
+                                    <th className="right">Already received</th>
+                                    <th className="right">Pending</th>
+                                    <th className="right">Rate</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {g.rows.map((r) => {
+                                    const on = picked.has(r.po_line_id);
+                                    const reason = on ? null : blockReason(r);
+                                    return (
+                                      <tr key={r.po_line_id}
+                                          className={on ? 'is-picked' : reason ? 'is-blocked' : ''}
+                                          style={{ cursor: reason ? 'default' : 'pointer' }}
+                                          onClick={() => pickLine(r)}>
+                                        <td>
+                                          <input type="checkbox" className="pick-check" checked={on} disabled={Boolean(reason)}
+                                                 aria-label={`Select ${r.item_code} from PO ${r.po_no}`}
+                                                 onChange={() => pickLine(r)} onClick={(e) => e.stopPropagation()} />
+                                        </td>
+                                        <td>
+                                          <div className="cell-code">{r.item_code}</div>
+                                          <div style={{ fontWeight: 600 }}>{r.item_description}</div>
+                                          {r.item_specification && (
+                                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
+                                          )}
+                                          {reason && reason !== GRN_BLOCK.OTHER_SUPPLIER && <span className="pick-reason">{reason}</span>}
+                                        </td>
+                                        <td className="right num">{qty(r.po_qty)} {text(r.uom_code)}</td>
+                                        <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(r.received_qty)}</td>
+                                        <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
+                                          {qty(r.pending_grn_qty)} {text(r.uom_code)}
+                                        </td>
+                                        <td className="right num" style={{ color: 'var(--text-muted)' }}>{money(r.final_rate, 4)}</td>
+                                      </tr>
+                                    );
+                                  })}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {poRows.length >= 500 && (
+                  <div style={{ padding: 'var(--sp-3) var(--sp-4)', fontSize: 'var(--text-sm)', color: 'var(--text-muted)', borderTop: '1px solid var(--border-subtle)' }}>
+                    Showing the first 500 pending items. Use the search box to find others.
+                  </div>
+                )}
+              </Card>
+
+              {/* Level 4: Selected items review — selection bar */}
+              <SelectionBar
+                empty={picked.size === 0}
+                text={grnSelectionText(picked)}
+                sub={picked.size === 0
+                  ? 'Tick a purchase order, or tick items, to continue.'
+                  : `Supplier: ${selectedSupplier.supplier_name} · PO: ${pickedPoNos.join(', ')}`}
+              >
+                {picked.size > 0 && (
+                  <Button variant="ghost" icon={<X size={14} />} onClick={clearPicks}>Clear Selection</Button>
+                )}
+                <Button variant="primary" size="lg" disabled={picked.size === 0} iconRight={<ArrowRight size={16} />}
+                        onClick={continueWithPicks}>
+                  Continue
+                </Button>
+              </SelectionBar>
+            </>
+          )}
         </>
       )}
 

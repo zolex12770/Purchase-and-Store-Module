@@ -767,6 +767,48 @@ describe('GRN "PO Items" picker filters', () => {
     expect(res.status).toBe(200);
     expect(Array.isArray(res.body.data)).toBe(true);
   });
+
+  it('GET /grn/eligible-suppliers returns suppliers with pending PO lines and accurate counts', async () => {
+    // Create an open PO for a new supplier with 2 pending lines
+    const sup = await request(app).post('/api/v1/suppliers').set(auth(adminToken))
+      .send({ supplierName: 'Eligible Supplier Alpha', supplierCode: 'ESA-01', city: 'Vadodara', paymentTerms: 'NET30' });
+    const supId = sup.body.data.id;
+
+    const po = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+      supplierId: supId, poTypeId, poDate: '2026-08-15', issue: true,
+      lines: [
+        { itemId: itemAId, poQty: '50', rate: '10', discountPct: '0', sources: [] },
+        { itemId: itemBId, poQty: '75', rate: '20', discountPct: '0', sources: [] },
+      ],
+    });
+    expect(po.status).toBe(201);
+    const poNo = po.body.data.po_no;
+
+    const res = await request(app).get('/api/v1/grn/eligible-suppliers').set(auth(adminToken));
+    expect(res.status).toBe(200);
+    expect(Array.isArray(res.body.data)).toBe(true);
+    const match = res.body.data.find((s: { supplier_id: number }) => s.supplier_id === supId);
+    expect(match).toBeDefined();
+    expect(match.supplier_name).toBe('Eligible Supplier Alpha');
+    expect(match.open_po_count).toBeGreaterThanOrEqual(1);
+    expect(match.pending_item_count).toBeGreaterThanOrEqual(2);
+    expect(match.open_po_nos).toContain(poNo);
+
+    // Search by supplier name
+    const searchByName = await request(app).get(`/api/v1/grn/eligible-suppliers?search=${encodeURIComponent('Eligible Supplier Alpha')}`).set(auth(adminToken));
+    expect(searchByName.status).toBe(200);
+    expect(searchByName.body.data.some((s: { supplier_id: number }) => s.supplier_id === supId)).toBe(true);
+
+    // Search by PO number
+    const searchByPo = await request(app).get(`/api/v1/grn/eligible-suppliers?search=${encodeURIComponent(poNo)}`).set(auth(adminToken));
+    expect(searchByPo.status).toBe(200);
+    expect(searchByPo.body.data.some((s: { supplier_id: number }) => s.supplier_id === supId)).toBe(true);
+
+    // Search by item code
+    const searchByItem = await request(app).get(`/api/v1/grn/eligible-suppliers?search=${encodeURIComponent('TEST-ITEM-A')}`).set(auth(adminToken));
+    expect(searchByItem.status).toBe(200);
+    expect(searchByItem.body.data.some((s: { supplier_id: number }) => s.supplier_id === supId)).toBe(true);
+  });
 });
 
 describe('GRN reconstruction — Direct GRN, multi-PO GRN, single-supplier rule (GRN module rebuild)', () => {

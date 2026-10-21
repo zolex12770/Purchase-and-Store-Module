@@ -378,6 +378,48 @@ router.get(
   }),
 );
 
+/* ── GET /grn/eligible-suppliers — suppliers with pending/receivable PO items (GRN smart selection) ─── */
+
+const eligibleSuppliersQuerySchema = z.object({
+  search: z.string().trim().max(200).optional(),
+});
+
+router.get(
+  '/eligible-suppliers',
+  requirePermission('grn.create'),
+  validateQuery(eligibleSuppliersQuerySchema),
+  asyncHandler(async (_req, res) => {
+    const f = parsedQuery<z.infer<typeof eligibleSuppliersQuerySchema>>(res);
+    const b = new SqlBuilder();
+
+    b.addRaw("v.po_status <> 'DRAFT'");
+    b.addRaw('v.is_receivable = TRUE');
+
+    if (f.search) {
+      const p = b.push(`%${f.search.toLowerCase()}%`);
+      b.addRaw(
+        `(lower(s.supplier_name) LIKE ${p} OR lower(COALESCE(s.supplier_code, '')) LIKE ${p} ` +
+        `OR lower(v.po_no) LIKE ${p} OR lower(v.item_code) LIKE ${p} OR lower(v.item_description) LIKE ${p})`,
+      );
+    }
+
+    const rows = await query(
+      `SELECT s.id AS supplier_id, s.supplier_name, s.supplier_code, s.city AS supplier_city,
+              COUNT(DISTINCT v.po_id)::int AS open_po_count,
+              COUNT(v.po_line_id)::int AS pending_item_count,
+              SUM(v.pending_grn_qty)::numeric AS total_pending_qty,
+              string_agg(DISTINCT v.po_no, ', ' ORDER BY v.po_no) AS open_po_nos
+         FROM v_po_line_balance v
+         JOIN suppliers s ON s.id = v.supplier_id
+        ${b.where()}
+        GROUP BY s.id, s.supplier_name, s.supplier_code, s.city
+        ORDER BY s.supplier_name ASC`,
+      b.params,
+    );
+    sendOk(res, rows);
+  }),
+);
+
 /* ── Labels (GRN reconstruction Part 3/4/5) ──────────────────────────────────
  * MLN is the permanent, unique, server-issued identity of one received GRN
  * line (Part 2). This is the store-facing screen that finds an already-issued
