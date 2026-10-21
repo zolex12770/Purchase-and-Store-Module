@@ -12,7 +12,7 @@
  * rendering thousands of rows (audit UI-008: 2,327 rows in one table).
  */
 import {
-  Children, cloneElement, isValidElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  Children, cloneElement, isValidElement, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, Fragment,
   type ReactElement, type ReactNode,
 } from 'react';
 import {
@@ -105,6 +105,15 @@ export interface DataTableProps<T> {
    * column over the status (dataTableModel.autoFrozenRight).
    */
   freezeLastColumn?: boolean | 'auto';
+
+  /** Whether rows can be expanded inline into child items (Universal Smart Work Queue). */
+  renderSubRow?: (row: T, isExpanded: boolean) => ReactNode;
+  /** Controlled expanded keys. If omitted, DataTable manages internal expansion state. */
+  expandedKeys?: Set<string | number>;
+  /** Callback when a row expansion is toggled. */
+  onToggleExpand?: (key: string | number) => void;
+  /** If true, clicking anywhere on the row toggles expansion rather than triggering onRowClick. Default false if onRowClick is provided. */
+  expandOnRowClick?: boolean;
 }
 
 const PAGE_SIZES = [10, 25, 50, 100, 200];
@@ -128,6 +137,7 @@ type CellProps = { colSpan?: number; className?: string; style?: React.CSSProper
 function normaliseFooterRow(
   node: ReactNode, defaultKeys: string[], visibleKeys: string[],
   sticky: (colIndex: number) => { className: string; style?: React.CSSProperties },
+  hasExpandable?: boolean,
 ): ReactNode {
   if (!isValidElement(node) || node.type !== 'tr') return node;
   const tr = node as ReactElement<{ children?: ReactNode }>;
@@ -135,7 +145,7 @@ function normaliseFooterRow(
   if (cells.length === 0) return node;
   const plan = planLegacyFooter(cells.map((c) => Number(c.props.colSpan) || 1), defaultKeys, visibleKeys);
   if (!plan) return null;
-  return cloneElement(tr, {}, ...plan.map((slot) => {
+  const renderedCells = plan.map((slot) => {
     const sp = slot.span === 1 ? sticky(slot.start) : { className: '', style: undefined };
     if (slot.cell === null) {
       return <td key={`blank-${slot.start}`} className={sp.className || undefined} style={sp.style} />;
@@ -147,7 +157,11 @@ function normaliseFooterRow(
       className: [c.props.className, sp.className].filter(Boolean).join(' ') || undefined,
       style: sp.style ? { ...c.props.style, ...sp.style } : c.props.style,
     });
-  }));
+  });
+  if (hasExpandable) {
+    renderedCells.unshift(<td key="blank-expand" style={{ width: 38 }} />);
+  }
+  return cloneElement(tr, {}, ...renderedCells);
 }
 
 export function DataTable<T>({
@@ -160,7 +174,25 @@ export function DataTable<T>({
   emptyTitle = 'Nothing to show', emptyMessage, emptyAction,
   footer, footerLabel, compact, storageKey,
   freezeFirstColumn = true, freezeLastColumn = 'auto',
+  renderSubRow, expandedKeys, onToggleExpand, expandOnRowClick,
 }: DataTableProps<T>) {
+  const [internalExpandedKeys, setInternalExpandedKeys] = useState<Set<string | number>>(new Set());
+  const activeExpandedKeys = expandedKeys ?? internalExpandedKeys;
+  const hasExpandable = Boolean(renderSubRow);
+
+  const toggleExpand = (k: string | number) => {
+    if (onToggleExpand) {
+      onToggleExpand(k);
+    } else {
+      setInternalExpandedKeys((prev) => {
+        const next = new Set(prev);
+        if (next.has(k)) next.delete(k);
+        else next.add(k);
+        return next;
+      });
+    }
+  };
+
   const [showColumns, setShowColumns] = useState(false);
   const columnsBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -267,6 +299,25 @@ export function DataTable<T>({
   const goPage = meta ? onPageChange : clientMeta ? setClientPage : undefined;
   const setSize = meta ? onPageSizeChange : clientMeta ? setClientSize : undefined;
 
+  const allPageExpanded = hasExpandable && pageRows.length > 0 && pageRows.every((r) => activeExpandedKeys.has(rowKey(r)));
+  const toggleExpandAll = () => {
+    if (onToggleExpand) {
+      pageRows.forEach((r) => onToggleExpand(rowKey(r)));
+    } else {
+      setInternalExpandedKeys((prev) => {
+        if (allPageExpanded) {
+          const next = new Set(prev);
+          for (const r of pageRows) next.delete(rowKey(r));
+          return next;
+        } else {
+          const next = new Set(prev);
+          for (const r of pageRows) next.add(rowKey(r));
+          return next;
+        }
+      });
+    }
+  };
+
   /* Measure sticky offsets and horizontal overflow (for the frozen-edge shadow). */
   const wrapRef = useRef<HTMLDivElement>(null);
   const headRowRef = useRef<HTMLTableRowElement>(null);
@@ -278,27 +329,28 @@ export function DataTable<T>({
     const row = headRowRef.current;
     if (!wrap || !row) return;
     const cells = Array.from(row.children) as HTMLElement[];
+    const offsetIndex = hasExpandable ? 1 : 0;
     if (freezeLastColumn === 'auto') {
       // Freezing never changes a column's width, so this settles in one pass.
       const right = autoFrozenRight(
-        visible.map((c, i) => ({ key: c.key, kind: columnKind(c), width: cells[i]?.offsetWidth ?? 0 })),
+        visible.map((c, i) => ({ key: c.key, kind: columnKind(c), width: cells[i + offsetIndex]?.offsetWidth ?? 0 })),
         wrap.clientWidth,
       );
       setAutoRight((prev) => (prev.join('\n') === right.join('\n') ? prev : right));
     }
     const next: Record<string, number> = {};
-    let acc = 0;
-    visible.forEach((c, i) => { if (stickySide[c.key] === 'left') { next[c.key] = acc; acc += cells[i]?.offsetWidth ?? 0; } });
+    let acc = hasExpandable ? (cells[0]?.offsetWidth ?? 38) : 0;
+    visible.forEach((c, i) => { if (stickySide[c.key] === 'left') { next[c.key] = acc; acc += cells[i + offsetIndex]?.offsetWidth ?? 0; } });
     acc = 0;
     for (let i = visible.length - 1; i >= 0; i--) {
       const c = visible[i]!;
-      if (stickySide[c.key] === 'right') { next[c.key] = acc; acc += cells[i]?.offsetWidth ?? 0; }
+      if (stickySide[c.key] === 'right') { next[c.key] = acc; acc += cells[i + offsetIndex]?.offsetWidth ?? 0; }
     }
     setOffsets((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     const left = wrap.scrollLeft > 1;
     const right = wrap.scrollLeft + wrap.clientWidth < wrap.scrollWidth - 1;
     setOverflow((p) => (p.left === left && p.right === right ? p : { left, right }));
-  }, [visible, stickySide, freezeLastColumn]);
+  }, [visible, stickySide, freezeLastColumn, hasExpandable]);
 
   useLayoutEffect(() => {
     const wrap = wrapRef.current;
@@ -343,6 +395,7 @@ export function DataTable<T>({
     const lead0 = leadSpan === 1 ? stickyProps(visible[0]!) : { className: '', style: undefined };
     footerNode = (
       <tr>
+        {hasExpandable && <td key="footer-expand" style={{ width: 38 }} />}
         {leadSpan > 0 && (
           <td colSpan={leadSpan > 1 ? leadSpan : undefined} className={lead0.className} style={lead0.style}>{footerLabel}</td>
         )}
@@ -361,10 +414,11 @@ export function DataTable<T>({
       columns.filter((c) => !c.optional).map((c) => c.key),
       visible.map((c) => c.key),
       (i) => (visible[i] ? stickyProps(visible[i]!) : { className: '' }),
+      hasExpandable,
     );
   }
 
-  const showToolbar = Boolean(onSearchChange || toolbar || onExport || onPrint || configurable.length > 0);
+  const showToolbar = Boolean(onSearchChange || toolbar || onExport || onPrint || configurable.length > 0 || hasExpandable);
   const recordCount = pagerMeta?.total ?? (loading ? null : rows.length);
 
   return (
@@ -397,6 +451,18 @@ export function DataTable<T>({
 
           {toolbar}
           <div className="spacer" />
+
+          {hasExpandable && pageRows.length > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<ChevronsUpDown size={14} />}
+              onClick={toggleExpandAll}
+              title={allPageExpanded ? 'Collapse all visible records' : 'Expand all visible records'}
+            >
+              {allPageExpanded ? 'Collapse all' : 'Expand all'}
+            </Button>
+          )}
 
           {recordCount !== null && recordCount !== undefined && (
             <span className="table-count">
@@ -476,6 +542,11 @@ export function DataTable<T>({
             <table className={`table ${compact ? 'table-compact' : density === 'comfortable' ? 'table-comfortable' : ''} ${resizingKey ? 'is-resizing' : ''}`}>
               <thead>
                 <tr ref={headRowRef}>
+                  {hasExpandable && (
+                    <th scope="col" style={{ width: 38, padding: '0 4px', textAlign: 'center' }} aria-label="Expand">
+                      <ChevronsUpDown size={13} style={{ opacity: 0.4 }} aria-hidden />
+                    </th>
+                  )}
                   {visible.map((c) => {
                     const isSorted = Boolean(sortBy && c.sortKey === sortBy);
                     const sortable = Boolean(c.sortKey && onSortChange);
@@ -528,27 +599,80 @@ export function DataTable<T>({
               <tbody>
                 {pageRows.map((row, i) => {
                   const key = rowKey(row);
+                  const isExpanded = hasExpandable && activeExpandedKeys.has(key);
+                  const handleRowClick = () => {
+                    if (expandOnRowClick && hasExpandable) {
+                      toggleExpand(key);
+                    } else if (onRowClick) {
+                      onRowClick(row);
+                    } else if (hasExpandable) {
+                      toggleExpand(key);
+                    }
+                  };
                   return (
-                    <tr
-                      key={key}
-                      className={`${onRowClick ? 'clickable' : ''} ${selectedKey === key ? 'selected' : ''}`}
-                      onClick={onRowClick ? () => onRowClick(row) : undefined}
-                      tabIndex={onRowClick ? 0 : undefined}
-                      onKeyDown={onRowClick ? (e) => { if (e.key === 'Enter' && e.target === e.currentTarget) onRowClick(row); } : undefined}
-                    >
-                      {visible.map((c) => {
-                        const sp = stickyProps(c);
-                        return (
+                    <Fragment key={key}>
+                      <tr
+                        className={`${onRowClick || (hasExpandable && expandOnRowClick) ? 'clickable' : ''} ${selectedKey === key ? 'selected' : ''} ${isExpanded ? 'is-expanded' : ''}`}
+                        onClick={handleRowClick}
+                        tabIndex={hasExpandable || onRowClick ? 0 : undefined}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && e.target === e.currentTarget) {
+                            handleRowClick();
+                          }
+                        }}
+                      >
+                        {hasExpandable && (
                           <td
-                            key={c.key}
-                            className={`${alignClass(c)} ${sp.className}`}
-                            style={colWidths[c.key] ? { ...sp.style, maxWidth: `${colWidths[c.key]}px` } : sp.style}
+                            style={{ width: 38, padding: '0 4px', textAlign: 'center' }}
+                            onClick={(e) => { e.stopPropagation(); toggleExpand(key); }}
                           >
-                            {c.render(row, i)}
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-xs"
+                              aria-expanded={isExpanded}
+                              aria-label={isExpanded ? 'Collapse row' : 'Expand row'}
+                              onClick={(e) => { e.stopPropagation(); toggleExpand(key); }}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                width: 26,
+                                height: 26,
+                                padding: 0,
+                                border: 'none',
+                                background: 'transparent',
+                                borderRadius: 'var(--radius-sm)',
+                                cursor: 'pointer',
+                                color: isExpanded ? 'var(--text-1)' : 'var(--text-3)',
+                              }}
+                            >
+                              {isExpanded
+                                ? <ChevronDown size={15} aria-hidden />
+                                : <ChevronRight size={15} aria-hidden />}
+                            </button>
                           </td>
-                        );
-                      })}
-                    </tr>
+                        )}
+                        {visible.map((c) => {
+                          const sp = stickyProps(c);
+                          return (
+                            <td
+                              key={c.key}
+                              className={`${alignClass(c)} ${sp.className}`}
+                              style={colWidths[c.key] ? { ...sp.style, maxWidth: `${colWidths[c.key]}px` } : sp.style}
+                            >
+                              {c.render(row, i)}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                      {isExpanded && renderSubRow && (
+                        <tr className="sub-row">
+                          <td colSpan={visible.length + 1} style={{ padding: 0, background: 'var(--surface-sunken)' }}>
+                            {renderSubRow(row, true)}
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
                   );
                 })}
               </tbody>

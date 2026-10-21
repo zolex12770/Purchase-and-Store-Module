@@ -4,7 +4,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Plus, Download, Printer, Truck } from 'lucide-react';
+import { Plus, Download, Printer, Truck, ExternalLink } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
@@ -14,6 +14,7 @@ import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
+import { GrnSubRow } from '../../components/DocumentSubRows';
 import { StatTile, LineScopeNote } from '../../components/KpiCard';
 import { money, qty, formatDate, count, text } from '../../lib/format';
 
@@ -150,6 +151,16 @@ export default function GrnList() {
     { key: 'value', header: 'Value', align: 'right', render: (r) => <span className="num">{money(r.total_amount ?? 0)}</span> },
     { key: 'status', header: 'Status', sortKey: 'status', align: 'center', render: (r) => <StatusBadge status={r.status} /> },
     { key: 'postatus', header: 'PO Status', align: 'center', optional: true, render: (r) => (r.po_status ? <StatusBadge status={r.po_status} /> : <span className="cell-faint">—</span>) },
+    {
+      key: 'actions', header: '', align: 'right', locked: true, width: '48px',
+      render: (r) => (
+        <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
+          <Button variant="ghost" size="sm" title="Open GRN" onClick={() => navigate(`/grn/${r.id}`)}>
+            <ExternalLink size={13} />
+          </Button>
+        </div>
+      ),
+    },
   ];
 
   return (
@@ -226,6 +237,7 @@ export default function GrnList() {
         onPageChange={(p) => setFilters({ page: p }, { resetPage: false })}
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/grn/${r.id}`)}
+        renderSubRow={(r) => <GrnSubRow grnId={r.id} />}
         onExport={can('grn.export') ? (format) => void download(`/io/export/grn?format=${format}${query.replace('?', '&')}`, `grn.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle="No goods receipts found"

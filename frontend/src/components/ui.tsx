@@ -873,11 +873,17 @@ interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   invalid?: boolean;
   numeric?: boolean;
 }
-export function Input({ invalid, numeric, className = '', ...rest }: InputProps) {
+export function Input({ invalid, numeric, className = '', onWheel, ...rest }: InputProps) {
   return (
     <input
       className={`input ${invalid ? 'input-error' : ''} ${numeric ? 'input-num' : ''} ${className}`}
       aria-invalid={invalid || undefined}
+      onWheel={(e) => {
+        if (rest.type === 'number' || numeric) {
+          (e.target as HTMLElement).blur();
+        }
+        onWheel?.(e);
+      }}
       {...rest}
     />
   );

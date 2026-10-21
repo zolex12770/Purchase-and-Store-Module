@@ -7,7 +7,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Download, CheckCircle2, XCircle, RotateCcw, Printer } from 'lucide-react';
+import { Plus, Download, CheckCircle2, XCircle, RotateCcw, Printer, ExternalLink } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
@@ -18,6 +18,7 @@ import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge, ConfirmDialog } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
+import { IndentSubRow } from '../../components/DocumentSubRows';
 import { StatTile, LineScopeNote } from '../../components/KpiCard';
 import { qty, formatDate, count, text, money } from '../../lib/format';
 
@@ -185,6 +186,9 @@ export default function IndentList() {
               <RotateCcw size={14} style={{ color: 'var(--danger-600)' }} />
             </Button>
           )}
+          <Button variant="ghost" size="sm" title="Open Indent" onClick={() => navigate(`/indents/${r.id}`)}>
+            <ExternalLink size={13} />
+          </Button>
         </div>
       ),
     },
@@ -260,6 +264,7 @@ export default function IndentList() {
         onPageChange={(page) => setFilters({ page }, { resetPage: false })}
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/indents/${r.id}`)}
+        renderSubRow={(r) => <IndentSubRow indentId={r.id} />}
         onExport={can('indent.export') ? (format) => void download(`/io/export/indents?format=${format}${query.replace('?', '&')}`, `indents.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle="No indents found"

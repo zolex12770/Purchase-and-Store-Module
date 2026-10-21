@@ -14,7 +14,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, CheckCircle2, XCircle, RotateCcw, PackageCheck, Printer, Download } from 'lucide-react';
+import { Plus, CheckCircle2, XCircle, RotateCcw, PackageCheck, Printer, Download, ExternalLink } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
@@ -25,6 +25,7 @@ import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge, ConfirmDialog, Select } from '../../components/ui';
+import { RequisitionSubRow } from '../../components/DocumentSubRows';
 import { StatTile } from '../../components/KpiCard';
 import { qty, formatDate, count, text } from '../../lib/format';
 
@@ -269,6 +270,9 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
               <PackageCheck size={14} style={{ color: 'var(--success-600)' }} />
             </Button>
           )}
+          <Button variant="ghost" size="sm" title="Open Requisition" onClick={() => navigate(`/requisitions/${r.id}`)}>
+            <ExternalLink size={13} />
+          </Button>
         </div>
       ),
     },
@@ -378,6 +382,7 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
         onPageChange={(page) => setFilters({ page }, { resetPage: false })}
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/requisitions/${r.id}`)}
+        renderSubRow={(r) => <RequisitionSubRow requisitionId={r.id} />}
         onExport={can('requisition.export') ? (format) => void download(`/io/export/requisition-lines?format=${format}${query.replace('?', '&')}`, `requisition-lines.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle="No requisitions found"

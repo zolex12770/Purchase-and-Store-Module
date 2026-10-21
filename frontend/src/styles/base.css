@@ -444,6 +444,18 @@ h1, h2, h3, h4, h5, h6 {
 .input-sm { height: var(--control-h-sm); font-size: var(--fs-13); padding: 0 var(--space-2); border-radius: var(--radius-xs); }
 .input-num { text-align: right; font-variant-numeric: var(--numeric); }
 
+/* Remove number input spin buttons globally across Chromium, WebKit, and Firefox
+   (Requirement 2: Prevents accidental quantity changes while scrolling or tapping) */
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] {
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
 .select {
   appearance: none;
   -webkit-appearance: none;
@@ -562,8 +574,11 @@ h1, h2, h3, h4, h5, h6 {
 .table tbody tr.clickable { cursor: pointer; }
 .table tbody tr.selected > td { background: var(--surface-selected); }
 .table tbody tr.selected > td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
-.table tbody tr:focus-visible { outline: 2px solid var(--focus-color); outline-offset: -2px; }
 .table tbody tr:last-child td { border-bottom: none; }
+.table tbody tr.is-expanded > td { background: var(--surface-2); border-bottom-color: var(--border-subtle); }
+.table tbody tr.sub-row > td { background: var(--surface-sunken); padding: 0; border-bottom: 2px solid var(--border); }
+.table tbody tr.sub-row:hover > td { background: var(--surface-sunken); }
+
 
 .table tfoot td {
   padding: 7px var(--space-2-5);

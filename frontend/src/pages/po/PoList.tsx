@@ -7,7 +7,7 @@
 import { useState } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Plus, Download, Printer, AlertTriangle, GitMerge } from 'lucide-react';
+import { Plus, Download, Printer, AlertTriangle, GitMerge, ExternalLink } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
@@ -17,6 +17,7 @@ import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge, Badge, Card, CardBody, Segmented } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
+import { PoSubRow } from '../../components/DocumentSubRows';
 import { StatTile, LineScopeNote } from '../../components/KpiCard';
 import { ReceiptEvidenceBadges, ReceiptEvidenceTiles } from '../../components/ReceiptEvidence';
 import { money, qty, formatDate, count, text, ageLabel } from '../../lib/format';
@@ -210,6 +211,16 @@ export default function PoList() {
         </div>
       ),
     },
+    {
+      key: 'actions', header: '', align: 'right', locked: true, width: '48px',
+      render: (r) => (
+        <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
+          <Button variant="ghost" size="sm" title="Open PO" onClick={() => navigate(`/purchase-orders/${r.id}`)}>
+            <ExternalLink size={13} />
+          </Button>
+        </div>
+      ),
+    },
   ];
 
   const titles: Record<string, { title: string; subtitle: string; crumb: string }> = {
@@ -321,6 +332,7 @@ export default function PoList() {
         onPageChange={(p) => setFilters({ page: p }, { resetPage: false })}
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/purchase-orders/${r.id}`)}
+        renderSubRow={(r) => <PoSubRow poId={r.id} />}
         onExport={can('po.export') ? (format) => void download(`/io/export/purchase-orders?format=${format}${query.replace('?', '&')}`, `purchase-orders.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle={receiptEvidence ? 'No purchase orders in this group'

@@ -59,3 +59,33 @@ describe('Tab inside a popover panel', () => {
     expect(step(5, 1, 1, true, false)).toBe(4);
   });
 });
+
+describe('Input numeric and validation attributes', () => {
+  it('renders numeric class and preserves input attributes', async () => {
+    const { Input } = await import('./ui');
+    const html = renderToStaticMarkup(createElement(Input, {
+      type: 'number',
+      numeric: true,
+      min: 0,
+      max: 100,
+      step: 0.01,
+      placeholder: '0.00',
+    }));
+    expect(html).toContain('type="number"');
+    expect(html).toContain('input-num');
+    expect(html).toContain('min="0"');
+    expect(html).toContain('max="100"');
+    expect(html).toContain('step="0.01"');
+    expect(html).toContain('placeholder="0.00"');
+  });
+
+  it('sets aria-invalid when invalid is true', async () => {
+    const { Input } = await import('./ui');
+    const html = renderToStaticMarkup(createElement(Input, {
+      invalid: true,
+      numeric: true,
+    }));
+    expect(html).toContain('aria-invalid="true"');
+    expect(html).toContain('input-error');
+  });
+});
