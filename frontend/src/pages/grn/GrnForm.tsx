@@ -36,8 +36,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Save, Send, ArrowLeft, ArrowRight, AlertTriangle, X, ListPlus, PackagePlus, CheckSquare,
   Truck, Info, FileText, Lock, History, Search, ChevronDown, ChevronUp, ChevronRight, SlidersHorizontal, ClipboardCheck,
-  Building, MapPin, ChevronsUpDown,
+  Building, MapPin, ChevronsUpDown, Tag,
 } from 'lucide-react';
+import { LabelAllocationModal } from '../../components/LabelAllocationModal';
 import { api, qs, ApiError } from '../../lib/api';
 import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
 import { useAuth } from '../../lib/auth';
@@ -68,7 +69,7 @@ import './grn.css';
 
 type Mode = 'choose' | 'PO' | 'DIRECT';
 
-interface PoItemRow {
+export interface PoItemRow {
   po_line_id: number;
   po_id: number;
   po_no: string;
@@ -128,6 +129,7 @@ interface LineDraft {
   expiryDate: string;
   labelCount: string;
   labelQty: string;
+  labelAllocations?: string[];
   location: string;
   remarks: string;
 }
@@ -157,6 +159,7 @@ interface GrnPayload {
     grnQty: string; invoiceQty: string | null; rate?: string;
     batchNo: string; packageCount: string | null; packingType: string;
     expiryDate: string | null; labelCount: string | null; labelQty: string | null;
+    labelAllocations?: string[] | null;
     location: string; remarks: string;
   }[];
 }
@@ -178,12 +181,13 @@ const draftFromPoRow = (r: PoItemRow): LineDraft => ({
   invoiceQty: '', grnQty: r.pending_grn_qty, rate: r.final_rate,
   uomId: r.uom_id, uomCode: r.uom_code,
   batchNo: '', packageCount: '', packingType: '', expiryDate: '', labelCount: '', labelQty: '',
+  labelAllocations: undefined,
   location: '', remarks: '',
 });
 
 /** Whether any of the optional per-line details has been filled in. */
 const hasDetails = (l: LineDraft) =>
-  Boolean(l.batchNo || l.packageCount || l.packingType || l.expiryDate || l.labelCount || l.labelQty || l.location || l.remarks);
+  Boolean(l.batchNo || l.packageCount || l.packingType || l.expiryDate || l.labelCount || l.labelQty || l.labelAllocations?.length || l.location || l.remarks);
 
 /**
  * One form per GRN: editing another GRN starts afresh, its own submission key included
@@ -250,6 +254,9 @@ function GrnFormView() {
   // tucked under each line so the table shows what must be entered first.
   const [openDetails, setOpenDetails] = useState<Set<string>>(new Set());
   const [transportOpen, setTransportOpen] = useState(false);
+  const [labelModalLineUid, setLabelModalLineUid] = useState<string | null>(null);
+  const [showPickedReview, setShowPickedReview] = useState(false);
+  const activeLabelLine = lines.find((l) => l.uid === labelModalLineUid);
 
   /* ── PO item picker ────────────────────────────────────────────────────── */
   // What is ticked, keyed by PO LINE — not by PO — so a tick can mean a whole
@@ -311,9 +318,15 @@ function GrnFormView() {
     // Scope PO items query to this supplier — clear any manual supplier filter
     setPSupplierId(s.supplier_id);
     setPSupplierName(s.supplier_name);
-    setPSearch('');
+    // Carry over search term if user entered one
+    if (supplierSearch.trim()) {
+      setPSearch(supplierSearch.trim());
+    }
     setExpandedPoIds(new Set());
-    clearPicks();
+    // Only clear picks if switching to a different supplier
+    if (lockSupplierId != null && lockSupplierId !== s.supplier_id) {
+      clearPicks();
+    }
   }
 
   /** Go back to Level 1 supplier selection. Confirms if items are picked. */
@@ -434,6 +447,7 @@ function GrnFormView() {
       packingType: String(l.packing_type ?? ''), expiryDate: l.expiry_date ? String(l.expiry_date).slice(0, 10) : '',
       labelCount: l.label_count == null ? '' : String(l.label_count),
       labelQty: l.label_qty == null ? '' : String(l.label_qty),
+      labelAllocations: Array.isArray(l.label_allocations) ? (l.label_allocations as unknown[]).map(String) : undefined,
       location: String(l.receipt_location ?? ''), remarks: String(l.remarks ?? ''),
     }));
     setLines(loaded);
@@ -579,6 +593,7 @@ function GrnFormView() {
         invoiceQty: '', grnQty: '', rate: p.standardRate ?? '0',
         uomId: p.uomId, uomCode: p.uomCode,
         batchNo: '', packageCount: '', packingType: '', expiryDate: '', labelCount: '', labelQty: '',
+        labelAllocations: undefined,
         location: '', remarks: '',
       }]);
     } catch (err) {
@@ -635,6 +650,7 @@ function GrnFormView() {
       rate: mode === 'DIRECT' ? l.rate : undefined,
       batchNo: l.batchNo, packageCount: l.packageCount || null, packingType: l.packingType,
       expiryDate: l.expiryDate || null, labelCount: l.labelCount || null, labelQty: l.labelQty || null,
+      labelAllocations: l.labelAllocations && l.labelAllocations.length > 0 ? l.labelAllocations : null,
       location: l.location, remarks: l.remarks,
     })),
   });
@@ -1106,9 +1122,23 @@ function GrnFormView() {
                       value={pSearch}
                       onChange={(e) => setPSearch(e.target.value)}
                       placeholder="Search by PO no. or item…"
-                      style={{ paddingLeft: 36, height: 42, fontSize: 'var(--text-md)' }}
+                      style={{ paddingLeft: 36, paddingRight: pSearch ? 36 : 12, height: 42, fontSize: 'var(--text-md)' }}
                       aria-label="Search purchase order items"
                     />
+                    {pSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setPSearch('')}
+                        style={{
+                          position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)',
+                          background: 'none', border: 'none', cursor: 'pointer', padding: 4,
+                          color: 'var(--ink-400)', display: 'flex', alignItems: 'center', justifyContent: 'center',
+                        }}
+                        title="Clear search text"
+                      >
+                        <X size={15} />
+                      </button>
+                    )}
                   </div>
                   <div className="row grn-pick-actions">
                     <Button variant="secondary" icon={<CheckSquare size={15} />}
@@ -1117,14 +1147,66 @@ function GrnFormView() {
                             onClick={pickAllListed}>
                       Select All
                     </Button>
-                    <Button variant="ghost" icon={<X size={15} />} disabled={picked.size === 0} onClick={clearPicks}>
-                      Clear
+                    <Button variant="ghost" icon={<X size={15} />} disabled={picked.size === 0} onClick={clearPicks} title="Clear all selected items">
+                      Clear Selection
                     </Button>
                     <Button variant="ghost" size="sm" icon={<ChevronsUpDown size={14} />} onClick={toggleAllPos}>
                       {allPosExpanded ? 'Collapse' : 'Expand'}
                     </Button>
                   </div>
                 </div>
+
+                {/* Selected items review drawer across repeated searches (Feature B) */}
+                {picked.size > 0 && (
+                  <div style={{
+                    margin: 'var(--sp-2) var(--sp-4)', padding: 'var(--sp-2) var(--sp-3)',
+                    background: 'var(--bg-inset)', border: '1px solid var(--brand-200)',
+                    borderRadius: 'var(--radius-sm)',
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <CheckSquare size={15} style={{ color: 'var(--brand-600)' }} />
+                        <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>
+                          {picked.size} item{picked.size !== 1 ? 's' : ''} selected across searches
+                        </span>
+                        <Button variant="ghost" size="xs" onClick={() => setShowPickedReview((v) => !v)}>
+                          {showPickedReview ? 'Hide details' : 'Review selections'}
+                        </Button>
+                      </div>
+                      <Button variant="ghost" size="xs" onClick={clearPicks} style={{ color: 'var(--danger-700)' }}>
+                        Clear all ({picked.size})
+                      </Button>
+                    </div>
+                    {showPickedReview && (
+                      <div style={{ marginTop: 'var(--sp-2)', display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {[...picked.values()].map((r) => (
+                          <div
+                            key={r.po_line_id}
+                            style={{
+                              display: 'inline-flex', alignItems: 'center', gap: 6,
+                              padding: '2px 8px', background: 'var(--bg-surface)',
+                              border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)',
+                              fontSize: 'var(--text-xs)',
+                            }}
+                          >
+                            <span style={{ fontWeight: 700 }}>{r.item_code}</span>
+                            <span style={{ color: 'var(--text-muted)' }}>({r.po_no})</span>
+                            <span style={{ color: 'var(--warning-700)', fontWeight: 600 }}>{qty(r.pending_grn_qty)}</span>
+                            <button
+                              type="button"
+                              onClick={() => pickLine(r)}
+                              style={{ background: 'none', border: 'none', cursor: 'pointer', padding: 0, color: 'var(--danger-600)', display: 'flex', alignItems: 'center' }}
+                              title={`Remove ${r.item_code} from selection`}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {pickNote && (
                   <div style={{ padding: '0 var(--sp-4) var(--sp-2)' }}>
                     <HelpStrip tone={pickNote.tone}>{pickNote.text}</HelpStrip>
@@ -1149,7 +1231,8 @@ function GrnFormView() {
                 ) : (
                   <div style={{ padding: 'var(--sp-2) 0' }}>
                     {poSummaryGroups.map((g) => {
-                      const isOpen = expandedPoIds.has(g.poId);
+                      const isSearching = Boolean(pTerm);
+                      const isOpen = isSearching || expandedPoIds.has(g.poId);
                       const state = groupState(picked, g.rows, poLineIdOf, canPick);
                       const pickable = g.rows.some((r) => canPick(r) || picked.has(r.po_line_id));
                       return (
@@ -1513,6 +1596,19 @@ function GrnFormView() {
                               <AlertTriangle size={11} /> Only {qty(l.pendingGrnQty!)} pending
                             </div>
                           )}
+                          <div style={{ marginTop: 4 }}>
+                            <Button
+                              variant={l.labelAllocations && l.labelAllocations.length > 0 ? 'secondary' : 'ghost'}
+                              size="xs"
+                              icon={<Tag size={12} />}
+                              onClick={() => setLabelModalLineUid(l.uid)}
+                              title="Allocate custom quantity per label"
+                            >
+                              {l.labelAllocations && l.labelAllocations.length > 0
+                                ? `Labels (${l.labelAllocations.length}) ✓`
+                                : 'Label Qty'}
+                            </Button>
+                          </div>
                         </td>
                         <td data-label="Rate">
                           {mode === 'DIRECT' ? (
@@ -1556,8 +1652,29 @@ function GrnFormView() {
                                 />
                               </Field>
                               <Field label="Expiry date"><Input type="date" className="input-sm" value={l.expiryDate} onChange={(e) => updateLine(l.uid, { expiryDate: e.target.value })} /></Field>
-                              <Field label="No. of labels"><Input numeric type="number" min="0" max="500" step="1" className="input-sm" value={l.labelCount} onChange={(e) => updateLine(l.uid, { labelCount: e.target.value })} /></Field>
-                              <Field label="Qty per label"><Input numeric type="number" min="0" step="0.0001" className="input-sm" value={l.labelQty} onChange={(e) => updateLine(l.uid, { labelQty: e.target.value })} /></Field>
+                              <Field label="No. of labels">
+                                <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                                  <Input numeric type="number" min="0" max="500" step="1" className="input-sm" value={l.labelCount} onChange={(e) => updateLine(l.uid, { labelCount: e.target.value })} />
+                                  <Button
+                                    variant={l.labelAllocations && l.labelAllocations.length > 0 ? 'secondary' : 'ghost'}
+                                    size="xs"
+                                    icon={<Tag size={12} />}
+                                    onClick={() => setLabelModalLineUid(l.uid)}
+                                    title="Configure quantity per label"
+                                  >
+                                    {l.labelAllocations && l.labelAllocations.length > 0 ? `Custom (${l.labelAllocations.length})` : 'Allocate'}
+                                  </Button>
+                                </div>
+                              </Field>
+                              <Field label="Qty per label">
+                                <Input
+                                  numeric type="number" min="0" step="0.0001" className="input-sm"
+                                  value={l.labelAllocations && l.labelAllocations.length > 0 ? 'Custom allocated' : l.labelQty}
+                                  disabled={Boolean(l.labelAllocations && l.labelAllocations.length > 0)}
+                                  placeholder={l.labelAllocations && l.labelAllocations.length > 0 ? 'Custom' : '0'}
+                                  onChange={(e) => updateLine(l.uid, { labelQty: e.target.value })}
+                                />
+                              </Field>
                               <Field label="Location">
                                 <SearchSelect
                                   value={l.location || null}
@@ -1746,6 +1863,31 @@ function GrnFormView() {
       >
         {pickerOpen && pickerList}
       </Modal>
+
+      {/* Label quantity allocation modal (Feature C) */}
+      {activeLabelLine && (
+        <LabelAllocationModal
+          open={Boolean(activeLabelLine)}
+          itemCode={activeLabelLine.itemCode}
+          itemDescription={activeLabelLine.itemDescription}
+          targetQty={activeLabelLine.grnQty}
+          uomCode={activeLabelLine.uomCode}
+          initialAllocations={activeLabelLine.labelAllocations}
+          defaultLabelCount={activeLabelLine.labelCount || activeLabelLine.packageCount || 1}
+          onSave={(allocations) => {
+            updateLine(activeLabelLine.uid, {
+              labelAllocations: allocations,
+              labelCount: String(allocations.length),
+            });
+          }}
+          onClear={() => {
+            updateLine(activeLabelLine.uid, {
+              labelAllocations: undefined,
+            });
+          }}
+          onClose={() => setLabelModalLineUid(null)}
+        />
+      )}
 
       <ItemHistoryModal itemId={historyItemId} onClose={() => setHistoryItemId(null)} />
     </>

@@ -536,10 +536,10 @@ async function loadLabelData(mlnIds: number[]): Promise<LabelData[]> {
   const rows = await query<{
     id: number; mln_no: string; qty: string; item_code: string; item_description: string;
     supplier_name: string; grn_no: string; grn_date: string; uom_code: string | null;
-    label_count: string | null;
+    label_count: string | null; label_allocations: unknown | null;
   }>(
     `SELECT m.id, m.mln_no, m.qty, gl.item_code, gl.item_description,
-            s.supplier_name, g.grn_no, g.grn_date, u.code AS uom_code, gl.label_count
+            s.supplier_name, g.grn_no, g.grn_date, u.code AS uom_code, gl.label_count, gl.label_allocations
        ${LABEL_FROM}
       WHERE m.id = ANY($1)`,
     [mlnIds],
@@ -550,7 +550,12 @@ async function loadLabelData(mlnIds: number[]): Promise<LabelData[]> {
   // Refuse BEFORE anything is built: every label below is an object in memory.
   // The check also covers values that did not come through the GRN form (old
   // rows, the spreadsheet import), which the form's own limit cannot.
-  const labelCountOf = (r: typeof rows[number]) => Math.max(1, Math.trunc(Number(r.label_count ?? 1)) || 1);
+  const labelCountOf = (r: typeof rows[number]) => {
+    if (r.label_allocations && Array.isArray(r.label_allocations) && r.label_allocations.length > 0) {
+      return r.label_allocations.length;
+    }
+    return Math.max(1, Math.trunc(Number(r.label_count ?? 1)) || 1);
+  };
   const tooMany = ordered.find((r) => labelCountOf(r) > MAX_LABELS_PER_LOT);
   if (tooMany) {
     throw BusinessRuleError(
@@ -571,8 +576,11 @@ async function loadLabelData(mlnIds: number[]): Promise<LabelData[]> {
 
   const out: LabelData[] = [];
   for (const r of ordered) {
-    const count = labelCountOf(r);
-    const portions = distributeQty(r.qty, count);
+    const customAllocations = r.label_allocations && Array.isArray(r.label_allocations) && r.label_allocations.length > 0
+      ? (r.label_allocations as unknown[]).map(String)
+      : null;
+    const count = customAllocations ? customAllocations.length : labelCountOf(r);
+    const portions = customAllocations ?? distributeQty(r.qty, count);
     for (let i = 0; i < count; i++) {
       out.push({
         mlnNo: r.mln_no, srNo: i + 1, totalInBatch: count,
@@ -699,7 +707,7 @@ router.get(
               gl.item_specification, gl.grn_qty, gl.invoice_qty, gl.rate, gl.amount,
               gl.accepted_qty, gl.rejected_qty, gl.receipt_location,
               gl.batch_no, gl.package_count, gl.packing_type, gl.expiry_date,
-              gl.label_count, gl.label_qty, gl.remarks, gl.uom_id,
+              gl.label_count, gl.label_qty, gl.label_allocations, gl.remarks, gl.uom_id,
               u.code AS uom_code, u.name AS uom_name,
               b.po_id, poh.po_no, b.po_qty, b.received_qty, b.pending_grn_qty, b.final_rate AS po_final_rate,
               b.line_no AS po_line_no,
@@ -759,6 +767,7 @@ const grnLineSchema = z.object({
   expiryDate: dateStr.nullable().optional(),
   labelCount: labelCountSchema,
   labelQty: nullableNum,
+  labelAllocations: z.array(numLike).nullable().optional(),
   location: z.string().trim().max(120).default(''),
   remarks: z.string().trim().max(500).default(''),
 }).refine(
@@ -766,6 +775,25 @@ const grnLineSchema = z.object({
     || Math.abs(Number(l.acceptedQty) + Number(l.rejectedQty) - Number(l.grnQty)) < 0.0005,
   { message: 'Accepted Qty + Rejected Qty must equal Received Qty.', path: ['acceptedQty'] },
 ).superRefine((l, ctx) => {
+  // Validate custom label allocations if configured
+  if (l.labelAllocations && l.labelAllocations.length > 0) {
+    let sum = 0;
+    for (let i = 0; i < l.labelAllocations.length; i++) {
+      const v = Number(l.labelAllocations[i]);
+      if (!Number.isFinite(v) || v <= 0) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['labelAllocations', i], message: `Label ${i + 1} quantity must be greater than zero.` });
+      } else {
+        sum += v;
+      }
+    }
+    if (Math.abs(sum - Number(l.grnQty)) > 0.0005) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom, path: ['labelAllocations'],
+        message: `Total allocated label quantity (${sum.toFixed(4)}) must equal Received Qty (${Number(l.grnQty).toFixed(4)}).`,
+      });
+    }
+  }
+
   // The stock a line puts in is its accepted quantity when one is given, else all it
   // received (domain/stock.ts usableQtyOf). Only a pair was checked, so an accepted 15
   // of 10 received put 15 into stock, and a rejected quantity sent alone left all 10 to
@@ -974,13 +1002,16 @@ async function insertGrnLines(tx: Queryable, grnId: number, resolved: ResolvedLi
   const ids: number[] = [];
   for (const [i, r] of resolved.entries()) {
     const { line, itemSnapshot: s } = r;
+    const allocationsJson = line.labelAllocations && line.labelAllocations.length > 0
+      ? JSON.stringify(line.labelAllocations)
+      : null;
     const row = await txQueryOne<{ id: number }>(
       tx,
       `INSERT INTO grn_lines
          (grn_id, line_no, po_line_id, item_id, item_code, item_description, item_specification,
           grn_qty, invoice_qty, uom_id, rate, accepted_qty, rejected_qty, receipt_location,
-          batch_no, package_count, packing_type, expiry_date, label_count, label_qty, remarks)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+          batch_no, package_count, packing_type, expiry_date, label_count, label_qty, remarks, label_allocations)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
        RETURNING id`,
       [
         grnId, firstLineNo + i, r.poLineBalance ? line.poLineId : null, s.id, s.item_code, s.item_description, s.item_specification,
@@ -997,6 +1028,7 @@ async function insertGrnLines(tx: Queryable, grnId: number, resolved: ResolvedLi
         line.labelCount == null || line.labelCount === '' ? null : toQty(line.labelCount),
         line.labelQty == null || line.labelQty === '' ? null : toQty(line.labelQty),
         line.remarks,
+        allocationsJson,
       ],
     );
     ids.push(row!.id);
@@ -1415,12 +1447,16 @@ async function updatePostedGrn(
       // from the GRN, on create or on edit) and stays untouched here.
       const newRate = body.mode === 'DIRECT' && line.rate != null && line.rate !== '' ? toRate(line.rate) : null;
 
+      const allocationsJson = line.labelAllocations && line.labelAllocations.length > 0
+        ? JSON.stringify(line.labelAllocations)
+        : null;
+
       await tx.query(
         `UPDATE grn_lines
             SET grn_qty = $2, invoice_qty = $3, accepted_qty = $4, rejected_qty = $5,
                 receipt_location = $6, batch_no = $7, package_count = $8, packing_type = $9,
                 expiry_date = $10, label_count = $11, label_qty = $12, remarks = $13,
-                rate = COALESCE($14, rate), updated_at = now()
+                rate = COALESCE($14, rate), label_allocations = $15, updated_at = now()
           WHERE id = $1`,
         [
           existing.id, newGrnQty,
@@ -1431,7 +1467,7 @@ async function updatePostedGrn(
           line.packingType, line.expiryDate ?? null,
           line.labelCount == null || line.labelCount === '' ? null : toQty(line.labelCount),
           line.labelQty == null || line.labelQty === '' ? null : toQty(line.labelQty),
-          line.remarks, newRate,
+          line.remarks, newRate, allocationsJson,
         ],
       );
 

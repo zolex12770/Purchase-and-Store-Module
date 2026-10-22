@@ -265,3 +265,25 @@ export function toShortUom(raw?: string | null): string {
   const key = clean.toUpperCase().replace(/\s+/g, ' ');
   return UOM_SHORT_MAP[key] ?? clean;
 }
+
+/**
+ * Splits `total` across `count` portions as equally as possible,
+ * with any remainder placed on earlier portions. Matches backend distributeQty.
+ */
+export function distributeQty(total: number | string, count: number): string[] {
+  const t = Number(total) || 0;
+  const n = Math.max(1, Math.trunc(count) || 1);
+  if (n <= 1) return [t.toFixed(4)];
+  const wholeUnits = Math.floor(t);
+  const fraction = t - wholeUnits;
+  const base = Math.floor(wholeUnits / n);
+  const remainder = wholeUnits - (base * n);
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    out.push(i < remainder ? base + 1 : base);
+  }
+  if (fraction > 0) {
+    out[out.length - 1] = out[out.length - 1]! + fraction;
+  }
+  return out.map((v) => v.toFixed(4));
+}
