@@ -61,7 +61,10 @@ export function PoSubRow({ poId }: { poId: number }) {
     );
   }
 
-  const { lines, header, sourceIndents } = data;
+  const raw = data as unknown as Record<string, unknown>;
+  const header = ((raw?.header ?? raw) ?? {}) as Record<string, unknown>;
+  const lines = (data?.lines as PoLineData[] | undefined) ?? [];
+  const sourceIndents = (data?.sourceIndents as { indentNo: string }[] | undefined) ?? [];
   const hasPending = lines.some((l) => Number(l.open_pending_qty ?? 0) > 0);
   const indents = (sourceIndents ?? []).map((s) => s.indentNo).filter(Boolean).join(', ');
 
@@ -197,7 +200,9 @@ export function GrnSubRow({ grnId }: { grnId: number }) {
     );
   }
 
-  const { lines, header } = data;
+  const raw = data as unknown as Record<string, unknown>;
+  const header = ((raw?.header ?? raw) ?? {}) as Record<string, unknown>;
+  const lines = (data?.lines as GrnLineData[] | undefined) ?? [];
 
   return (
     <div style={{ padding: 'var(--space-3) var(--space-4)', background: 'var(--surface-sunken)', borderTop: '1px solid var(--border-subtle)', borderBottom: '1px solid var(--border)' }}>
