@@ -782,7 +782,7 @@ describe('Receipts on the store sheet only — posted in the ERP under another n
     expect(sheetBefore).toEqual(expect.arrayContaining(['Z/RE/00015', 'Z/RE/00016']));
 
     erpGrnNo = await postGrn('Z/RE/00015', '4');
-    expect(erpGrnNo).toMatch(/^GRN-\d{8}-\d{4}$/);
+    expect(erpGrnNo).toMatch(/^(?:ZG\/[A-Z]{2}\/\d{4}|GRN-\d{8}-\d{4})$/);
     await postGrn('Z/RE/00016', '2');
     const again = await sheetSync(tab);
     expect(again.status).not.toBe('FAILED');

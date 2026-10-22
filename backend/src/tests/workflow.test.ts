@@ -173,8 +173,8 @@ describe('document numbering (ADR-002)', () => {
     const detailA = await request(app).get(`/api/v1/indents/${a.indentId}`).set(auth(adminToken));
     const detailB = await request(app).get(`/api/v1/indents/${b.indentId}`).set(auth(adminToken));
 
-    expect(detailA.body.data.indent_no).toMatch(/^IND-\d{8}-\d{4}$/);
-    expect(detailB.body.data.indent_no).toMatch(/^IND-\d{8}-\d{4}$/);
+    expect(detailA.body.data.indent_no).toMatch(/^(?:ZI\/[A-Z]{2}\/\d{4}|IND-\d{8}-\d{4})$/);
+    expect(detailB.body.data.indent_no).toMatch(/^(?:ZI\/[A-Z]{2}\/\d{4}|IND-\d{8}-\d{4})$/);
     expect(detailA.body.data.indent_no).not.toBe(detailB.body.data.indent_no);
   });
 

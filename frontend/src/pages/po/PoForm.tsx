@@ -61,6 +61,7 @@ import {
   splitBySupplier, heldSupplier, otherSupplierReason, keepOnlySupplier, supplierCheck, poFormStep, waitingAfter,
   type SavedPoState,
 } from '../../lib/poFromIndent';
+import { handleFormKeyDown } from '../../lib/keyboardNav';
 
 interface SourceRef {
   indentLineId: number;
@@ -121,6 +122,7 @@ interface EligibleLine {
   /** The supplier the indent names (the indent form's suggested supplier), or null. */
   suggested_supplier_id: number | null;
   suggested_supplier_name: string | null;
+  indent_remarks?: string | null;
 }
 
 type Mode = 'choose' | 'indent' | 'direct';
@@ -133,6 +135,7 @@ interface PoPayload {
   paymentTerms: string;
   issue: boolean;
   deliveryDate: string | null;
+  remarks: string;
   lines: {
     id?: number; itemId: number | null; poQty: string; uomId: number | null; rate: string; discountPct: string; gstPct: string;
     itemSpecification: string; deliveryDate: string | null; sources: { indentLineId: number; consumedQty: string }[];
@@ -240,6 +243,9 @@ export default function PoForm() {
   const [poTypeId, setPoTypeId] = useState<number | null>(null);
   const [supplierId, setSupplierId] = useState<number | null>(null);
   const [paymentTerms, setPaymentTerms] = useState('');
+  const [remarks, setRemarks] = useState('');
+  const remarksManualRef = useRef(false);
+  const remarksAutoRef = useRef<string | null>(null);
   // True once the user has explicitly chosen Payment Terms themselves — until
   // then, picking a supplier keeps it defaulted from the supplier master
   // (same auto-fill/override pattern as Department -> Cost Centre on Indent).
@@ -378,6 +384,38 @@ export default function PoForm() {
   const supplierNote = !isEdit && mode === 'indent' && picked.size > 0
     ? supplierCheck(pickedSplit, { id: supplierId, name: selectedSupplier?.supplier_name })
     : null;
+
+  /* Carry indent remarks into PO remarks until user edits manually. */
+  useEffect(() => {
+    if (isEdit || mode !== 'indent' || remarksManualRef.current) return;
+    const linesArr = [...picked.values()];
+    if (linesArr.length === 0) {
+      if (remarksAutoRef.current != null && remarks === remarksAutoRef.current) {
+        setRemarks('');
+      }
+      remarksAutoRef.current = null;
+      return;
+    }
+    const indentMap = new Map<string, string>();
+    for (const l of linesArr) {
+      if (l.indent_remarks && l.indent_remarks.trim()) {
+        indentMap.set(l.indent_no, l.indent_remarks.trim());
+      }
+    }
+    let consolidated = '';
+    if (indentMap.size === 1) {
+      consolidated = Array.from(indentMap.values())[0]!;
+    } else if (indentMap.size > 1) {
+      consolidated = Array.from(indentMap.entries())
+        .map(([no, rem]) => `${no}: ${rem}`)
+        .join('; ');
+    }
+    if (consolidated) {
+      remarksAutoRef.current = consolidated;
+      setRemarks(consolidated);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isEdit, mode, pickedKey]);
 
   /* The ticked indent lines ARE the PO lines. Item ID is the consolidation key
      (not description text) — the same item ticked on several indents becomes
@@ -551,7 +589,7 @@ export default function PoForm() {
     if (!existing.data) return;
     const d = existing.data as {
       po_date: string; po_type_id: number | null; supplier_id: number; source_mode: string;
-      payment_terms?: string; delivery_date?: string | null; currency_code?: string;
+      payment_terms?: string; delivery_date?: string | null; currency_code?: string; remarks?: string;
       supplier_name?: string; supplier_code?: string; supplier_address?: string; supplier_city?: string;
       supplier_state?: string; supplier_gst?: string; supplier_mobile?: string; supplier_email?: string;
       discount_mode?: ChargeMode; discount_value?: string; freight_mode?: ChargeMode; freight_value?: string;
@@ -571,6 +609,8 @@ export default function PoForm() {
     // A loaded PO's saved terms are authoritative — never auto-overwrite them.
     paymentTermsManualRef.current = true;
     setPaymentTerms(d.payment_terms ?? '');
+    setRemarks(d.remarks ?? '');
+    remarksManualRef.current = true;
     setMode(d.source_mode === 'INDENT' ? 'indent' : 'direct');
     setDiscount({ mode: d.discount_mode ?? 'PERCENTAGE', value: String(d.discount_value ?? '0') });
     setFreight({ mode: d.freight_mode ?? 'PERCENTAGE', value: String(d.freight_value ?? '0') });
@@ -666,9 +706,8 @@ export default function PoForm() {
       details is the same submission (lib/submission.ts). */
   const buildPayload = (issue: boolean): PoPayload => ({
     poDate, poTypeId, supplierId, paymentTerms, issue,
-    // The expected date is one date for the order; it is also stamped on
-    // each line, which is what the "overdue" lists read.
     deliveryDate: expectedDate || null,
+    remarks: remarks.trim(),
     lines: validLines.map((l) => ({
       ...(l.id != null ? { id: l.id } : {}),
       itemId: l.itemId, poQty: l.poQty, uomId: l.uomId,
@@ -1044,7 +1083,7 @@ export default function PoForm() {
 
       {/* ── PO details: step 2 (From Indent) / the only form (Direct PO, Edit) ── */}
       {showForm && (
-        <>
+        <div onKeyDown={handleFormKeyDown}>
       {!isEdit && mode === 'indent' && (
         <div className="row" style={{ gap: 8, marginBottom: 'var(--sp-4)', padding: 'var(--sp-3) var(--sp-4)', background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', flexWrap: 'wrap' }}>
           <GitMerge size={16} style={{ color: 'var(--brand-500)', flexShrink: 0 }} />
@@ -1105,6 +1144,16 @@ export default function PoForm() {
                   <option key={`${i}-${label}`} value={label}>{label}</option>
                 ))}
               </Select>
+            </Field>
+            <Field label="Remark" span={2} hint="Optional remark or note for this purchase order">
+              <Input
+                value={remarks}
+                placeholder="Optional remarks"
+                onChange={(e) => {
+                  remarksManualRef.current = true;
+                  setRemarks(e.target.value);
+                }}
+              />
             </Field>
             {selectedSupplier && (
               <div className="field-span-full" style={{
@@ -1413,7 +1462,7 @@ export default function PoForm() {
           </Button>
         )}
       </SelectionBar>
-        </>
+        </div>
       )}
 
       {/* ── Final check before anything is saved ───────────────────────────── */}

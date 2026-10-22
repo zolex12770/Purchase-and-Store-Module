@@ -392,6 +392,7 @@ export default function PoDetail() {
               <DetailItem label="Payment terms">{text(data.payment_terms)}</DetailItem>
               <DetailItem label="Created by">{text(data.created_by_name)}</DetailItem>
               <DetailItem label="Issued">{data.issued_at ? formatDateTime(data.issued_at) : 'Not issued'}</DetailItem>
+              {data.remarks && <DetailItem label="Remark">{data.remarks}</DetailItem>}
             </DetailGrid>
           </CardBody>
         </Card>

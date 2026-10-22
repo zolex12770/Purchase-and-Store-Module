@@ -277,8 +277,10 @@ router.get(
               v.cost_centre_id, cc.name AS cost_centre_name,
               v.indent_type_id, it.name AS indent_type_name,
               v.suggested_supplier_id, s.supplier_name AS suggested_supplier_name,
+              ih.remarks AS indent_remarks,
               (CURRENT_DATE - v.indent_date)::int AS age_days
          FROM v_indent_line_balance v
+         JOIN purchase_indent_headers ih ON ih.id = v.indent_id
          LEFT JOIN lookups u  ON u.id  = v.uom_id
          LEFT JOIN lookups d  ON d.id  = v.department_id
          LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
@@ -453,7 +455,7 @@ router.post(
 
     const id = await withTransaction(async (tx) => {
       const itemMap = await resolveLineItems(tx, body.lines);
-      const indentNo = await nextDocumentNumber(tx, 'INDENT', when);
+      const indentNo = await nextDocumentNumber(tx, 'INDENT', when, { typeId: body.indentTypeId });
       const status: IndentStatus = body.submit ? 'PENDING_APPROVAL' : 'DRAFT';
 
       const header = await txQueryOne<{ id: number }>(

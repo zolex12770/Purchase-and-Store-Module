@@ -42,12 +42,22 @@ interface LabelRow {
   item_code: string;
   item_description: string;
   label_count: string | null;
+  label_allocations?: unknown | null;
   uom_code: string | null;
   supplier_name: string;
   po_no: string | null;
 }
 
 type StatusFilter = '' | 'PENDING' | 'PRINTED' | 'CANCELLED';
+
+export function rowLabelCount(r: LabelRow): number {
+  let allocs: unknown = r.label_allocations;
+  if (typeof allocs === 'string') {
+    try { allocs = JSON.parse(allocs); } catch { allocs = null; }
+  }
+  if (Array.isArray(allocs) && allocs.length > 0) return allocs.length;
+  return Math.max(1, Math.trunc(Number(r.label_count ?? 1)) || 1);
+}
 
 function labelStatus(r: LabelRow): { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' } {
   if (r.grn_status === 'CANCELLED') return { label: 'Cancelled', tone: 'danger' };
@@ -137,7 +147,7 @@ export default function GrnLabels() {
   const selectedAlreadyPrinted = selectedIds.length > 0 && selectedRows.every((r) => r.print_count > 0);
   const hasCancelledSelected = selectedRows.some((r) => r.grn_status === 'CANCELLED');
   const selectedPhysicalLabels = selectedRows.reduce(
-    (n, r) => n + Math.max(1, Math.trunc(Number(r.label_count ?? 1)) || 1), 0,
+    (n, r) => n + rowLabelCount(r), 0,
   );
 
   const openPreview = async () => {
@@ -328,7 +338,7 @@ export default function GrnLabels() {
                         <td className="cell-muted">{r.grn_no}{r.po_no ? <div style={{ fontSize: 'var(--text-2xs)' }} className="cell-muted">{r.po_no}</div> : null}</td>
                         <td className="cell-wrap" style={{ minWidth: 130, maxWidth: 200 }}>{r.supplier_name}</td>
                         <td className="right num cell-strong">{qty(r.qty)} {text(r.uom_code)}</td>
-                        <td className="right num cell-muted">{Math.max(1, Math.trunc(Number(r.label_count ?? 1)) || 1)}</td>
+                        <td className="right num cell-muted">{rowLabelCount(r)}</td>
                         <td style={{ fontSize: 'var(--text-2xs)' }} className="cell-muted">
                           {[r.batch_no, r.location].filter(Boolean).join(' · ') || '—'}
                         </td>

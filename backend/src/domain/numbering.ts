@@ -35,6 +35,159 @@ export function periodKeyFor(date: Date = new Date()): string {
   return `${y}${m}${d}`;
 }
 
+export type CategoryToken = 'CG' | 'CM' | 'OM' | 'PM' | 'RM' | 'SM' | 'SS' | 'TM';
+
+export const CATEGORY_PREFIXES: Record<'INDENT' | 'PO' | 'GRN', Record<CategoryToken, string>> = {
+  INDENT: {
+    CG: 'ZI/CG/',
+    CM: 'ZI/CM/',
+    OM: 'ZI/OM/',
+    PM: 'ZI/PM/',
+    RM: 'ZI/RM/',
+    SM: 'ZI/SM/',
+    SS: 'ZI/SS/',
+    TM: 'ZI/TM/',
+  },
+  PO: {
+    CG: 'Z/CG/',
+    CM: 'Z/CM/',
+    OM: 'Z/OM/',
+    PM: 'Z/PM/',
+    RM: 'Z/RM/',
+    SM: 'Z/SM/',
+    SS: 'Z/SS/',
+    TM: 'Z/TM/',
+  },
+  GRN: {
+    CG: 'ZG/CG/',
+    CM: 'ZG/CM/',
+    OM: 'ZG/OM/',
+    PM: 'ZG/PM/',
+    RM: 'ZG/RM/',
+    SM: 'ZG/SM/',
+    SS: 'ZG/SS/',
+    TM: 'ZG/TM/',
+  },
+};
+
+export function categoryTokenFromText(text: string | null | undefined): CategoryToken {
+  if (!text) return 'SS';
+  const s = text.toUpperCase();
+  if (s.includes('CAPITAL') || s.includes('/CG/')) return 'CG';
+  if (s.includes('CHEM') || s.includes('/CM/')) return 'CM';
+  if (s.includes('PACK') || s.includes('/PM/')) return 'PM';
+  if (s.includes('RAW') || s.includes('/RM/')) return 'RM';
+  if (s.includes('SEMI') || s.includes('/SM/')) return 'SM';
+  if (s.includes('STORE') || s.includes('SPARE') || s.includes('/SS/')) return 'SS';
+  if (s.includes('TRAD') || s.includes('/TM/')) return 'TM';
+  if (s.includes('OTHER') || s.includes('/OM/')) return 'OM';
+  return 'SS';
+}
+
+const DOC_TABLES: Record<'INDENT' | 'PO' | 'GRN', { table: string; column: string }> = {
+  INDENT: { table: 'purchase_indent_headers', column: 'indent_no' },
+  PO: { table: 'purchase_order_headers', column: 'po_no' },
+  GRN: { table: 'grn_headers', column: 'grn_no' },
+};
+
+export async function resolveCategoryToken(
+  tx: Queryable,
+  typeId: number | null | undefined,
+): Promise<CategoryToken> {
+  if (!typeId) return 'SS';
+  const row = await txQueryOne<{ name: string; code: string }>(
+    tx,
+    'SELECT name, code FROM lookups WHERE id = $1',
+    [typeId],
+  );
+  if (!row) return 'SS';
+  return categoryTokenFromText(`${row.code} ${row.name}`);
+}
+
+async function getMaxExistingSequence(
+  tx: Queryable,
+  docType: 'INDENT' | 'PO' | 'GRN',
+  prefix: string,
+): Promise<number> {
+  const meta = DOC_TABLES[docType];
+  const row = await txQueryOne<{ max_num: number | null }>(
+    tx,
+    `SELECT MAX(CAST(substring(${meta.column} from ${prefix.length + 1}) AS INTEGER)) AS max_num
+       FROM ${meta.table}
+      WHERE ${meta.column} LIKE $1 || '%'
+        AND ${meta.column} ~ $2`,
+    [prefix, `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[0-9]+$`],
+  );
+  return Number(row?.max_num ?? 0);
+}
+
+/**
+ * Reserves and returns the next permanent type-based document number.
+ * Continuously advances from the highest existing sequence in the database.
+ */
+export async function nextPermanentDocumentNumber(
+  tx: Queryable,
+  docType: 'INDENT' | 'PO' | 'GRN',
+  prefix: string,
+): Promise<string> {
+  const padding = 4;
+  const maxExisting = await getMaxExistingSequence(tx, docType, prefix);
+  const initialNext = Math.max(1, maxExisting + 1);
+
+  // Seed sequence row if not present
+  await tx.query(
+    `INSERT INTO document_sequences (doc_type, period_key, prefix, padding, next_value)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (doc_type, period_key) DO NOTHING`,
+    [docType, prefix, prefix, padding, initialNext],
+  );
+
+  // Lock row for update
+  const row = await txQueryOne<SequenceRow>(
+    tx,
+    `SELECT prefix, padding, next_value
+       FROM document_sequences
+      WHERE doc_type = $1 AND period_key = $2
+      FOR UPDATE`,
+    [docType, prefix],
+  );
+
+  const currentNext = Number(row?.next_value ?? initialNext);
+  const value = Math.max(currentNext, initialNext);
+
+  await tx.query(
+    `UPDATE document_sequences
+        SET next_value = $3, updated_at = now()
+      WHERE doc_type = $1 AND period_key = $2`,
+    [docType, prefix, value + 1],
+  );
+
+  return `${prefix}${String(value).padStart(padding, '0')}`;
+}
+
+/**
+ * Peeks at the next permanent document number without reserving it.
+ */
+export async function peekPermanentDocumentNumber(
+  tx: Queryable,
+  docType: 'INDENT' | 'PO' | 'GRN',
+  prefix: string,
+): Promise<string> {
+  const padding = 4;
+  const row = await txQueryOne<SequenceRow>(
+    tx,
+    `SELECT prefix, padding, next_value FROM document_sequences
+      WHERE doc_type = $1 AND period_key = $2`,
+    [docType, prefix],
+  );
+  if (row) {
+    return `${prefix}${String(row.next_value).padStart(padding, '0')}`;
+  }
+  const maxExisting = await getMaxExistingSequence(tx, docType, prefix);
+  const nextVal = Math.max(1, maxExisting + 1);
+  return `${prefix}${String(nextVal).padStart(padding, '0')}`;
+}
+
 /**
  * Reserves and returns the next document number for `docType`.
  * MUST be called inside a transaction — the reservation is only durable if the
@@ -44,12 +197,20 @@ export async function nextDocumentNumber(
   tx: Queryable,
   docType: DocType,
   date: Date = new Date(),
+  options?: { prefix?: string; typeId?: number | null },
 ): Promise<string> {
+  if (docType === 'INDENT' || docType === 'PO' || docType === 'GRN') {
+    let prefix = options?.prefix;
+    if (!prefix) {
+      const token = options?.typeId ? await resolveCategoryToken(tx, options.typeId) : 'SS';
+      prefix = CATEGORY_PREFIXES[docType][token];
+    }
+    return nextPermanentDocumentNumber(tx, docType, prefix);
+  }
+
   const periodKey = periodKeyFor(date);
   const fallback = DEFAULTS[docType];
 
-  // Create the counter if this is the first document of the period. ON CONFLICT DO
-  // NOTHING keeps it safe when two requests reach this line at the same moment.
   await tx.query(
     `INSERT INTO document_sequences (doc_type, period_key, prefix, padding, next_value)
      VALUES ($1, $2, $3, $4, 1)
@@ -57,8 +218,6 @@ export async function nextDocumentNumber(
     [docType, periodKey, fallback.prefix, fallback.padding],
   );
 
-  // Lock the counter, read it, then advance it. The lock is held until the caller's
-  // transaction ends.
   const row = await txQueryOne<SequenceRow>(
     tx,
     `SELECT prefix, padding, next_value
@@ -90,7 +249,17 @@ export async function peekDocumentNumber(
   tx: Queryable,
   docType: DocType,
   date: Date = new Date(),
+  options?: { prefix?: string; typeId?: number | null },
 ): Promise<string> {
+  if (docType === 'INDENT' || docType === 'PO' || docType === 'GRN') {
+    let prefix = options?.prefix;
+    if (!prefix) {
+      const token = options?.typeId ? await resolveCategoryToken(tx, options.typeId) : 'SS';
+      prefix = CATEGORY_PREFIXES[docType][token];
+    }
+    return peekPermanentDocumentNumber(tx, docType, prefix);
+  }
+
   const periodKey = periodKeyFor(date);
   const fallback = DEFAULTS[docType];
   const row = await txQueryOne<SequenceRow>(

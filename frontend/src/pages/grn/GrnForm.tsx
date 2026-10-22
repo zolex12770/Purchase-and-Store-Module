@@ -65,6 +65,7 @@ import {
 } from '../../lib/grnPick';
 import { grnSaveOutcome } from '../../lib/grnQc';
 import { refreshAfterGrnChange } from '../../lib/grnRefresh';
+import { handleFormKeyDown } from '../../lib/keyboardNav';
 import './grn.css';
 
 type Mode = 'choose' | 'PO' | 'DIRECT';
@@ -93,6 +94,7 @@ export interface PoItemRow {
   line_status: string;
   is_receivable: boolean;
   indent_no: string | null;
+  po_remarks?: string | null;
 }
 
 interface LineDraft {
@@ -232,6 +234,7 @@ function GrnFormView() {
   const [lrNo, setLrNo] = useState('');
   const [lrDate, setLrDate] = useState('');
   const [remarks, setRemarks] = useState('');
+  const remarksManualRef = useRef(false);
   const [directSupplierId, setDirectSupplierId] = useState<number | null>(null);
   const [directSupplier, setDirectSupplier] = useState<SupplierOption | null>(null);
   // Only meaningful while isEdit — a POSTED GRN stays genuinely editable
@@ -404,6 +407,7 @@ function GrnFormView() {
     setLrDate(d.lr_date ? String(d.lr_date).slice(0, 10) : '');
     setTransportOpen(Boolean(d.transporter_name || d.vehicle_no || d.driver_name || d.lr_no || d.lr_date));
     setRemarks(d.remarks ?? '');
+    remarksManualRef.current = true;
     setDirectSupplierId(d.supplier_id);
     setDirectSupplier({
       id: d.supplier_id, supplier_code: d.supplier_code ?? '', supplier_name: d.supplier_name ?? '',
@@ -413,43 +417,41 @@ function GrnFormView() {
     // Is this GRN's own quantity already included in the PO line's posted
     // received/pending figures? Only once it is POSTED.
     const ownQtyCounted = d.status === 'POSTED';
-    const loaded = (d.lines ?? []).map((l): LineDraft => ({
-      uid: newUid(),
-      id: l.id as number,
-      mlnNo: (l.mln_no as string | null) ?? null,
-      qtyLocked: Boolean(l.qty_locked),
-      poLineId: l.po_line_id as number | null,
-      itemId: l.item_id as number,
-      itemCode: String(l.item_code), itemDescription: String(l.item_description),
-      itemSpecification: String(l.item_specification ?? ''),
-      indentNo: (l.indent_no as string | null) ?? null, poNo: (l.po_no as string | null) ?? null,
-      poTypeName: null, supplierId: d.supplier_id, supplierName: d.supplier_name ?? null,
-      orderQty: l.po_qty == null ? null : String(l.po_qty),
-      // `received_qty`/`pending_grn_qty` count POSTED receipts only. So when
-      // editing a POSTED GRN, this line's own quantity is already inside those
-      // figures and has to be credited back — otherwise the user is blocked by
-      // their own existing receipt ("Max 0" on a fully-received line, and every
-      // line failing "exceeds the outstanding pending quantity" on save). A
-      // DRAFT contributes nothing to either figure, so it needs no adjustment.
-      // This mirrors the server exactly: assertGrnReceiptAllowed() computes
-      // `pending_grn_qty + alreadyOnThisGrn`, and updatePostedGrn() passes the
-      // line's existing grn_qty while the draft path passes zero.
-      previouslyReceivedQty: l.received_qty == null
-        ? null
-        : String(ownQtyCounted ? Number(l.received_qty) - Number(l.grn_qty as string) : Number(l.received_qty)),
-      pendingGrnQty: l.pending_grn_qty == null
-        ? null
-        : String(ownQtyCounted ? Number(l.pending_grn_qty) + Number(l.grn_qty as string) : Number(l.pending_grn_qty)),
-      invoiceQty: l.invoice_qty == null ? '' : String(l.invoice_qty),
-      grnQty: String(l.grn_qty), rate: String(l.rate),
-      uomId: l.uom_id as number | null, uomCode: (l.uom_code as string | null) ?? null,
-      batchNo: String(l.batch_no ?? ''), packageCount: l.package_count == null ? '' : String(l.package_count),
-      packingType: String(l.packing_type ?? ''), expiryDate: l.expiry_date ? String(l.expiry_date).slice(0, 10) : '',
-      labelCount: l.label_count == null ? '' : String(l.label_count),
-      labelQty: l.label_qty == null ? '' : String(l.label_qty),
-      labelAllocations: Array.isArray(l.label_allocations) ? (l.label_allocations as unknown[]).map(String) : undefined,
-      location: String(l.receipt_location ?? ''), remarks: String(l.remarks ?? ''),
-    }));
+    const loaded = (d.lines ?? []).map((l): LineDraft => {
+      let allocs: unknown = l.label_allocations;
+      if (typeof allocs === 'string') {
+        try { allocs = JSON.parse(allocs); } catch { allocs = null; }
+      }
+      const labelAllocs = Array.isArray(allocs) && allocs.length > 0 ? (allocs as unknown[]).map(String) : undefined;
+      return {
+        uid: newUid(),
+        id: l.id as number,
+        mlnNo: (l.mln_no as string | null) ?? null,
+        qtyLocked: Boolean(l.qty_locked),
+        poLineId: l.po_line_id as number | null,
+        itemId: l.item_id as number,
+        itemCode: String(l.item_code), itemDescription: String(l.item_description),
+        itemSpecification: String(l.item_specification ?? ''),
+        indentNo: (l.indent_no as string | null) ?? null, poNo: (l.po_no as string | null) ?? null,
+        poTypeName: null, supplierId: d.supplier_id, supplierName: d.supplier_name ?? null,
+        orderQty: l.po_qty == null ? null : String(l.po_qty),
+        previouslyReceivedQty: l.received_qty == null
+          ? null
+          : String(ownQtyCounted ? Number(l.received_qty) - Number(l.grn_qty as string) : Number(l.received_qty)),
+        pendingGrnQty: l.pending_grn_qty == null
+          ? null
+          : String(ownQtyCounted ? Number(l.pending_grn_qty) + Number(l.grn_qty as string) : Number(l.pending_grn_qty)),
+        invoiceQty: l.invoice_qty == null ? '' : String(l.invoice_qty),
+        grnQty: String(l.grn_qty), rate: String(l.rate),
+        uomId: l.uom_id as number | null, uomCode: (l.uom_code as string | null) ?? null,
+        batchNo: String(l.batch_no ?? ''), packageCount: l.package_count == null ? '' : String(l.package_count),
+        packingType: String(l.packing_type ?? ''), expiryDate: l.expiry_date ? String(l.expiry_date).slice(0, 10) : '',
+        labelCount: l.label_count == null ? '' : String(l.label_count),
+        labelQty: l.label_qty == null ? '' : String(l.label_qty),
+        labelAllocations: labelAllocs,
+        location: String(l.receipt_location ?? ''), remarks: String(l.remarks ?? ''),
+      };
+    });
     setLines(loaded);
     // Anything already filled in must be visible, not hidden behind "More details".
     setOpenDetails(new Set(loaded.filter(hasDetails).map((l) => l.uid)));
@@ -475,6 +477,10 @@ function GrnFormView() {
       const same = take.filter((r) => r.supplier_id === supplier);
       setPicked(new Map(same.map((r) => [r.po_line_id, r])));
       setLines(same.map(draftFromPoRow));
+      if (!remarksManualRef.current) {
+        const poRemarks = Array.from(new Set(same.map((r) => r.po_remarks?.trim()).filter(Boolean)));
+        if (poRemarks.length > 0) setRemarks(poRemarks.join('; '));
+      }
       setStep('build');
     }).catch((err) => toast.fromError(err, 'Could not load the purchase order items'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -564,6 +570,10 @@ function GrnFormView() {
       const kept = new Map(prev.filter((l) => l.poLineId != null).map((l) => [l.poLineId!, l]));
       return [...picked.values()].map((r) => kept.get(r.po_line_id) ?? draftFromPoRow(r));
     });
+    if (!remarksManualRef.current) {
+      const poRemarks = Array.from(new Set([...picked.values()].map((r) => r.po_remarks?.trim()).filter(Boolean)));
+      if (poRemarks.length > 0) setRemarks(poRemarks.join('; '));
+    }
     setErrors({});
     setStep('build');
   }
@@ -1357,7 +1367,7 @@ function GrnFormView() {
       )}
 
       {showForm && (
-        <>
+        <div onKeyDown={handleFormKeyDown}>
       {!isEdit && mode === 'PO' && (
         <div className="row" style={{ gap: 8, marginBottom: 'var(--sp-4)', padding: 'var(--sp-3) var(--sp-4)', background: 'var(--bg-inset)', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', flexWrap: 'wrap' }}>
           <ClipboardCheck size={16} style={{ color: 'var(--brand-500)', flexShrink: 0 }} />
@@ -1720,7 +1730,7 @@ function GrnFormView() {
       </div>
 
       <Field label="Remarks">
-        <Textarea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Optional notes about this receipt" />
+        <Textarea rows={2} value={remarks} onChange={(e) => { remarksManualRef.current = true; setRemarks(e.target.value); }} placeholder="Optional notes about this receipt" />
       </Field>
 
       {/* The same actions as the top of the page, where the user ends up after
@@ -1747,7 +1757,7 @@ function GrnFormView() {
           </>
         )}
       </SelectionBar>
-        </>
+        </div>
       )}
 
       {/* ── Final check before anything is saved ───────────────────────────── */}

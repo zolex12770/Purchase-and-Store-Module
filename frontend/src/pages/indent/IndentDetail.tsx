@@ -272,6 +272,7 @@ export default function IndentDetail() {
             <DetailItem label="Submitted">{data.submitted_at ? formatDateTime(data.submitted_at) : '—'}</DetailItem>
             <DetailItem label="Approved by">{text(data.approved_by_name)}</DetailItem>
             <DetailItem label="Approved at">{data.approved_at ? formatDateTime(data.approved_at) : '—'}</DetailItem>
+            {data.remarks && <DetailItem label="Remark">{data.remarks}</DetailItem>}
           </DetailGrid>
         </CardBody>
       </Card>

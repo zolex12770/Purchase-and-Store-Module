@@ -363,6 +363,7 @@ function GrnDetailView() {
               <DetailItem label="Received by">{text(data.received_by_name)}</DetailItem>
               <DetailItem label="Posted by">{text(data.posted_by_name)}</DetailItem>
               <DetailItem label="Posted at">{data.posted_at ? formatDateTime(data.posted_at) : '—'}</DetailItem>
+              {data.remarks && <DetailItem label="Remarks">{data.remarks}</DetailItem>}
             </DetailGrid>
           </CardBody>
         </Card>

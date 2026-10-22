@@ -23,6 +23,7 @@ import { api, ApiError } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { useLookupOptions, fetchItemProfile, useSettings, type ItemProfile } from '../../lib/masters';
+import { handleFormKeyDown } from '../../lib/keyboardNav';
 import { ItemSelect } from '../../components/MasterSelect';
 import { matchCostCentre } from '../../lib/costCentreMatch';
 import { PageHeader } from '../../layout/AppShell';
@@ -97,7 +98,6 @@ export default function IndentForm() {
   // each is shown only when an administrator has turned it on (Admin →
   // Settings → Form field configuration). Every other field is always shown.
   const { data: settings } = useSettings();
-  const remarksVisible = settings?.['form_fields.indent.remarks_visible'] === true;
   const requiredByVisible = settings?.['form_fields.indent.required_by_visible'] !== false;
 
   const { options: indentTypeBase } = useLookupOptions('INDENT_TYPE');
@@ -245,7 +245,7 @@ export default function IndentForm() {
       const payload = {
         indentDate, indentTypeId, departmentId, costCentreId, submit,
         requiredByDate: requiredByDate || null,
-        ...(remarksVisible ? { remarks } : {}),
+        remarks,
         lines: validLines.map((l) => ({
           itemId: l.itemId,
           indentQty: l.indentQty,
@@ -338,8 +338,9 @@ export default function IndentForm() {
         }
       />
 
-      {/* ── Header ────────────────────────────────────────────────────────── */}
-      <Card style={{ marginBottom: 'var(--sp-4)' }}>
+      <div onKeyDown={handleFormKeyDown}>
+        {/* ── Header ────────────────────────────────────────────────────────── */}
+        <Card style={{ marginBottom: 'var(--sp-4)' }}>
         <CardHeader title="Indent header" subtitle="The indent number is issued by the system when you save" />
         <CardBody>
           <div className="form-grid">
@@ -386,11 +387,9 @@ export default function IndentForm() {
                       }}
                       options={costCentres} />
             </Field>
-            {remarksVisible && (
-              <Field label="Remarks" span={2}>
+            <Field label="Remarks" span={2}>
                 <Input value={remarks} onChange={(e) => { isDirtyRef.current = true; setRemarks(e.target.value); }} placeholder="Purpose of this requisition" />
               </Field>
-            )}
           </div>
         </CardBody>
       </Card>
@@ -523,6 +522,7 @@ export default function IndentForm() {
             </>
           )}
         </span>
+      </div>
       </div>
 
       <ItemHistoryModal itemId={historyItemId} onClose={() => setHistoryItemId(null)} />

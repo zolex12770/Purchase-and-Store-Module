@@ -812,7 +812,26 @@ router.post(
       if (!supplier) throw ValidationError('The selected supplier does not exist.', [{ field: 'supplierId', message: 'Not found.' }]);
       if (!supplier.is_active) throw BusinessRuleError(`${supplier.supplier_name} is inactive and cannot receive purchase orders.`);
 
-      const poNo = await nextDocumentNumber(tx, 'PO', when);
+      let effectivePoTypeId = body.poTypeId ?? null;
+      if (!effectivePoTypeId && hasSources) {
+        const sourceLineIds = body.lines.flatMap((l) => l.sources.map((s) => s.indentLineId));
+        if (sourceLineIds.length > 0) {
+          const srcType = await txQueryOne<{ indent_type_id: number | null }>(
+            tx,
+            `SELECT ih.indent_type_id
+               FROM purchase_indent_lines il
+               JOIN purchase_indent_headers ih ON ih.id = il.indent_id
+              WHERE il.id = ANY($1) AND ih.indent_type_id IS NOT NULL
+              LIMIT 1`,
+            [sourceLineIds],
+          );
+          if (srcType?.indent_type_id) {
+            effectivePoTypeId = srcType.indent_type_id;
+          }
+        }
+      }
+
+      const poNo = await nextDocumentNumber(tx, 'PO', when, { typeId: effectivePoTypeId });
       const status: PoStatus = body.issue ? 'OPEN' : 'DRAFT';
 
       const header = await txQueryOne<{ id: number }>(
@@ -826,7 +845,7 @@ router.post(
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19,$20,$21,$22,$23)
          RETURNING id`,
         [
-          poNo, dateStamp(when), timeStamp(), body.poTypeId ?? null, body.supplierId,
+          poNo, dateStamp(when), timeStamp(), body.poTypeId ?? effectivePoTypeId, body.supplierId,
           // Commercial terms default from the supplier master (auto-population, SRS §2).
           body.currencyCode || supplier.currency_code || 'INR',
           body.paymentTerms ?? supplier.payment_terms ?? '',

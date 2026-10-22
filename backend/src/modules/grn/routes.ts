@@ -362,11 +362,13 @@ router.get(
               v.uom_id, u.code AS uom_code, u.name AS uom_name,
               v.po_qty, v.received_qty, v.pending_grn_qty, v.rate, v.final_rate, v.amount,
               v.line_status, v.is_receivable, v.delivery_date, v.age_days,
+              poh.remarks AS po_remarks,
               (SELECT string_agg(DISTINCT ih.indent_no, ', ' ORDER BY ih.indent_no)
                  FROM po_indent_sources pis JOIN purchase_indent_headers ih ON ih.id = pis.indent_id
                 WHERE pis.po_line_id = v.po_line_id) AS indent_no
          FROM v_po_line_balance v
          JOIN suppliers s ON s.id = v.supplier_id
+         LEFT JOIN purchase_order_headers poh ON poh.id = v.po_id
          LEFT JOIN lookups pt ON pt.id = v.po_type_id
          LEFT JOIN lookups u ON u.id = v.uom_id
          ${b.where()}
@@ -509,7 +511,7 @@ router.get(
       `SELECT m.id, m.mln_no, m.sr_no, m.qty, m.batch_no, m.location, m.issued_at,
               m.print_count, m.last_printed_at,
               g.id AS grn_id, g.grn_no, g.grn_date, g.status AS grn_status,
-              gl.item_id, gl.item_code, gl.item_description, gl.label_count,
+              gl.item_id, gl.item_code, gl.item_description, gl.label_count, gl.label_allocations,
               u.code AS uom_code,
               s.supplier_name, poh.po_no
          ${LABEL_FROM}
@@ -521,6 +523,22 @@ router.get(
     sendPage(res, rows, Number(totalRow?.n ?? 0), q.page, q.pageSize);
   }),
 );
+
+export function parseAllocations(raw: unknown): string[] | null {
+  if (!raw) return null;
+  let parsed = raw;
+  if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (Array.isArray(parsed) && parsed.length > 0) {
+    return parsed.map(String);
+  }
+  return null;
+}
 
 /**
  * Loads full label data for a set of MLNs, in the order given, EXPANDING each
@@ -551,8 +569,9 @@ async function loadLabelData(mlnIds: number[]): Promise<LabelData[]> {
   // The check also covers values that did not come through the GRN form (old
   // rows, the spreadsheet import), which the form's own limit cannot.
   const labelCountOf = (r: typeof rows[number]) => {
-    if (r.label_allocations && Array.isArray(r.label_allocations) && r.label_allocations.length > 0) {
-      return r.label_allocations.length;
+    const custom = parseAllocations(r.label_allocations);
+    if (custom && custom.length > 0) {
+      return custom.length;
     }
     return Math.max(1, Math.trunc(Number(r.label_count ?? 1)) || 1);
   };
@@ -576,9 +595,7 @@ async function loadLabelData(mlnIds: number[]): Promise<LabelData[]> {
 
   const out: LabelData[] = [];
   for (const r of ordered) {
-    const customAllocations = r.label_allocations && Array.isArray(r.label_allocations) && r.label_allocations.length > 0
-      ? (r.label_allocations as unknown[]).map(String)
-      : null;
+    const customAllocations = parseAllocations(r.label_allocations);
     const count = customAllocations ? customAllocations.length : labelCountOf(r);
     const portions = customAllocations ?? distributeQty(r.qty, count);
     for (let i = 0; i < count; i++) {
@@ -1212,7 +1229,7 @@ router.post(
         }
       }
 
-      const grnNo = await nextDocumentNumber(tx, 'GRN', when);
+      const grnNo = await nextDocumentNumber(tx, 'GRN', when, { typeId: body.grnTypeId });
       const status: GrnStatus = body.post ? 'POSTED' : 'DRAFT';
 
       // Saved as a draft first; posting it is postGrn's job, the same step as
