@@ -201,7 +201,9 @@ describe('GSTIN format rules', () => {
 /* ── 2. Provider layer ──────────────────────────────────────────────────────── */
 
 describe('the provider layer', () => {
-  const fake = (lookup: GstinProvider['lookup']): GstinProvider => ({ code: 'FAKE', name: 'Fake provider', automated: true, lookup });
+  const fake = (lookup: GstinProvider['lookup']): GstinProvider => ({
+    code: 'FAKE', name: 'Fake provider', automated: true, readiness: () => ({ ready: true, missing: [] }), lookup,
+  });
 
   it('uses the official portal (manual only) unless a built-in connector is configured', async () => {
     expect(configuredProvider().provider.code).toBe('OFFICIAL_PORTAL');
@@ -505,7 +507,7 @@ describe('GET /gstin/export', () => {
     expect(res.headers['content-type']).toContain('openxmlformats');
     const wb = new ExcelJS.Workbook();
     await wb.xlsx.load(res.body as Buffer);
-    expect(wb.worksheets.map((w) => w.name)).toEqual(['Taxpayer Register', 'Additional Business Places', 'About this export']);
+    expect(wb.worksheets.map((w) => w.name)).toEqual(['Taxpayer Register', 'Additional Business Places', 'Goods and Services', 'About this export']);
     const reg = wb.getWorksheet('Taxpayer Register')!;
     const headers = (reg.getRow(1).values as unknown[]).slice(1);
     const gstins: string[] = [];

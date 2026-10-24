@@ -156,9 +156,11 @@ export type GstinStatus = (typeof GSTIN_STATUSES)[number];
 /** Yes / No as the portal states it, or not stated: never read a missing answer as No. */
 export const YES_NO_UNKNOWN = ['YES', 'NO', 'NOT_AVAILABLE'] as const;
 
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
 /**
- * A calendar date as YYYY-MM-DD from YYYY-MM-DD or the portal's DD/MM/YYYY (or DD-MM-YYYY).
- * Returns null for blank input and undefined for something that is not a real date.
+ * A calendar date as YYYY-MM-DD from YYYY-MM-DD, the portal's DD/MM/YYYY (or DD-MM-YYYY), or
+ * DD/Mon/YYYY. Returns null for blank input and undefined for something that is not a real date.
  */
 export function toIsoDate(input: unknown): string | null | undefined {
   const s = String(input ?? '').trim();
@@ -166,7 +168,12 @@ export function toIsoDate(input: unknown): string | null | undefined {
   let y: number; let m: number; let d: number;
   let match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
   if (match) { y = Number(match[1]); m = Number(match[2]); d = Number(match[3]); }
-  else {
+  else if ((match = /^(\d{1,2})[/-]([A-Za-z]{3})[/-](\d{4})$/.exec(s))) {
+    // DD/Mon/YYYY, as ClearTax documents its lastUpdated ("21/Sep/2020").
+    m = MONTHS.indexOf(match[2]!.toLowerCase()) + 1;
+    if (m === 0) return undefined;
+    d = Number(match[1]); y = Number(match[3]);
+  } else {
     match = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(s);
     if (!match) return undefined;
     d = Number(match[1]); m = Number(match[2]); y = Number(match[3]);

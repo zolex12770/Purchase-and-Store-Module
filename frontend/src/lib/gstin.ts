@@ -1,10 +1,11 @@
 /**
  * GSTIN / UIN rules for the GSTIN Lookup screen: the same format check as the server
- * (backend/src/modules/gstin/gstin.ts) so a mistyped number is caught before it is sent,
- * and the reading of details copied from the GST portal.
+ * (backend/src/modules/gstin/gstin.ts) so a mistyped number is caught before it is sent, the
+ * shape of a provider's answer (automatic lookup), and the reading of details copied from the
+ * GST portal (the manual fallback).
  *
- * A format check is not a registration check: only the GST portal can say whether a GSTIN is
- * registered and active.
+ * A format check is not a registration check: only the GST system (through a configured
+ * provider, or the portal read by a person) can say whether a GSTIN is registered and active.
  */
 
 const CHARSET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -74,16 +75,93 @@ export function statusTone(status: string): 'success' | 'danger' | 'warning' | '
 export interface GstinAddress {
   fullAddress?: string; building?: string; floor?: string; street?: string; locality?: string;
   city?: string; district?: string; state?: string; pincode?: string;
+  landmark?: string; latitude?: string; longitude?: string;
+  /** Nature of business at this place, as the source wrote it. */
+  nature?: string;
 }
 export const ADDRESS_PARTS: { key: keyof GstinAddress; label: string }[] = [
   { key: 'building', label: 'Building / Premises' }, { key: 'floor', label: 'Floor' },
   { key: 'street', label: 'Street / Road' }, { key: 'locality', label: 'Locality' },
+  { key: 'landmark', label: 'Landmark' },
   { key: 'city', label: 'City / Village' }, { key: 'district', label: 'District' },
   { key: 'state', label: 'State' }, { key: 'pincode', label: 'PIN Code' },
+  { key: 'nature', label: 'Nature of business at this place' },
 ];
 export function formatAddress(a?: GstinAddress | null): string {
   if (!a) return '';
-  return a.fullAddress || [a.building, a.floor, a.street, a.locality, a.city, a.district, a.state, a.pincode].filter(Boolean).join(', ');
+  return a.fullAddress || [a.building, a.floor, a.street, a.locality, a.landmark, a.city, a.district, a.state, a.pincode].filter(Boolean).join(', ');
+}
+
+/* ── Automatic lookup (a provider's answer) ─────────────────────────────────── */
+
+/** Shown for a field the source did not return; never a guessed value. */
+export const NOT_PROVIDED = 'Not provided by source';
+
+export interface Jurisdiction {
+  state?: string; division?: string; range?: string; unitGhatak?: string;
+  authority?: string; zone?: string; commissionerate?: string;
+  /** The jurisdiction exactly as the source returned it, and its code. */
+  text?: string; code?: string;
+}
+export interface GoodsOrService { hsn: string; description: string }
+
+/** What a provider returned (only the fields it returned are present). */
+export interface FetchedDetails {
+  legalName?: string; tradeName?: string; registrationDate?: string | null; constitutionOfBusiness?: string;
+  status?: string; statusText?: string; taxpayerType?: string; cancellationDate?: string | null;
+  aadhaarAuthenticated?: 'YES' | 'NO'; ekycVerified?: 'YES' | 'NO'; coreBusinessActivity?: string;
+  natureOfBusiness?: string[]; goodsAndServices?: GoodsOrService[]; additionalTradeNames?: string[];
+  stateJurisdiction?: Jurisdiction; centralJurisdiction?: Jurisdiction;
+  principalAddress?: GstinAddress; additionalAddresses?: GstinAddress[];
+  loaLopFrom?: string | null; loaLopTo?: string | null;
+  einvoiceStatus?: 'YES' | 'NO'; filingFrequency?: string; gstLastUpdated?: string | null;
+}
+export type FetchedKey = keyof FetchedDetails;
+
+export type LookupErrorCode =
+  | 'TIMEOUT' | 'RATE_LIMITED' | 'SOURCE_UNAVAILABLE' | 'INCOMPLETE_RESPONSE'
+  | 'AUTH_FAILED' | 'MISMATCHED_RESPONSE' | 'INVALID_REQUEST';
+
+export type LookupOutcome =
+  | {
+    kind: 'FOUND'; details: FetchedDetails; provided: FetchedKey[]; missingFields: string[]; notes: string[];
+    fetchedAt: string; reference: string | null; testData: boolean; lookupId: string; expiresAt: string;
+  }
+  | { kind: 'NOT_FOUND'; message: string }
+  | { kind: 'MANUAL_ONLY'; message: string }
+  | { kind: 'ERROR'; code: LookupErrorCode; message: string };
+
+/** A heading for each failure; the server's message says what happened and what to do. */
+export const LOOKUP_ERROR_TITLES: Record<LookupErrorCode, string> = {
+  TIMEOUT: 'The source did not answer in time',
+  RATE_LIMITED: 'Too many lookups right now',
+  SOURCE_UNAVAILABLE: 'The source is not available',
+  INCOMPLETE_RESPONSE: 'The source gave an incomplete answer',
+  AUTH_FAILED: 'The source refused this server\'s credentials',
+  MISMATCHED_RESPONSE: 'The source answered about a different GSTIN',
+  INVALID_REQUEST: 'The source refused the request',
+};
+
+/** "8536 - Electrical switches" lines from HSN/SAC rows, and back (the server reads the same form). */
+export function goodsLines(rows: GoodsOrService[]): string {
+  return rows.map((g) => [g.hsn, g.description].filter(Boolean).join(' - ')).join('\n');
+}
+
+/**
+ * The form after a fetch: the saved record's values (if any), with every field the source
+ * returned laid over them. A field the source did not return keeps the saved value; one it
+ * returned empty (no cancellation date, no additional place) is empty.
+ */
+export function overlayFetched<T extends object>(base: T, details: FetchedDetails, provided: FetchedKey[]): T {
+  const from = base as Record<string, unknown>;
+  const out: Record<string, unknown> = { ...from };
+  for (const k of provided) {
+    if (k === 'statusText') continue;
+    const v = details[k];
+    if (k === 'stateJurisdiction' || k === 'centralJurisdiction') out[k] = { ...(from[k] as object), ...(v as object) };
+    else out[k] = v;
+  }
+  return out as T;
 }
 
 /** DD/MM/YYYY (the portal) or YYYY-MM-DD as YYYY-MM-DD; '' when blank or not a real date. */

@@ -2,9 +2,11 @@
  * GSTIN Lookup & Taxpayer Register.
  *
  *   GET  /gstin/lookup/:gstin   format check (gstin.ts), the configured provider's answer
- *                               (provider.ts: today the official portal, checked by a person)
- *                               and the record already saved for that GSTIN
- *   POST /gstin/records         save or update the record of one GSTIN (one row per GSTIN)
+ *                               (provider.ts: ClearTax or Sandbox fetch the details; without one,
+ *                               the official portal checked by a person) and the record already
+ *                               saved for that GSTIN, kept apart from the live answer
+ *   POST /gstin/records         save or update the record of one GSTIN (one row per GSTIN); with
+ *                               lookupId, the fetched details and where they came from
  *   GET  /gstin/records         the register: search, state / status filters, pages
  *   GET  /gstin/records/:id     one saved record
  *   GET  /gstin/export          the register (or its filtered part) as .xlsx or .csv
@@ -26,7 +28,8 @@ import { auditIn, audit, actorFrom } from '../../core/audit.js';
 import {
   validateGstin, parseGstinStructure, toIsoDate, GSTIN_STATUSES, YES_NO_UNKNOWN, GST_STATE_CODES,
 } from './gstin.js';
-import { configuredProvider, runLookup, OFFICIAL_PORTAL_URL } from './provider.js';
+import { configuredProvider, runLookup, OFFICIAL_PORTAL_URL, type DetailKey, type GoodsOrService } from './provider.js';
+import { rememberLookup, recallLookup, type StoredLookup } from './lookup-store.js';
 import { toDateOnly } from '../../domain/numbering.js';
 
 // Kept for the module's earlier importers (tests, the frontend's copy of the rules).
@@ -56,7 +59,37 @@ const address = z.object({
   city: text(120), district: text(120), state: text(120),
   pincode: z.string().trim().optional().nullable().transform((v) => v ?? '')
     .refine((v) => v === '' || /^[1-9][0-9]{5}$/.test(v), 'A PIN code has 6 digits.'),
+  landmark: text(200), latitude: text(30), longitude: text(30), nature: text(300),
 }).partial().default({});
+const jurisdictionParts = { text: text(300), code: text(40) };
+
+/** "8536 - Electrical switches" (as typed), { hsn, description }, or a plain description. */
+function goodsRow(v: string | { hsn?: string | null; description?: string | null }): GoodsOrService | null {
+  if (typeof v !== 'string') {
+    const row = { hsn: (v.hsn ?? '').trim(), description: (v.description ?? '').trim() };
+    return row.hsn || row.description ? row : null;
+  }
+  const s = v.trim();
+  if (!s) return null;
+  const m = /^(\d{2,8})(?:\s*[-–—:|]\s*(.*))?$/.exec(s);
+  return m ? { hsn: m[1]!, description: (m[2] ?? '').trim() } : { hsn: '', description: s };
+}
+const goodsList = z.array(z.union([
+  z.string().max(400),
+  z.object({ hsn: z.string().max(8).optional().nullable(), description: z.string().max(400).optional().nullable() }),
+])).max(200).optional().default([]).transform((rows, ctx) => {
+  const out: GoodsOrService[] = [];
+  for (const r of rows) {
+    const row = goodsRow(r);
+    if (!row) continue;
+    if (row.hsn && !/^\d{2,8}$/.test(row.hsn)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: `HSN/SAC "${row.hsn}" is not a code of 2 to 8 digits.` });
+      return z.NEVER;
+    }
+    if (!out.some((o) => o.hsn === row.hsn && o.description === row.description)) out.push(row);
+  }
+  return out;
+});
 
 const saveRecordSchema = z.object({
   gstin: z.string().transform((v, ctx) => {
@@ -78,20 +111,26 @@ const saveRecordSchema = z.object({
   cancellationDate: dateField,
   aadhaarAuthenticated: yesNo,
   ekycVerified: yesNo,
+  coreBusinessActivity: text(300),
   natureOfBusiness: list,
-  goodsAndServices: list,
+  goodsAndServices: goodsList,
   additionalTradeNames: list,
-  stateJurisdiction: z.object({ state: text(120), division: text(120), range: text(120), unitGhatak: text(120) }).partial().default({}),
+  stateJurisdiction: z.object({ state: text(120), division: text(120), range: text(120), unitGhatak: text(120), ...jurisdictionParts }).partial().default({}),
   centralJurisdiction: z.object({
-    authority: text(120), zone: text(120), commissionerate: text(120), division: text(120), range: text(120),
+    authority: text(120), zone: text(120), commissionerate: text(120), division: text(120), range: text(120), ...jurisdictionParts,
   }).partial().default({}),
   principalAddress: address,
   additionalAddresses: z.array(address).max(200).optional().default([]),
   loaLopFrom: dateField,
   loaLopTo: dateField,
+  einvoiceStatus: yesNo,
+  filingFrequency: text(40),
+  gstLastUpdated: dateField,
   // A person saves what they read on the portal (OFFICIAL_PORTAL) or on a document such as the
-  // supplier's registration certificate (MANUAL_ENTRY). Automated providers set their own code.
+  // supplier's registration certificate (MANUAL_ENTRY). A save of fetched details names the fetch
+  // (lookupId) instead, and the provider, fetch time and record are taken from the server's copy.
   sourceProvider: z.enum(['OFFICIAL_PORTAL', 'MANUAL_ENTRY']).optional().default('OFFICIAL_PORTAL'),
+  lookupId: z.string().uuid('This fetched result is not one this server issued; search again.').optional(),
   /** true from the edit form, which holds every field: blanks then clear the saved value. */
   replace: z.boolean().optional().default(false),
   /** The record's updatedAt when the edit form was opened; a later change refuses the save. */
@@ -152,8 +191,11 @@ export function formatRecordRow(r: Json) {
     cancellationDate: day(r.cancellation_date),
     aadhaarAuthenticated: String(r.aadhaar_authenticated ?? 'NOT_AVAILABLE'),
     ekycVerified: String(r.ekyc_verified ?? 'NOT_AVAILABLE'),
+    coreBusinessActivity: String(r.core_business_activity ?? ''),
     natureOfBusiness: parse<string[]>(r.nature_of_business, []),
-    goodsAndServices: parse<string[]>(r.goods_and_services, []),
+    // Rows saved before HSN/SAC codes were kept separately are plain descriptions.
+    goodsAndServices: parse<(string | GoodsOrService)[]>(r.goods_and_services, [])
+      .map((g) => (typeof g === 'string' ? { hsn: '', description: g } : { hsn: g.hsn ?? '', description: g.description ?? '' })),
     additionalTradeNames: parse<string[]>(r.additional_trade_names, []),
     stateJurisdiction: parse<Record<string, string>>(r.state_jurisdiction, {}),
     centralJurisdiction: parse<Record<string, string>>(r.central_jurisdiction, {}),
@@ -161,7 +203,11 @@ export function formatRecordRow(r: Json) {
     additionalAddresses: parse<Record<string, string>[]>(r.additional_addresses, []),
     loaLopFrom: day(r.loa_lop_from),
     loaLopTo: day(r.loa_lop_to),
+    einvoiceStatus: String(r.einvoice_status ?? 'NOT_AVAILABLE'),
+    filingFrequency: String(r.filing_frequency ?? ''),
+    gstLastUpdated: day(r.gst_last_updated),
     sourceProvider: String(r.source_provider ?? ''),
+    sourceReference: (r.source_reference as string | null) ?? null,
     lookupTimestamp: instant(r.lookup_timestamp),
     createdAt: instant(r.created_at),
     createdByName: (r.created_by_name as string | null) ?? null,
@@ -172,9 +218,9 @@ export function formatRecordRow(r: Json) {
 type RecordView = ReturnType<typeof formatRecordRow>;
 
 /** The fields a save writes, in the record's own (camelCase) shape. */
-type Fields = Omit<RecordView, 'id' | 'gstin' | 'kind' | 'gstinState' | 'lookupTimestamp' | 'createdAt' | 'createdByName' | 'updatedAt' | 'updatedByName'>;
+type Fields = Omit<RecordView, 'id' | 'gstin' | 'kind' | 'gstinState' | 'sourceReference' | 'lookupTimestamp' | 'createdAt' | 'createdByName' | 'updatedAt' | 'updatedByName'>;
 
-function fieldsFromBody(b: SaveBody): Fields {
+function fieldsFromBody(b: SaveBody, sourceProvider: string): Fields {
   const clean = (o: Record<string, string | undefined>) =>
     Object.fromEntries(Object.entries(o).map(([k, v]) => [k, (v ?? '').trim()]).filter(([, v]) => v !== '')) as Record<string, string>;
   return {
@@ -187,6 +233,7 @@ function fieldsFromBody(b: SaveBody): Fields {
     cancellationDate: b.cancellationDate ?? null,
     aadhaarAuthenticated: b.aadhaarAuthenticated,
     ekycVerified: b.ekycVerified,
+    coreBusinessActivity: b.coreBusinessActivity,
     natureOfBusiness: b.natureOfBusiness,
     goodsAndServices: b.goodsAndServices,
     additionalTradeNames: b.additionalTradeNames,
@@ -196,8 +243,38 @@ function fieldsFromBody(b: SaveBody): Fields {
     additionalAddresses: b.additionalAddresses.map(clean).filter((a) => Object.keys(a).length > 0),
     loaLopFrom: b.loaLopFrom ?? null,
     loaLopTo: b.loaLopTo ?? null,
-    sourceProvider: b.sourceProvider,
+    einvoiceStatus: b.einvoiceStatus,
+    filingFrequency: b.filingFrequency,
+    gstLastUpdated: b.gstLastUpdated ?? null,
+    sourceProvider,
   };
+}
+
+/** The register's fields that a provider's answer covers (statusText is shown, not stored). */
+const FIELD_OF_DETAIL: Partial<Record<DetailKey, keyof Fields>> = {
+  legalName: 'legalName', tradeName: 'tradeName', registrationDate: 'registrationDate',
+  constitutionOfBusiness: 'constitutionOfBusiness', status: 'status', taxpayerType: 'taxpayerType',
+  cancellationDate: 'cancellationDate', aadhaarAuthenticated: 'aadhaarAuthenticated', ekycVerified: 'ekycVerified',
+  coreBusinessActivity: 'coreBusinessActivity', natureOfBusiness: 'natureOfBusiness', goodsAndServices: 'goodsAndServices',
+  additionalTradeNames: 'additionalTradeNames', stateJurisdiction: 'stateJurisdiction', centralJurisdiction: 'centralJurisdiction',
+  principalAddress: 'principalAddress', additionalAddresses: 'additionalAddresses', loaLopFrom: 'loaLopFrom', loaLopTo: 'loaLopTo',
+  einvoiceStatus: 'einvoiceStatus', filingFrequency: 'filingFrequency', gstLastUpdated: 'gstLastUpdated',
+};
+
+/** The fields where what was saved differs from what the provider returned (edited after the fetch). */
+function editedAfterFetch(incoming: Fields, fetch: StoredLookup): string[] {
+  const norm = (v: unknown) => stable(v);
+  return fetch.provided.flatMap((k) => {
+    const f = FIELD_OF_DETAIL[k];
+    if (!f) return [];
+    const fetched = (fetch.details as Record<string, unknown>)[k];
+    const sent = (incoming as Record<string, unknown>)[f];
+    if (f === 'stateJurisdiction' || f === 'centralJurisdiction' || f === 'principalAddress') {
+      const a = fetched as Record<string, string>; const b = sent as Record<string, string>;
+      return Object.keys(a).some((p) => (a[p] ?? '') !== (b[p] ?? '')) ? [f] : [];
+    }
+    return norm(fetched) === norm(sent) ? [] : [f];
+  });
 }
 
 const isBlank = (v: unknown) =>
@@ -208,27 +285,42 @@ const isBlank = (v: unknown) =>
 /**
  * The defined update rule.
  *  - replace (the edit form, which shows every saved field): what was submitted is the record.
- *  - merge (anything else, e.g. a partial provider answer or a quick re-save): a submitted
- *    value replaces the saved one; a blank, an empty list or NOT_AVAILABLE never erases a saved
- *    value; jurisdiction and address parts merge key by key.
+ *  - merge (anything else, e.g. a provider's answer or a quick re-save): a submitted value
+ *    replaces the saved one; a blank, an empty list or NOT_AVAILABLE never erases a saved value;
+ *    jurisdiction and address parts merge key by key. A field the provider RETURNED (`returned`)
+ *    is the GST system's current value even when empty (no cancellation date, no additional
+ *    place), so it replaces the saved one; a field it did not return keeps the saved value.
  * Legal name, status and source are always the submitted ones.
  */
-function mergeFields(saved: Fields, incoming: Fields, replace: boolean): Fields {
+function mergeFields(saved: Fields, incoming: Fields, replace: boolean, returned: ReadonlySet<keyof Fields> = new Set()): Fields {
   if (replace) return incoming;
   const out = { ...saved } as Record<string, unknown>;
   for (const [k, v] of Object.entries(incoming)) {
     const old = (saved as Record<string, unknown>)[k];
-    if (['stateJurisdiction', 'centralJurisdiction', 'principalAddress'].includes(k)) {
+    if (k === 'principalAddress' && returned.has(k)) {
+      // A returned address is one whole address: a part kept from an older one (a typed full
+      // address above all) would describe a different place.
+      out[k] = v;
+    } else if (['stateJurisdiction', 'centralJurisdiction', 'principalAddress'].includes(k)) {
       out[k] = { ...(old as object), ...(v as object) };
-    } else if (!isBlank(v)) {
+    } else if (!isBlank(v) || returned.has(k as keyof Fields)) {
       out[k] = v;
     }
   }
   return out as Fields;
 }
 
+/** JSON with object keys sorted: JSONB stores keys in its own order, so a read-back object compares equal. */
+function stable(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stable).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${stable((v as Record<string, unknown>)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v ?? null);
+}
+
 function changedKeys(a: Fields, b: Fields): string[] {
-  return (Object.keys(b) as (keyof Fields)[]).filter((k) => JSON.stringify(a[k] ?? null) !== JSON.stringify(b[k] ?? null));
+  return (Object.keys(b) as (keyof Fields)[]).filter((k) => stable(a[k]) !== stable(b[k]));
 }
 
 /* ── Routes ─────────────────────────────────────────────────────────────────── */
@@ -244,12 +336,25 @@ router.get(
     const saved = await queryOne<Json>(`SELECT ${RECORD_COLUMNS} ${RECORD_FROM} WHERE r.gstin = $1`, [check.gstin]);
     const { provider, note } = configuredProvider();
     // A lookup only reads: whatever the provider answers, nothing saved is changed here.
-    const outcome = await runLookup(provider, check.gstin);
+    const result = await runLookup(provider, check.gstin);
+    // A found answer is kept on the server (lookup-store.ts) so that a save can say where its
+    // details came from; the browser gets its id, the details and the fetch time, not the raw record.
+    let outcome: Record<string, unknown> = result;
+    if (result.kind === 'FOUND') {
+      const kept = rememberLookup({
+        gstin: check.gstin, providerCode: provider.code, providerName: provider.name, fetchedAt: result.fetchedAt,
+        reference: result.reference, details: result.details, provided: result.provided, raw: result.raw, testData: result.testData,
+      });
+      const { raw: _raw, ...shown } = result;
+      outcome = { ...shown, lookupId: kept.id, expiresAt: new Date(kept.expiresAt).toISOString() };
+    }
 
     sendOk(res, {
       gstin: check.gstin,
       formatValid: true,
-      formatNote: 'The number is well formed and its check character matches. This does not show that it is registered or active: check that on the GST portal.',
+      formatNote: provider.automated
+        ? 'The number is well formed and its check character matches.'
+        : 'The number is well formed and its check character matches. This does not show that it is registered or active: check that on the GST portal.',
       structure: structure.valid ? {
         kind: structure.kind,
         stateCode: structure.stateCode,
@@ -263,7 +368,9 @@ router.get(
       officialPortal: {
         searchUrl: OFFICIAL_PORTAL_URL,
         portalName: 'Official GST Portal (Search Taxpayer)',
-        instructions: 'Open the official GST portal, type this GSTIN and the CAPTCHA, and read the details there. Then choose "Save Record" and enter what the portal shows.',
+        instructions: provider.automated
+          ? 'To double-check, or for fields the source does not provide, open the official GST portal, type this GSTIN and the CAPTCHA there.'
+          : 'Open the official GST portal, type this GSTIN and the CAPTCHA, and read the details there. Then choose "Save Record" and enter what the portal shows.',
       },
       savedRecord: saved ? formatRecordRow(saved) : null,
       sourceConfig: { configuredProvider: provider.code, automatedLookupAvailable: provider.automated },
@@ -278,7 +385,23 @@ router.post(
   asyncHandler(async (req, res) => {
     const body = req.body as SaveBody;
     const perms = req.user!.permissions;
-    const incoming = fieldsFromBody(body);
+    // Details fetched from a provider: where they came from is the server's own copy of the fetch.
+    let fetched: StoredLookup | null = null;
+    if (body.lookupId) {
+      fetched = recallLookup(body.lookupId);
+      if (!fetched) {
+        throw ConflictError('The fetched details are no longer held (they are kept for 30 minutes, and not across a server restart). Search the GSTIN again, then save.');
+      }
+      if (fetched.gstin !== body.gstin) {
+        throw ValidationError(`The fetched details are for ${fetched.gstin}, not ${body.gstin}. Search ${body.gstin}, then save.`, [{ field: 'gstin', message: 'Not the GSTIN that was fetched.' }]);
+      }
+      if (fetched.testData) {
+        throw ValidationError(`These details came from ${fetched.providerName}'s test environment (sample data), so they cannot be saved as a taxpayer record.`);
+      }
+    }
+    const incoming = fieldsFromBody(body, fetched ? fetched.providerCode : body.sourceProvider);
+    const returned = new Set((fetched?.provided ?? []).map((k) => FIELD_OF_DETAIL[k]).filter((f): f is keyof Fields => Boolean(f)));
+    const edited = fetched ? editedAfterFetch(incoming, fetched) : [];
 
     const result = await withTransaction(async (tx) => {
       const existing = await txQueryOne<Json>(tx, `SELECT ${RECORD_COLUMNS} ${RECORD_FROM} WHERE r.gstin = $1 FOR UPDATE OF r`, [body.gstin]);
@@ -292,7 +415,7 @@ router.post(
       if (before && body.expectedUpdatedAt && before.updatedAt !== new Date(body.expectedUpdatedAt).toISOString()) {
         throw ConflictError(`${body.gstin} was changed by ${before.updatedByName ?? 'someone else'} after you opened it. Reload it and make your change again.`, { updatedAt: before.updatedAt });
       }
-      const next = before ? mergeFields(before, incoming, body.replace) : incoming;
+      const next = before ? mergeFields(before, incoming, body.replace, returned) : incoming;
       const changed = before ? changedKeys(before, next) : Object.keys(next);
 
       const params = [
@@ -302,6 +425,9 @@ router.post(
         JSON.stringify(next.stateJurisdiction), JSON.stringify(next.centralJurisdiction),
         JSON.stringify(next.principalAddress), JSON.stringify(next.additionalAddresses),
         next.loaLopFrom, next.loaLopTo, next.sourceProvider, req.user!.id,
+        next.coreBusinessActivity || null, next.einvoiceStatus, next.filingFrequency || null, next.gstLastUpdated,
+        // $26..$29: the fetch (or none): its time, its record, its request id
+        fetched ? fetched.fetchedAt : null, fetched ? JSON.stringify(fetched.raw) : null, fetched?.reference ?? null, Boolean(fetched),
       ];
       let row: Json | null;
       if (!existing) {
@@ -311,30 +437,41 @@ router.post(
              status, taxpayer_type, cancellation_date, aadhaar_authenticated, ekyc_verified,
              nature_of_business, goods_and_services, additional_trade_names,
              state_jurisdiction, central_jurisdiction, principal_address, additional_addresses,
-             loa_lop_from, loa_lop_to, source_provider, lookup_timestamp, created_by, updated_by)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, now(), $21, $21)
+             loa_lop_from, loa_lop_to, source_provider, created_by, updated_by,
+             core_business_activity, einvoice_status, filing_frequency, gst_last_updated,
+             lookup_timestamp, raw_response, source_reference)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, $21, $21,
+                   $22, $23, $24, $25, COALESCE($26::timestamptz, now()), $27::jsonb, CASE WHEN $29 THEN $28 ELSE NULL END)
            RETURNING id`, params);
       } else {
-        // Saving again is a fresh check on the portal: the check time moves even when nothing changed.
+        // Saving again is a fresh check: the check time moves even when nothing changed (to the
+        // fetch time for fetched details). A manual save keeps the last fetch's record and request id.
         row = await txQueryOne<Json>(tx,
           `UPDATE gstin_lookup_records SET
              legal_name = $2, trade_name = $3, registration_date = $4, constitution_of_business = $5,
              status = $6, taxpayer_type = $7, cancellation_date = $8, aadhaar_authenticated = $9, ekyc_verified = $10,
              nature_of_business = $11, goods_and_services = $12, additional_trade_names = $13,
              state_jurisdiction = $14, central_jurisdiction = $15, principal_address = $16, additional_addresses = $17,
-             loa_lop_from = $18, loa_lop_to = $19, source_provider = $20, lookup_timestamp = now(),
+             loa_lop_from = $18, loa_lop_to = $19, source_provider = $20,
+             core_business_activity = $22, einvoice_status = $23, filing_frequency = $24, gst_last_updated = $25,
+             lookup_timestamp = COALESCE($26::timestamptz, now()),
+             raw_response = CASE WHEN $29 THEN $27::jsonb ELSE raw_response END,
+             source_reference = CASE WHEN $29 THEN $28 ELSE source_reference END,
              updated_by = $21, updated_at = now()
            WHERE gstin = $1 RETURNING id`, params);
       }
       const id = Number(row!.id);
       const pick = (f: Fields | null) => (f ? Object.fromEntries(changed.map((k) => [k, (f as Record<string, unknown>)[k]])) : undefined);
+      const source = fetched
+        ? `fetched from ${fetched.providerName} at ${fetched.fetchedAt}${fetched.reference ? ` (request ${fetched.reference})` : ''}${edited.length ? `; edited before saving: ${edited.join(', ')}` : ''}`
+        : `source ${next.sourceProvider}`;
       await auditIn(tx, {
         actor: actorFrom(req), action: existing ? 'UPDATE' : 'CREATE', entity: 'gstin_record', entityId: id,
         entityLabel: `${body.gstin} ${next.legalName}`,
         before: pick(before), after: pick(next),
         message: existing
-          ? (changed.length ? `Updated ${changed.join(', ')} (${body.replace ? 'replace' : 'merge'}); source ${next.sourceProvider}.` : `Re-checked; no field changed; source ${next.sourceProvider}.`)
-          : `Saved; source ${next.sourceProvider}.`,
+          ? (changed.length ? `Updated ${changed.join(', ')} (${body.replace ? 'replace' : 'merge'}); ${source}.` : `Re-checked; no field changed; ${source}.`)
+          : `Saved; ${source}.`,
       });
       const saved = await txQueryOne<Json>(tx, `SELECT ${RECORD_COLUMNS} ${RECORD_FROM} WHERE r.id = $1`, [id]);
       return { created: !existing, changed, record: formatRecordRow(saved!) };
@@ -397,8 +534,13 @@ router.get(
 /* ── Export ─────────────────────────────────────────────────────────────────── */
 
 const YES_NO_WORDS: Record<string, string> = { YES: 'Yes', NO: 'No', NOT_AVAILABLE: 'Not available' };
+const SOURCE_WORDS: Record<string, string> = {
+  OFFICIAL_PORTAL: 'Official GST portal (checked by a person)', MANUAL_ENTRY: 'Entered from a document',
+  CLEARTAX: 'ClearTax GST API (automatic)', SANDBOX: 'Sandbox GST API (automatic)',
+};
 const joinAddress = (a: Record<string, string>) =>
-  a.fullAddress || [a.building, a.floor, a.street, a.locality, a.city, a.district, a.state, a.pincode].filter(Boolean).join(', ');
+  a.fullAddress || [a.building, a.floor, a.street, a.locality, a.landmark, a.city, a.district, a.state, a.pincode].filter(Boolean).join(', ');
+const goodsText = (g: GoodsOrService) => [g.hsn, g.description].filter(Boolean).join(' - ');
 
 interface Col { header: string; width: number; get: (r: RecordView) => string | number | null; date?: boolean }
 const COLUMNS: Col[] = [
@@ -415,31 +557,44 @@ const COLUMNS: Col[] = [
   { header: 'Cancellation Date', width: 16, get: (r) => r.cancellationDate, date: true },
   { header: 'Aadhaar Authenticated', width: 14, get: (r) => YES_NO_WORDS[r.aadhaarAuthenticated] ?? r.aadhaarAuthenticated },
   { header: 'e-KYC Verified', width: 14, get: (r) => YES_NO_WORDS[r.ekycVerified] ?? r.ekycVerified },
+  { header: 'Nature of Core Business Activity', width: 28, get: (r) => r.coreBusinessActivity },
   { header: 'Nature of Business Activities', width: 34, get: (r) => r.natureOfBusiness.join('; ') },
-  { header: 'Goods and Services', width: 30, get: (r) => r.goodsAndServices.join('; ') },
+  { header: 'Goods and Services (HSN/SAC - Description)', width: 36, get: (r) => r.goodsAndServices.map(goodsText).join('; ') },
+  { header: 'e-Invoice Enabled', width: 12, get: (r) => YES_NO_WORDS[r.einvoiceStatus] ?? r.einvoiceStatus },
+  { header: 'Return Filing Frequency', width: 14, get: (r) => r.filingFrequency },
+  { header: 'Registration Last Updated (GST system)', width: 16, get: (r) => r.gstLastUpdated, date: true },
   { header: 'Principal Place of Business', width: 48, get: (r) => joinAddress(r.principalAddress) },
   { header: 'Principal: Building / Premises', width: 22, get: (r) => r.principalAddress.building ?? '' },
   { header: 'Principal: Floor', width: 10, get: (r) => r.principalAddress.floor ?? '' },
   { header: 'Principal: Street / Road', width: 22, get: (r) => r.principalAddress.street ?? '' },
   { header: 'Principal: Locality', width: 18, get: (r) => r.principalAddress.locality ?? '' },
+  { header: 'Principal: Landmark', width: 18, get: (r) => r.principalAddress.landmark ?? '' },
   { header: 'Principal: City / Village', width: 18, get: (r) => r.principalAddress.city ?? '' },
   { header: 'Principal: District', width: 16, get: (r) => r.principalAddress.district ?? '' },
   { header: 'Principal: State', width: 16, get: (r) => r.principalAddress.state ?? '' },
   { header: 'Principal: PIN Code', width: 10, get: (r) => r.principalAddress.pincode ?? '' },
+  { header: 'Principal: Latitude', width: 11, get: (r) => r.principalAddress.latitude ?? '' },
+  { header: 'Principal: Longitude', width: 11, get: (r) => r.principalAddress.longitude ?? '' },
+  { header: 'Principal: Nature of Business at this Place', width: 30, get: (r) => r.principalAddress.nature ?? '' },
+  { header: 'State Jurisdiction (as returned)', width: 28, get: (r) => r.stateJurisdiction.text ?? '' },
+  { header: 'State Jurisdiction Code', width: 12, get: (r) => r.stateJurisdiction.code ?? '' },
   { header: 'State Jurisdiction: State', width: 16, get: (r) => r.stateJurisdiction.state ?? '' },
   { header: 'State Jurisdiction: Division', width: 18, get: (r) => r.stateJurisdiction.division ?? '' },
   { header: 'State Jurisdiction: Range', width: 16, get: (r) => r.stateJurisdiction.range ?? '' },
   { header: 'State Jurisdiction: Unit/Ghatak', width: 16, get: (r) => r.stateJurisdiction.unitGhatak ?? '' },
+  { header: 'Central Jurisdiction (as returned)', width: 28, get: (r) => r.centralJurisdiction.text ?? '' },
+  { header: 'Central Jurisdiction Code', width: 12, get: (r) => r.centralJurisdiction.code ?? '' },
   { header: 'Central Jurisdiction: State/Authority', width: 18, get: (r) => r.centralJurisdiction.authority ?? '' },
   { header: 'Central Jurisdiction: Zone', width: 16, get: (r) => r.centralJurisdiction.zone ?? '' },
   { header: 'Central Jurisdiction: Commissionerate', width: 20, get: (r) => r.centralJurisdiction.commissionerate ?? '' },
   { header: 'Central Jurisdiction: Division', width: 16, get: (r) => r.centralJurisdiction.division ?? '' },
   { header: 'Central Jurisdiction: Range', width: 16, get: (r) => r.centralJurisdiction.range ?? '' },
   { header: 'Additional Places of Business (count)', width: 12, get: (r) => r.additionalAddresses.length },
-  { header: 'Additional Places of Business', width: 60, get: (r) => r.additionalAddresses.map((a, i) => `${i + 1}) ${joinAddress(a)}`).join(' | ') },
+  { header: 'Additional Places of Business', width: 60, get: (r) => r.additionalAddresses.map((a, i) => `${i + 1}) ${joinAddress(a)}${a.nature ? ` [${a.nature}]` : ''}`).join(' | ') },
   { header: 'LoA/LoP Valid From', width: 14, get: (r) => r.loaLopFrom, date: true },
   { header: 'LoA/LoP Valid To', width: 14, get: (r) => r.loaLopTo, date: true },
-  { header: 'Source', width: 16, get: (r) => r.sourceProvider },
+  { header: 'Source', width: 24, get: (r) => SOURCE_WORDS[r.sourceProvider] ?? r.sourceProvider },
+  { header: 'Source Request Id', width: 20, get: (r) => r.sourceReference ?? '' },
   { header: 'Last Checked (IST)', width: 20, get: (r) => ist(r.lookupTimestamp) },
   { header: 'Saved By', width: 20, get: (r) => r.createdByName },
   { header: 'Saved On (IST)', width: 20, get: (r) => ist(r.createdAt) },
@@ -523,6 +678,8 @@ router.get(
       { header: 'Street / Road', key: 'street', width: 22 }, { header: 'Locality', key: 'locality', width: 18 },
       { header: 'City / Village', key: 'city', width: 18 }, { header: 'District', key: 'district', width: 16 },
       { header: 'State', key: 'state', width: 16 }, { header: 'PIN Code', key: 'pincode', width: 10 },
+      { header: 'Landmark', key: 'landmark', width: 18 }, { header: 'Latitude', key: 'lat', width: 11 },
+      { header: 'Longitude', key: 'lng', width: 11 }, { header: 'Nature of Business at this Place', key: 'nature', width: 30 },
     ];
     head(ws2);
     for (const r of records) {
@@ -530,8 +687,25 @@ router.get(
         gstin: r.gstin, legalName: guard(r.legalName), no: i + 1, full: guard(joinAddress(a)),
         building: guard(a.building ?? ''), floor: guard(a.floor ?? ''), street: guard(a.street ?? ''), locality: guard(a.locality ?? ''),
         city: guard(a.city ?? ''), district: guard(a.district ?? ''), state: guard(a.state ?? ''), pincode: a.pincode ?? '',
+        landmark: guard(a.landmark ?? ''), lat: a.latitude ?? '', lng: a.longitude ?? '', nature: guard(a.nature ?? ''),
       }));
     }
+
+    const wsGoods = wb.addWorksheet('Goods and Services');
+    wsGoods.columns = [
+      { header: 'GSTIN/UIN', key: 'gstin', width: 18 }, { header: 'Legal Name of Business', key: 'legalName', width: 30 },
+      { header: 'Row No.', key: 'no', width: 8 }, { header: 'HSN/SAC', key: 'hsn', width: 10 }, { header: 'Description', key: 'description', width: 60 },
+    ];
+    head(wsGoods);
+    let goodsRows = 0;
+    for (const r of records) {
+      r.goodsAndServices.forEach((g, i) => {
+        goodsRows += 1;
+        // The code as text, so a leading zero or an 8-digit code is kept exactly.
+        wsGoods.addRow({ gstin: r.gstin, legalName: guard(r.legalName), no: i + 1, hsn: g.hsn, description: guard(g.description) });
+      });
+    }
+    wsGoods.getColumn('hsn').numFmt = '@';
 
     const ws3 = wb.addWorksheet('About this export');
     ws3.columns = [{ header: 'Item', key: 'k', width: 26 }, { header: 'Value', key: 'v', width: 70 }];
@@ -540,9 +714,11 @@ router.get(
       { k: 'Filters', v: filters },
       { k: 'Records', v: records.length },
       { k: 'Additional places of business', v: places },
+      { k: 'Goods and services rows', v: goodsRows },
       { k: 'Generated (IST)', v: ist(new Date().toISOString()) },
       { k: 'Generated by', v: req.user?.employeeName ?? '' },
-      { k: 'Note', v: 'Details are as recorded in the register (source and last-checked time per record). A saved record is not a live check of the GST portal.' },
+      { k: 'Note', v: 'Details are as recorded in the register (source and last-checked time per record). A saved record is not a live check of the GST system.' },
+      { k: 'Source records', v: 'For a record saved from an automatic lookup, the source\'s original record is also kept in the register for audit; its fields are the columns of "Taxpayer Register".' },
     ]);
 
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

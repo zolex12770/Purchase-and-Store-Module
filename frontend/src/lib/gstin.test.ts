@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   gstinProblem, gstinCheckCharacter, normalizeGstin, readPortalDetails, toInputDate, formatAddress, statusTone,
+  overlayFetched, goodsLines, LOOKUP_ERROR_TITLES, NOT_PROVIDED,
 } from './gstin';
 
 describe('GSTIN format check on the screen', () => {
@@ -78,5 +79,38 @@ describe('helpers', () => {
     expect(statusTone('ACTIVE')).toBe('success');
     expect(statusTone('CANCELLED')).toBe('danger');
     expect(statusTone('PROVISIONAL')).toBe('neutral');
+  });
+});
+
+describe("a provider's answer on the screen", () => {
+  const saved = {
+    legalName: 'OLD NAME', status: 'CANCELLED', cancellationDate: '2024-01-31', coreBusinessActivity: 'Service Provider and Others',
+    goodsAndServices: [{ hsn: '8536', description: 'Electrical switches' }], aadhaarAuthenticated: 'YES',
+    stateJurisdiction: { state: 'Gujarat', division: 'Typed division' }, principalAddress: { fullAddress: 'Typed address' },
+  };
+
+  it('lays what the source returned over the saved record and keeps what it did not return', () => {
+    const merged = overlayFetched(saved, {
+      legalName: 'ZYDUS INFRASTRUCTURE PRIVATE LIMITED', status: 'ACTIVE', statusText: 'Active', cancellationDate: null,
+      stateJurisdiction: { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' }, principalAddress: { street: 'Sarkhej Bavla N H 8A', pincode: '382213' },
+    }, ['legalName', 'status', 'statusText', 'cancellationDate', 'stateJurisdiction', 'principalAddress']);
+    expect(merged).toEqual({
+      legalName: 'ZYDUS INFRASTRUCTURE PRIVATE LIMITED', status: 'ACTIVE',
+      cancellationDate: null,                                  // returned empty: cleared
+      coreBusinessActivity: 'Service Provider and Others',     // not returned: kept
+      goodsAndServices: [{ hsn: '8536', description: 'Electrical switches' }], aadhaarAuthenticated: 'YES',
+      stateJurisdiction: { state: 'Gujarat', division: 'Typed division', text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' },
+      principalAddress: { street: 'Sarkhej Bavla N H 8A', pincode: '382213' }, // one whole address
+    });
+    expect(merged).not.toHaveProperty('statusText');
+  });
+
+  it('writes HSN/SAC rows as lines the server reads back, and names every failure', () => {
+    expect(goodsLines([{ hsn: '8536', description: 'Electrical switches' }, { hsn: '', description: 'Repairs' }, { hsn: '9983', description: '' }]))
+      .toBe('8536 - Electrical switches\nRepairs\n9983');
+    for (const code of ['TIMEOUT', 'RATE_LIMITED', 'SOURCE_UNAVAILABLE', 'INCOMPLETE_RESPONSE', 'AUTH_FAILED', 'MISMATCHED_RESPONSE', 'INVALID_REQUEST'] as const) {
+      expect(LOOKUP_ERROR_TITLES[code]).toBeTruthy();
+    }
+    expect(NOT_PROVIDED).toBe('Not provided by source');
   });
 });
