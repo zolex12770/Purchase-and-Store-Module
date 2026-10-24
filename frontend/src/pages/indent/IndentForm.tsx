@@ -44,6 +44,7 @@ interface LineDraft {
   itemSpecification: string;
   departmentId: number | null;
   costCentreId: number | null;
+  remarks: string;
   /** Live Qty / Pending GRN Qty — read-only, fetched with the item profile. */
   live?: ItemProfile['live'];
 }
@@ -53,6 +54,7 @@ const newLine = (): LineDraft => ({
   itemId: null, itemCode: '', itemDescription: '', indentQty: '',
   uomId: null, uomCode: '', itemSpecification: '',
   departmentId: null, costCentreId: null,
+  remarks: '',
 });
 
 export default function IndentForm() {
@@ -154,6 +156,7 @@ export default function IndentForm() {
       itemSpecification: String(l.item_specification ?? ''),
       departmentId: l.department_id ? Number(l.department_id) : null,
       costCentreId: l.cost_centre_id ? Number(l.cost_centre_id) : null,
+      remarks: String(l.remarks ?? ''),
     }));
     setLines(loaded.length > 0 ? loaded : [newLine()]);
     loadedRecordIdRef.current = id ?? null;
@@ -253,6 +256,7 @@ export default function IndentForm() {
           itemSpecification: l.itemSpecification,
           departmentId: l.departmentId,
           costCentreId: l.costCentreId,
+          remarks: l.remarks ?? '',
         })),
       };
       return isEdit
@@ -419,6 +423,7 @@ export default function IndentForm() {
                     <th className="right" style={{ width: 100 }}>Indent Qty</th>
                     <th style={{ width: 90 }}>UOM</th>
                     <th style={{ minWidth: 180 }}>Item Specification</th>
+                    <th style={{ minWidth: 160 }}>Remark</th>
                     <th className="right" style={{ width: 90 }}>Live Qty</th>
                     <th className="right" style={{ width: 130 }}>Pending GRN Qty</th>
                   </tr>
@@ -466,6 +471,14 @@ export default function IndentForm() {
                       </td>
                       <td className="cell-wrap cell-muted" style={{ minWidth: 140, maxWidth: 240 }}>
                         {text(l.itemSpecification)}
+                      </td>
+                      <td>
+                        <Input
+                          className="input-sm"
+                          value={l.remarks}
+                          onChange={(e) => updateLine(l.uid, { remarks: e.target.value })}
+                          placeholder="Line remark"
+                        />
                       </td>
                       <td className="right num cell-muted">{l.live ? qty(l.live.liveStockQty) : '—'}</td>
                       <td className="right num cell-muted">{l.live ? qty(l.live.pendingGrnQty) : '—'}</td>

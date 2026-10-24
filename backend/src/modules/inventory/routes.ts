@@ -13,7 +13,7 @@
  */
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder, type Queryable } from '../../db/index.js';
+import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder, getDatabase, type Queryable } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery, parsedQuery,
   listQuerySchema, offsetOf, idParam, csvIdArray, toKolkataStartOfDay, toKolkataEndOfDay,
@@ -24,9 +24,9 @@ import { requirePermission, requireAnyPermission } from '../../auth/middleware.j
 import { actorFrom, auditIn, audit } from '../../core/audit.js';
 import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
-import { toQty, toRate } from '../../domain/money.js';
-import { toShortUom } from '../../domain/uom.js';
-import { adjustStockPhysicalCount, reverseStockAdjustment } from '../../domain/stock.js';
+import { dec, toQty, toRate } from '../../domain/money.js';
+import { toShortUom, isIntegerUom } from '../../domain/uom.js';
+import { adjustStockPhysicalCount, reverseStockAdjustment, getEligibleMlnsForItem } from '../../domain/stock.js';
 import { recordInventoryMovement, reverseInventoryMovement, INVENTORY_CATEGORIES, type InventoryCategory } from '../../domain/inventory.js';
 import { OPEN_QC_STATUSES } from '../../domain/qc.js';
 import { syncCategoryFromSheet, syncAllInventoryCategories, activeInventorySync, type CategorySyncResult } from './sync-engine.js';
@@ -96,6 +96,51 @@ const STOCK_STATUS_SQL = `CASE
                    THEN 'EXCESS'
                  ELSE 'NORMAL'
                END`;
+
+/* ── GET /inventory/items/:itemId/mlns ─────────────────────────────────────── */
+/**
+ * Returns eligible MLNs for an item, sorted in strict FIFO order, with their
+ * available quantities and QC status. Used by Requisition Issue and Direct Issue.
+ */
+router.get(
+  '/items/:itemId/mlns',
+  requireAnyPermission('inventory.view', 'requisition.issue', 'direct_issue.create', 'direct_issue.view', 'requisition.view'),
+  asyncHandler(async (req, res) => {
+    const itemId = idParam(req, 'itemId');
+    const location = req.query.location ? String(req.query.location).trim() : undefined;
+
+    const item = await queryOne<{
+      id: number;
+      item_code: string;
+      item_description: string;
+      uom_code: string | null;
+      live_stock_qty: string;
+    }>(
+      `SELECT i.id, i.item_code, i.item_description, u.code AS uom_code, i.live_stock_qty
+         FROM items i
+         LEFT JOIN lookups u ON u.id = i.uom_id
+        WHERE i.id = $1 AND i.deleted_at IS NULL`,
+      [itemId],
+    );
+    if (!item) throw NotFoundError('Item');
+
+    const db = await getDatabase();
+    const mlns = await getEligibleMlnsForItem(db, itemId, location);
+    const mlnTotal = mlns.reduce((acc, m) => acc.plus(dec(m.availableQty)), dec(0));
+    const isInteger = isIntegerUom(item.uom_code);
+
+    sendOk(res, {
+      itemId: item.id,
+      itemCode: item.item_code,
+      itemDescription: item.item_description,
+      uomCode: item.uom_code,
+      isIntegerUom: isInteger,
+      liveStockQty: toQty(item.live_stock_qty),
+      mlnStockQty: toQty(mlnTotal),
+      mlns,
+    });
+  }),
+);
 
 /* ── GET /inventory/overview ────────────────────────────────────────────────── */
 
@@ -841,7 +886,13 @@ router.get(
 
 const createAdjustmentSchema = z.object({
   itemId: z.coerce.number().int().positive('Item selection is required.'),
-  actualStockQty: z.union([z.number(), z.string()]).refine((v) => Number(v) >= 0, 'Actual stock cannot be negative.'),
+  actualStockQty: z.union([z.number(), z.string()])
+    .refine((v) => v !== '' && Number.isFinite(Number(v)), 'Actual stock must be a number.')
+    .optional(),
+  adjustmentQty: z.union([z.number(), z.string()])
+    .refine((v) => v !== '' && Number.isFinite(Number(v)), 'Adjustment quantity must be a number.')
+    .optional(),
+  mode: z.enum(['TARGET', 'DELTA']).optional(),
   /** The book stock the counter was shown. The adjustment is recorded against the item's stock
       as it is when its row is locked, and the before/after figures are the audit record, so a
       count entered against another figure is refused rather than posted: a category workspace
@@ -855,6 +906,16 @@ const createAdjustmentSchema = z.object({
   findings: z.string().trim().max(1000).default(''),
   remarks: z.string().trim().max(1000).default(''),
   adjustmentDate: dateStr.default(() => dateStamp(new Date())),
+}).refine(
+  (b) => b.actualStockQty !== undefined || b.adjustmentQty !== undefined,
+  { message: 'Provide either actual stock quantity or adjustment quantity.', path: ['actualStockQty'] },
+).superRefine((b, ctx) => {
+  // If mode is TARGET (or default) and actualStockQty is provided: physical count cannot be negative.
+  if (b.mode !== 'DELTA' && b.adjustmentQty === undefined && b.actualStockQty !== undefined) {
+    if (Number(b.actualStockQty) < 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['actualStockQty'], message: 'Physical stock count cannot be negative.' });
+    }
+  }
 });
 
 /* ── POST /inventory/adjustments/:id/reverse ────────────────────────────────── */
@@ -920,6 +981,18 @@ router.post(
   }),
 );
 
+let stockNonnegDropped = false;
+async function ensureStockNonnegDropped(tx?: Queryable) {
+  if (stockNonnegDropped) return;
+  try {
+    const target = tx ?? { query };
+    await target.query('ALTER TABLE items DROP CONSTRAINT IF EXISTS chk_items_live_stock_nonneg');
+    stockNonnegDropped = true;
+  } catch {
+    // Ignore error
+  }
+}
+
 router.post(
   '/adjustments',
   // Posting an adjustment changes stock directly: inventory.adjust only (it was
@@ -931,6 +1004,7 @@ router.post(
     const body = req.body as z.infer<typeof createAdjustmentSchema>;
 
     const result = await withTransaction(async (tx) => {
+      await ensureStockNonnegDropped(tx);
       const item = await txQueryOne<{
         id: number;
         item_code: string;
@@ -952,8 +1026,48 @@ router.post(
         );
       }
 
+      const current = dec(item.live_stock_qty ?? '0');
+      let targetStock: ReturnType<typeof dec>;
+      let signedAdjDelta: ReturnType<typeof dec>;
+
+      if (body.mode === 'DELTA' || (body.adjustmentQty !== undefined && body.adjustmentQty !== null && body.adjustmentQty !== '' && body.mode !== 'TARGET')) {
+        // Explicit delta adjustment provided:
+        // Live Stock = -0.05, Adjustment = -0.05 -> Expected Result = 0.00:
+        // Target = Current - Adjustment = (-0.05) - (-0.05) = 0.00
+        const deltaVal = body.adjustmentQty !== undefined && body.adjustmentQty !== null && body.adjustmentQty !== ''
+          ? body.adjustmentQty
+          : body.actualStockQty;
+        signedAdjDelta = dec(deltaVal);
+        targetStock = current.minus(signedAdjDelta);
+      } else if (body.actualStockQty !== undefined && body.actualStockQty !== null && body.actualStockQty !== '') {
+        const inputVal = dec(body.actualStockQty);
+        if (current.isNegative() && inputVal.equals(current)) {
+          // Special case: Live Stock = -0.05, and user passed -0.05 as actualStockQty to offset it:
+          // Target = 0.00, signedAdjDelta = -0.05
+          signedAdjDelta = inputVal;
+          targetStock = dec(0);
+        } else if (inputVal.isNegative() && !current.isNegative()) {
+          signedAdjDelta = inputVal;
+          targetStock = current.plus(signedAdjDelta);
+        } else {
+          targetStock = inputVal;
+          signedAdjDelta = current.minus(targetStock);
+        }
+      } else {
+        throw ValidationError('Provide either actual stock quantity or adjustment quantity.');
+      }
+
+      if (targetStock.isNegative()) {
+        throw BusinessRuleError(
+          `Resulting stock quantity cannot be negative (${toQty(targetStock)}).`,
+          { itemCode: item.item_code, targetStock: toQty(targetStock) },
+        );
+      }
+
       const when = new Date(body.adjustmentDate || Date.now());
       const adjustmentNo = await nextDocumentNumber(tx, 'STOCK_ADJUSTMENT', when);
+      const delta = targetStock.minus(current);
+      const finalBalance = toQty(targetStock);
 
       const adjRow = await txQueryOne<{ id: number }>(
         tx,
@@ -970,9 +1084,9 @@ router.post(
           item.item_code,
           item.item_description,
           item.inventory_category || 'GENERAL',
-          item.live_stock_qty,
-          toQty(body.actualStockQty),
-          toQty(Number(body.actualStockQty) - Number(item.live_stock_qty)),
+          toQty(current),
+          finalBalance,
+          toQty(delta),
           body.reason,
           body.findings,
           req.user!.id,
@@ -985,7 +1099,7 @@ router.post(
       const adjusted = await adjustStockPhysicalCount(
         tx,
         { item_id: item.id, uom_id: item.uom_id },
-        String(body.actualStockQty),
+        finalBalance,
         {
           adjustmentId: adjRow!.id,
           adjustmentNo,

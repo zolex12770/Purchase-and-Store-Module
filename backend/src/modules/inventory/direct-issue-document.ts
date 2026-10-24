@@ -29,6 +29,7 @@ export interface DirectIssueSlipData {
   issue_date: string | Date;
   issue_time: string;
   purpose: string;
+  destination_location?: string;
   remarks: string;
   recipient_name: string;
   recipient_employee_code: string;
@@ -125,6 +126,7 @@ ${cancelled ? `
       <div><strong>Issue Slip No:</strong> ${esc(d.issue_no)}</div>
       <div><strong>Date:</strong> ${fmtDay(d.issue_date)} ${esc(d.issue_time)}</div>
       <div><strong>Purpose:</strong> ${esc(d.purpose) || '-'}</div>
+      ${d.destination_location ? `<div><strong>Destination Location:</strong> ${esc(d.destination_location)}</div>` : ''}
     </div>
     <div class="box">
       <div><strong>Recipient:</strong> ${esc(d.recipient_name)} (${esc(d.recipient_employee_code) || '-'})</div>

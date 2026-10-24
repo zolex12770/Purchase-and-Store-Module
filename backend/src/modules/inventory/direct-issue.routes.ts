@@ -20,7 +20,7 @@ import { actorFrom, auditIn } from '../../core/audit.js';
 import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
 import { toQty } from '../../domain/money.js';
-import { issueDirectStoreLine, reverseDirectStoreLine } from '../../domain/stock.js';
+import { issueDirectStoreLine, reverseDirectStoreLine, ensureMlnIssueColumns } from '../../domain/stock.js';
 import { loadCompanySettings } from '../../domain/company.js';
 import { sendPrintDocument } from '../../core/html.js';
 import { renderDirectIssueSlipHtml } from './direct-issue-document.js';
@@ -137,6 +137,10 @@ const createLineSchema = z.object({
   itemId: z.coerce.number().int().positive(),
   issueQty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Issue quantity must be greater than zero.'),
   remarks: z.string().trim().max(500).default(''),
+  mlnAllocations: z.array(z.object({
+    mlnNo: z.string().trim().min(1),
+    qty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Allocation quantity must be greater than zero.'),
+  })).optional(),
 });
 
 const createDirectIssueSchema = z.object({
@@ -145,6 +149,7 @@ const createDirectIssueSchema = z.object({
   costCentreId: z.coerce.number().int().positive().optional().nullable(),
   issueDate: dateStr.default(() => dateStamp(new Date())),
   purpose: z.string().trim().max(500).default('Store direct issue'),
+  destinationLocation: z.string().trim().max(200).default(''),
   remarks: z.string().trim().max(1000).default(''),
   lines: z.array(createLineSchema).min(1, 'Select at least one item to issue.'),
 });
@@ -162,6 +167,7 @@ router.post(
     const when = new Date();
 
     const result = await withTransaction(async (tx) => {
+      await ensureMlnIssueColumns(tx);
       // 1. Resolve recipient
       const recipient = await txQueryOne<{ id: number; employee_id: string; employee_name: string; department_id: number | null }>(
         tx,
@@ -193,13 +199,14 @@ router.post(
         tx,
         `INSERT INTO direct_issue_headers
            (issue_no, issue_date, issue_time, recipient_user_id, recipient_name, recipient_employee_code,
-            department_id, department_name, cost_centre_id, cost_centre_name, purpose, remarks,
+            department_id, department_name, cost_centre_id, cost_centre_name, purpose, destination_location, remarks,
             total_qty, item_count, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, $13, $14)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, $14, $15)
          RETURNING id`,
         [
           issueNo, issueDate, issueTime, recipient.id, recipient.employee_name, recipient.employee_id,
-          deptId, deptName, body.costCentreId ?? null, costCentreName, body.purpose, body.remarks,
+          deptId, deptName, body.costCentreId ?? null, costCentreName, body.purpose,
+          body.destinationLocation ?? '', body.remarks,
           body.lines.length, userId,
         ],
       );
@@ -227,21 +234,22 @@ router.post(
         totalQty += Number(qtyStr);
 
         // Deduct from stock exactly once
-        await issueDirectStoreLine(
+        const { resolvedAllocations } = await issueDirectStoreLine(
           tx,
           { item_id: item.id, uom_id: item.uom_id },
           qtyStr,
-          { directIssueId: header.id, issueNo, issueDate, userId },
+          { directIssueId: header.id, issueNo, issueDate, userId, mlnAllocations: l.mlnAllocations },
         );
 
         // Insert line record
         await tx.query(
           `INSERT INTO direct_issue_lines
-             (direct_issue_id, line_no, item_id, item_code, item_description, issue_qty, uom_id, uom_code, remarks)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+             (direct_issue_id, line_no, item_id, item_code, item_description, issue_qty, uom_id, uom_code, remarks, mln_allocations)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
           [
             header.id, idx + 1, item.id, item.item_code, item.item_description,
             qtyStr, item.uom_id, item.uom_code ?? '', l.remarks,
+            resolvedAllocations ? JSON.stringify(resolvedAllocations) : null,
           ],
         );
 
@@ -250,6 +258,7 @@ router.post(
           description: item.item_description,
           issueQty: qtyStr,
           uom: item.uom_code,
+          mlnAllocations: resolvedAllocations,
         });
       }
 
@@ -311,13 +320,31 @@ router.post(
       );
       if (!h) throw NotFoundError('Direct issue');
       if (h.status === 'CANCELLED') throw BusinessRuleError(`Direct issue ${h.issue_no} is already cancelled.`);
-      const lines = await txQuery<{ item_id: number; uom_id: number | null; issue_qty: string; item_code: string }>(
-        tx, 'SELECT item_id, uom_id, issue_qty, item_code FROM direct_issue_lines WHERE direct_issue_id = $1 ORDER BY line_no', [id],
+      const lines = await txQuery<{
+        item_id: number;
+        uom_id: number | null;
+        issue_qty: string;
+        item_code: string;
+        mln_allocations: any;
+      }>(
+        tx,
+        'SELECT item_id, uom_id, issue_qty, item_code, mln_allocations FROM direct_issue_lines WHERE direct_issue_id = $1 ORDER BY line_no',
+        [id],
       );
       const today = dateStamp(new Date());
       for (const l of lines) {
+        let allocs: any = l.mln_allocations;
+        if (typeof allocs === 'string') {
+          try { allocs = JSON.parse(allocs); } catch { allocs = undefined; }
+        }
         await reverseDirectStoreLine(tx, { item_id: l.item_id, uom_id: l.uom_id }, l.issue_qty,
-          { directIssueId: h.id, issueNo: h.issue_no, date: today, userId: req.user!.id });
+          {
+            directIssueId: h.id,
+            issueNo: h.issue_no,
+            date: today,
+            userId: req.user!.id,
+            mlnAllocations: Array.isArray(allocs) ? allocs : undefined,
+          });
       }
       await tx.query(
         `UPDATE direct_issue_headers SET status = 'CANCELLED', cancelled_at = now(), cancelled_by = $2,
@@ -366,7 +393,7 @@ router.get(
     const h = header as Record<string, string>;
     sendPrintDocument(res, renderDirectIssueSlipHtml({
       issue_no: h.issue_no, issue_date: header.issue_date as string | Date, issue_time: h.issue_time,
-      purpose: h.purpose, remarks: h.remarks,
+      purpose: h.purpose, destination_location: h.destination_location || '', remarks: h.remarks,
       recipient_name: h.recipient_name, recipient_employee_code: h.recipient_employee_code,
       department_name: h.department_name, cost_centre_name: h.cost_centre_name,
       total_qty: String(header.total_qty), created_by_name: (header.created_by_name as string | null) ?? null,

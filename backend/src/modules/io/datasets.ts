@@ -218,6 +218,7 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'ordered_qty', header: 'Ordered Qty', type: 'number', width: 13 },
       { key: 'pending_qty', header: 'Pending Qty', type: 'number', width: 13 },
       { key: 'item_specification', header: 'Item Specification', width: 40 },
+      { key: 'line_remarks', header: 'Line Remarks', width: 25 },
       { key: 'department_name', header: 'Department', width: 18 },
       { key: 'cost_centre_name', header: 'Cost Centre', width: 22 },
       { key: 'line_status', header: 'Line Status', width: 18 },
@@ -230,9 +231,10 @@ export const DATASETS: Record<string, DatasetDef> = {
       return {
         sql: `SELECT v.indent_no, v.indent_date, v.indent_status, v.line_no, v.item_code,
                      v.item_description, v.indent_qty, u.code AS uom_code, v.ordered_qty,
-                     v.pending_qty, v.item_specification, d.name AS department_name,
-                     cc.name AS cost_centre_name, v.line_status
+                     v.pending_qty, v.item_specification, COALESCE(pil.remarks, '') AS line_remarks,
+                     d.name AS department_name, cc.name AS cost_centre_name, v.line_status
                 FROM v_indent_line_balance v
+                LEFT JOIN purchase_indent_lines pil ON pil.id = v.indent_line_id
                 LEFT JOIN lookups u  ON u.id  = v.uom_id
                 LEFT JOIN lookups d  ON d.id  = v.department_id
                 LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
@@ -323,6 +325,7 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'received_qty', header: 'Received Qty', type: 'number', width: 13 },
       { key: 'pending_grn_qty', header: 'Pending GRN Qty', type: 'number', width: 16 },
       { key: 'item_specification', header: 'Item Specification', width: 40 },
+      { key: 'line_remarks', header: 'Line Remarks', width: 25 },
       { key: 'line_status', header: 'Line Status', width: 20 },
     ],
     schema: poListSchema.extend({ ids: csvIdArray }),
@@ -339,8 +342,10 @@ export const DATASETS: Record<string, DatasetDef> = {
                         FROM v_po_line_sources src WHERE src.po_line_id = v.po_line_id) AS source_indents,
                      v.line_no, v.item_code, v.item_description, v.po_qty, u.code AS uom_code,
                      v.rate, v.discount_pct, v.final_rate, v.amount, v.received_qty,
-                     v.open_pending_qty AS pending_grn_qty, v.item_specification, v.line_status
+                     v.open_pending_qty AS pending_grn_qty, v.item_specification,
+                     COALESCE(pol.remarks, '') AS line_remarks, v.line_status
                 FROM v_po_line_balance v
+                LEFT JOIN purchase_order_lines pol ON pol.id = v.po_line_id
                 JOIN suppliers s ON s.id = v.supplier_id
                 LEFT JOIN lookups pt ON pt.id = v.po_type_id
                 LEFT JOIN lookups u  ON u.id  = v.uom_id

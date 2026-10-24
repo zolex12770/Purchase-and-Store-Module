@@ -16,6 +16,8 @@ export interface PoDocumentLine {
   item_code: string;
   item_description: string;
   item_specification: string;
+  hsn_code?: string | null;
+  remarks?: string | null;
   po_qty: string;
   uom_code: string | null;
   rate: string;
@@ -99,6 +101,8 @@ export function renderPoDocumentHtml(d: PoDocumentData): string {
       <td class="l">
         <div class="item-desc">${esc(l.item_description)}</div>
         ${l.item_specification ? `<div class="item-spec">${esc(l.item_specification)}</div>` : ''}
+        ${l.hsn_code ? `<div class="item-hsn">HSN/SAC: ${esc(l.hsn_code)}</div>` : ''}
+        ${l.remarks ? `<div class="item-remarks"><strong>Note:</strong> ${esc(l.remarks)}</div>` : ''}
         ${l.sources.length > 0 ? `<div class="item-src">Source: ${l.sources.map((s) => `${esc(s.indent_no)} (${qty(s.consumed_qty)})`).join(', ')}</div>` : ''}
       </td>
       <td class="r">${qty(l.po_qty)}</td>
@@ -145,17 +149,19 @@ export function renderPoDocumentHtml(d: PoDocumentData): string {
 
   table.items { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
   table.items thead { display: table-header-group; }
+  table.items tr { page-break-inside: avoid; }
   table.items th {
     background: #1a3a6b; color: #fff; font-size: 8.6px; text-transform: uppercase; letter-spacing: 0.4px;
     padding: 6px 6px; text-align: left; border: 1px solid #1a3a6b;
   }
   table.items th.r, table.items td.r { text-align: right; }
   table.items th.c, table.items td.c { text-align: center; }
-  table.items td { padding: 6px 6px; border: 1px solid #e1e5ee; vertical-align: top; font-size: 9.6px; }
+  table.items td { padding: 6px 6px; border: 1px solid #e1e5ee; vertical-align: top; font-size: 9.6px; page-break-inside: avoid; }
   table.items tr:nth-child(even) td { background: #f7f9fc; }
   .mono { font-family: 'Consolas', monospace; font-size: 9px; }
   .item-desc { font-weight: 600; }
-  .item-spec, .item-src { font-size: 8.4px; color: #6b7690; margin-top: 2px; }
+  .item-spec, .item-src, .item-hsn, .item-remarks { font-size: 8.4px; color: #6b7690; margin-top: 2px; }
+  .item-remarks { color: #854d0e; }
   .strong { font-weight: 700; }
 
   .bottom { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 14px; page-break-inside: avoid; }

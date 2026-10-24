@@ -9,9 +9,11 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder } from '../../db/index.js';
+import { chromium } from 'playwright';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
   parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvArray, csvIdArray,
+  attachmentDisposition,
 } from '../../core/http.js';
 import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission, hasPermission } from '../../auth/middleware.js';
@@ -22,7 +24,9 @@ import {
   assertIndentTransition, assertIndentEditable, assertNotAlready, type IndentStatus,
 } from '../../domain/status.js';
 import { toQty, toRate } from '../../domain/money.js';
+import { loadCompanySettings } from '../../domain/company.js';
 import { itemLineScope } from '../../domain/item-scope.js';
+import { renderIndentDocumentHtml, type IndentDocumentData } from './indent-document.js';
 
 const router = Router();
 
@@ -278,9 +282,11 @@ router.get(
               v.indent_type_id, it.name AS indent_type_name,
               v.suggested_supplier_id, s.supplier_name AS suggested_supplier_name,
               ih.remarks AS indent_remarks,
+              COALESCE(pil.remarks, '') AS line_remarks,
               (CURRENT_DATE - v.indent_date)::int AS age_days
          FROM v_indent_line_balance v
          JOIN purchase_indent_headers ih ON ih.id = v.indent_id
+         LEFT JOIN purchase_indent_lines pil ON pil.id = v.indent_line_id
          LEFT JOIN lookups u  ON u.id  = v.uom_id
          LEFT JOIN lookups d  ON d.id  = v.department_id
          LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
@@ -324,11 +330,12 @@ export async function getIndentDocument(id: number): Promise<Record<string, unkn
   if (!header) return null;
 
   const lines = await query(
-    `SELECT v.*, u.code AS uom_code, u.name AS uom_name,
+    `SELECT v.*, i.hsn_code, u.code AS uom_code, u.name AS uom_name,
             d.name AS department_name, cc.name AS cost_centre_name,
             l.remarks, l.closed_reason
        FROM v_indent_line_balance v
        JOIN purchase_indent_lines l ON l.id = v.indent_line_id
+       JOIN items i ON i.id = v.item_id
        LEFT JOIN lookups u  ON u.id  = v.uom_id
        LEFT JOIN lookups d  ON d.id  = v.department_id
        LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
@@ -820,6 +827,96 @@ router.delete(
     });
 
     sendOk(res, { deleted: true, message: `Draft indent ${header.indent_no} has been deleted.` });
+  }),
+);
+/* ── Print-view / PDF — one document, two ways to consume it ────────────────── */
+
+async function buildIndentPrintDocument(id: number): Promise<IndentDocumentData> {
+  const doc = await getIndentDocument(id);
+  if (!doc) throw NotFoundError('Purchase indent');
+  const company = await loadCompanySettings();
+
+  const h = doc as Record<string, any>;
+  const lines = (h.lines as Record<string, any>[]).map((l) => ({
+    line_no: Number(l.line_no),
+    item_code: String(l.item_code),
+    item_description: String(l.item_description),
+    item_specification: String(l.item_specification ?? ''),
+    hsn_code: l.hsn_code ? String(l.hsn_code) : null,
+    indent_qty: String(l.indent_qty),
+    uom_code: (l.uom_code as string | null) ?? null,
+    estimated_rate: l.estimated_rate != null ? String(l.estimated_rate) : null,
+    estimated_value: String(l.estimated_value ?? '0'),
+    required_by_date: (l.required_by_date as string | null) ?? null,
+    department_name: (l.department_name as string | null) ?? null,
+    cost_centre_name: (l.cost_centre_name as string | null) ?? null,
+    remarks: l.remarks ? String(l.remarks) : null,
+  }));
+
+  const totalQty = lines.reduce((s, l) => s + Number(l.indent_qty), 0);
+
+  return {
+    indent_no: String(h.indent_no),
+    indent_date: String(h.indent_date),
+    indent_time: h.indent_time ? String(h.indent_time) : null,
+    status: String(h.status ?? '').replace(/_/g, ' '),
+    indent_type_name: h.indent_type_name ? String(h.indent_type_name) : null,
+    department_name: h.department_name ? String(h.department_name) : null,
+    cost_centre_name: h.cost_centre_name ? String(h.cost_centre_name) : null,
+    suggested_supplier_name: h.suggested_supplier_name ? String(h.suggested_supplier_name) : null,
+    requested_by_name: h.requested_by_name ? String(h.requested_by_name) : null,
+    requested_by_code: h.requested_by_code ? String(h.requested_by_code) : null,
+    approved_by_name: h.approved_by_name ? String(h.approved_by_name) : null,
+    approved_at: h.approved_at ? String(h.approved_at) : null,
+    required_by_date: h.required_by_date ? String(h.required_by_date) : null,
+    remarks: String(h.remarks ?? ''),
+    total_qty: String(totalQty),
+    total_estimated_value: String(h.total_estimated_value ?? '0'),
+    lines,
+    company,
+  };
+}
+
+router.get(
+  '/:id/print-view',
+  requirePermission('indent.view'),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const doc = await buildIndentPrintDocument(id);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(renderIndentDocumentHtml(doc));
+  }),
+);
+
+router.get(
+  '/:id/pdf',
+  requirePermission('indent.view'),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const doc = await buildIndentPrintDocument(id);
+    const html = renderIndentDocumentHtml(doc);
+
+    const browser = await chromium.launch();
+    try {
+      const page = await browser.newPage();
+      await page.setContent(html, { waitUntil: 'networkidle' });
+      const pdf = await page.pdf({
+        format: 'A4',
+        printBackground: true,
+        margin: { top: '14mm', bottom: '16mm', left: '12mm', right: '12mm' },
+        displayHeaderFooter: true,
+        headerTemplate: '<div></div>',
+        footerTemplate:
+          '<div style="width:100%;font-size:8px;color:#8a93a6;text-align:center;">' +
+          'Page <span class="pageNumber"></span> of <span class="totalPages"></span></div>',
+      });
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', attachmentDisposition(doc.indent_no, 'pdf'));
+      res.send(pdf);
+    } finally {
+      await browser.close();
+    }
   }),
 );
 

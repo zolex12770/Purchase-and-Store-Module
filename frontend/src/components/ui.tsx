@@ -872,12 +872,26 @@ export function Field({
 interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   invalid?: boolean;
   numeric?: boolean;
+  /** Reject decimal point, comma, and scientific-notation keys (for countable UOM fields). */
+  integerOnly?: boolean;
 }
-export function Input({ invalid, numeric, className = '', onWheel, ...rest }: InputProps) {
+export function Input({ invalid, numeric, integerOnly, className = '', onKeyDown, onWheel, ...rest }: InputProps) {
   return (
     <input
       className={`input ${invalid ? 'input-error' : ''} ${numeric ? 'input-num' : ''} ${className}`}
       aria-invalid={invalid || undefined}
+      step={integerOnly ? 1 : rest.step}
+      onKeyDown={(e) => {
+        // Prevent ArrowUp/ArrowDown from mutating number input values
+        if ((rest.type === 'number' || numeric) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+          e.preventDefault();
+        }
+        // Reject decimal/scientific notation keys for integer-only inputs
+        if (integerOnly && ['.', ',', 'e', 'E', '+', '-'].includes(e.key)) {
+          e.preventDefault();
+        }
+        onKeyDown?.(e);
+      }}
       onWheel={(e) => {
         if (rest.type === 'number' || numeric) {
           (e.target as HTMLElement).blur();

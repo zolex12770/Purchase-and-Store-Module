@@ -37,6 +37,7 @@ import googleDbRoutes from './modules/google-db/routes.js';
 import qcRoutes from './modules/qc/routes.js';
 import inventoryRoutes from './modules/inventory/routes.js';
 import dataManagementRoutes from './modules/admin/data-management.routes.js';
+import gstinRoutes from './modules/gstin/routes.js';
 import { getDatabase } from './db/index.js';
 
 /** Routes that parse their own JSON body (both mounts of data-management; Express matches paths case-insensitively). */
@@ -223,6 +224,7 @@ export function createApp(): Express {
   guarded.use('/inventory', inventoryRoutes);
   guarded.use('/admin/data-management', dataManagementRoutes);
   guarded.use('/data-management', dataManagementRoutes);
+  guarded.use('/gstin', gstinRoutes);
 
   api.use(guarded);
   app.use('/api/v1', api);

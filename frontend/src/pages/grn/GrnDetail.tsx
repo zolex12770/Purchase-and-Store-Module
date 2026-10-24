@@ -438,6 +438,11 @@ function GrnDetailView() {
                           {l.item_specification}
                         </div>
                       )}
+                      {l.remarks && (
+                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--ink-700)', fontStyle: 'italic', marginTop: 2 }}>
+                          Remark: {l.remarks}
+                        </div>
+                      )}
                     </td>
                     <td>
                       {l.mln_no ? (

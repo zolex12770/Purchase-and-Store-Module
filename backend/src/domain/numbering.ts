@@ -6,7 +6,7 @@
  * on that row instead of racing, and a UNIQUE constraint on each document number
  * is the final backstop.
  */
-import { txQueryOne, type Queryable } from '../db/index.js';
+import { txQuery, txQueryOne, type Queryable } from '../db/index.js';
 
 export type DocType = 'INDENT' | 'PO' | 'GRN' | 'REQUISITION' | 'ISSUE_SLIP' | 'DIRECT_ISSUE' | 'STOCK_ADJUSTMENT' | 'INVENTORY_TXN';
 
@@ -122,6 +122,35 @@ async function getMaxExistingSequence(
 }
 
 /**
+ * Digits a series is written with: the register's own width (owner's cutover rule of
+ * 2026-10-22: the ERP continues each series "with the register's padding"). On the
+ * 2026-10-24 production data every indent and GRN series uses 4 digits (ZI/AI/ 5) and
+ * every PO series 5 (Z/SS/01042), so the default per type applies only to a new series.
+ * Numbers already issued keep their own width; the next one is counted numerically.
+ */
+const DEFAULT_PADDING: Record<'INDENT' | 'PO' | 'GRN', number> = { INDENT: 4, PO: 5, GRN: 4 };
+
+export async function seriesPadding(
+  tx: Queryable,
+  docType: 'INDENT' | 'PO' | 'GRN',
+  prefix: string,
+): Promise<number> {
+  const meta = DOC_TABLES[docType];
+  const row = await txQueryOne<{ width: number }>(
+    tx,
+    `SELECT length(substring(${meta.column} from ${prefix.length + 1})) AS width
+       FROM ${meta.table}
+      WHERE ${meta.column} LIKE $1 || '%'
+        AND ${meta.column} ~ $2
+      GROUP BY 1
+      ORDER BY COUNT(*) DESC, 1 DESC
+      LIMIT 1`,
+    [prefix, `^${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[0-9]+$`],
+  );
+  return Number(row?.width ?? 0) || DEFAULT_PADDING[docType];
+}
+
+/**
  * Reserves and returns the next permanent type-based document number.
  * Continuously advances from the highest existing sequence in the database.
  */
@@ -130,7 +159,7 @@ export async function nextPermanentDocumentNumber(
   docType: 'INDENT' | 'PO' | 'GRN',
   prefix: string,
 ): Promise<string> {
-  const padding = 4;
+  const padding = await seriesPadding(tx, docType, prefix);
   const maxExisting = await getMaxExistingSequence(tx, docType, prefix);
   const initialNext = Math.max(1, maxExisting + 1);
 
@@ -157,34 +186,32 @@ export async function nextPermanentDocumentNumber(
 
   await tx.query(
     `UPDATE document_sequences
-        SET next_value = $3, updated_at = now()
+        SET next_value = $3, padding = $4, updated_at = now()
       WHERE doc_type = $1 AND period_key = $2`,
-    [docType, prefix, value + 1],
+    [docType, prefix, value + 1, padding],
   );
 
   return `${prefix}${String(value).padStart(padding, '0')}`;
 }
 
 /**
- * Peeks at the next permanent document number without reserving it.
+ * Peeks at the next permanent document number without reserving it (the same number
+ * nextPermanentDocumentNumber would give now: a higher number imported since counts).
  */
 export async function peekPermanentDocumentNumber(
   tx: Queryable,
   docType: 'INDENT' | 'PO' | 'GRN',
   prefix: string,
 ): Promise<string> {
-  const padding = 4;
+  const padding = await seriesPadding(tx, docType, prefix);
   const row = await txQueryOne<SequenceRow>(
     tx,
     `SELECT prefix, padding, next_value FROM document_sequences
       WHERE doc_type = $1 AND period_key = $2`,
     [docType, prefix],
   );
-  if (row) {
-    return `${prefix}${String(row.next_value).padStart(padding, '0')}`;
-  }
   const maxExisting = await getMaxExistingSequence(tx, docType, prefix);
-  const nextVal = Math.max(1, maxExisting + 1);
+  const nextVal = Math.max(1, maxExisting + 1, Number(row?.next_value ?? 0));
   return `${prefix}${String(nextVal).padStart(padding, '0')}`;
 }
 
@@ -302,3 +329,39 @@ export function toDateOnly(v: unknown): string {
   const m = /^\d{4}-\d{2}-\d{2}/.exec(s);
   return m ? m[0] : dateStamp(new Date(s));
 }
+
+/**
+ * Resolves the matching lookup ID in a target category (e.g. PO_TYPE or GRN_TYPE)
+ * given a source lookup ID from another category (e.g. INDENT_TYPE or PO_TYPE),
+ * by matching on the 8 material category tokens (CG, CM, OM, PM, RM, SM, SS, TM).
+ */
+export async function resolveMatchingLookupId(
+  tx: Queryable,
+  sourceTypeId: number | null | undefined,
+  targetCategory: 'INDENT_TYPE' | 'PO_TYPE' | 'GRN_TYPE',
+): Promise<number | null> {
+  if (!sourceTypeId) return null;
+  const token = await resolveCategoryToken(tx, sourceTypeId);
+  const activeRows = await txQuery<{ id: number; name: string; code: string }>(
+    tx,
+    'SELECT id, name, code FROM lookups WHERE category = $1 AND is_active = TRUE ORDER BY id ASC',
+    [targetCategory],
+  );
+  for (const r of activeRows) {
+    if (categoryTokenFromText(`${r.code} ${r.name}`) === token) {
+      return r.id;
+    }
+  }
+  const allRows = await txQuery<{ id: number; name: string; code: string }>(
+    tx,
+    'SELECT id, name, code FROM lookups WHERE category = $1 ORDER BY id ASC',
+    [targetCategory],
+  );
+  for (const r of allRows) {
+    if (categoryTokenFromText(`${r.code} ${r.name}`) === token) {
+      return r.id;
+    }
+  }
+  return sourceTypeId;
+}
+

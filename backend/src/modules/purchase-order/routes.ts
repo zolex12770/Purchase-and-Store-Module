@@ -34,7 +34,7 @@ import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError }
 import { requirePermission, hasPermission } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
 import { idempotent } from '../../core/idempotency.js';
-import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
+import { nextDocumentNumber, dateStamp, timeStamp, resolveMatchingLookupId } from '../../domain/numbering.js';
 import { assertPoTransition, assertPoEditable, assertNotAlready, statusLabel, type PoStatus } from '../../domain/status.js';
 import {
   lockIndentLineBalance, assertIndentDrawAllowed, recomputeIndentClosure,
@@ -389,9 +389,10 @@ async function loadPoForDocument(id: number): Promise<{
   if (!header) throw NotFoundError('Purchase order');
 
   const lines = await query<Record<string, unknown>>(
-    `SELECT v.*, u.code AS uom_code, u.name AS uom_name, l.remarks, l.closed_reason
+    `SELECT v.*, i.hsn_code, u.code AS uom_code, u.name AS uom_name, l.remarks, l.closed_reason
        FROM v_po_line_balance v
        JOIN purchase_order_lines l ON l.id = v.po_line_id
+       JOIN items i ON i.id = v.item_id
        LEFT JOIN lookups u ON u.id = v.uom_id
       WHERE v.po_id = $1
       ORDER BY v.line_no`,
@@ -482,7 +483,10 @@ async function buildDocument(id: number): Promise<PoDocumentData> {
     grand_total: h.grand_total,
     lines: lines.map((l) => ({
       line_no: Number(l.line_no), item_code: String(l.item_code), item_description: String(l.item_description),
-      item_specification: String(l.item_specification ?? ''), po_qty: String(l.po_qty), uom_code: l.uom_code as string | null,
+      item_specification: String(l.item_specification ?? ''),
+      hsn_code: l.hsn_code ? String(l.hsn_code) : null,
+      remarks: l.remarks ? String(l.remarks) : null,
+      po_qty: String(l.po_qty), uom_code: l.uom_code as string | null,
       rate: String(l.rate), gst_pct: String(l.gst_pct ?? '0'), gst_amount: String(l.gst_amount ?? '0'), amount: String(l.amount),
       sources: l.sources.map((s) => ({ indent_no: String(s.indent_no), consumed_qty: String(s.consumed_qty) })),
     })),
@@ -718,6 +722,19 @@ async function writePoLines(
       );
     }
 
+    let lineRemarks = (line.remarks || '').trim();
+    if (!lineRemarks && line.sources.length > 0) {
+      const sourceLineIds = line.sources.map((s) => s.indentLineId);
+      const indentRemarksRows = await txQuery<{ remarks: string }>(
+        tx,
+        "SELECT remarks FROM purchase_indent_lines WHERE id = ANY($1) AND remarks IS NOT NULL AND trim(remarks) <> ''",
+        [sourceLineIds],
+      );
+      if (indentRemarksRows.length > 0) {
+        lineRemarks = indentRemarksRows.map((r) => r.remarks.trim()).filter(Boolean).join('; ');
+      }
+    }
+
     const inserted = isUpdate
       ? await txQueryOne<{ id: number; amount: string }>(
           tx,
@@ -732,7 +749,7 @@ async function writePoLines(
             line.uomId ?? item.uom_id, toRate(line.rate), toRate(line.discountPct),
             toNumeric(line.gstPct, 2),
             line.itemSpecification || item.item_specification,
-            line.deliveryDate ?? null, line.remarks, line.id,
+            line.deliveryDate ?? null, lineRemarks, line.id,
           ],
         )
       : await txQueryOne<{ id: number; amount: string }>(
@@ -747,7 +764,7 @@ async function writePoLines(
             line.uomId ?? item.uom_id, toRate(line.rate), toRate(line.discountPct),
             toNumeric(line.gstPct, 2),
             line.itemSpecification || item.item_specification,
-            line.deliveryDate ?? null, line.remarks,
+            line.deliveryDate ?? null, lineRemarks,
           ],
         );
     if (!inserted) throw new Error(`Failed to ${isUpdate ? 'update' : 'insert'} purchase order line.`);
@@ -813,7 +830,7 @@ router.post(
       if (!supplier.is_active) throw BusinessRuleError(`${supplier.supplier_name} is inactive and cannot receive purchase orders.`);
 
       let effectivePoTypeId = body.poTypeId ?? null;
-      if (!effectivePoTypeId && hasSources) {
+      if (hasSources) {
         const sourceLineIds = body.lines.flatMap((l) => l.sources.map((s) => s.indentLineId));
         if (sourceLineIds.length > 0) {
           const srcType = await txQueryOne<{ indent_type_id: number | null }>(
@@ -826,7 +843,20 @@ router.post(
             [sourceLineIds],
           );
           if (srcType?.indent_type_id) {
-            effectivePoTypeId = srcType.indent_type_id;
+            const matched = await resolveMatchingLookupId(tx, srcType.indent_type_id, 'PO_TYPE');
+            effectivePoTypeId = matched ?? srcType.indent_type_id;
+          }
+        }
+      } else if (!effectivePoTypeId && body.lines.length > 0) {
+        const firstItemId = body.lines[0]?.itemId;
+        if (firstItemId) {
+          const item = await txQueryOne<{ indent_type_id: number | null }>(
+            tx,
+            'SELECT indent_type_id FROM items WHERE id = $1',
+            [firstItemId],
+          );
+          if (item?.indent_type_id) {
+            effectivePoTypeId = await resolveMatchingLookupId(tx, item.indent_type_id, 'PO_TYPE');
           }
         }
       }
@@ -845,7 +875,7 @@ router.post(
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19,$20,$21,$22,$23)
          RETURNING id`,
         [
-          poNo, dateStamp(when), timeStamp(), body.poTypeId ?? effectivePoTypeId, body.supplierId,
+          poNo, dateStamp(when), timeStamp(), effectivePoTypeId ?? body.poTypeId, body.supplierId,
           // Commercial terms default from the supplier master (auto-population, SRS §2).
           body.currencyCode || supplier.currency_code || 'INR',
           body.paymentTerms ?? supplier.payment_terms ?? '',

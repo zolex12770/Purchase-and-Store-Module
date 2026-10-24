@@ -54,11 +54,39 @@ export function buildSupplierFilter(q: z.infer<typeof listSchema>): SqlBuilder {
 
 /* ── GET /suppliers ─────────────────────────────────────────────────────────── */
 
+let supplierColsEnsured = false;
+export async function ensureSupplierColumns() {
+  if (supplierColsEnsured) return;
+  try {
+    await query(`
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS gst_return_type TEXT;
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS account_group TEXT;
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS quality_person_name TEXT;
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS quality_person_mobile TEXT;
+      ALTER TABLE suppliers ADD COLUMN IF NOT EXISTS quality_person_email TEXT;
+      ALTER TABLE suppliers ALTER COLUMN gst_return_type DROP NOT NULL;
+      ALTER TABLE suppliers ALTER COLUMN account_group DROP NOT NULL;
+      ALTER TABLE suppliers ALTER COLUMN quality_person_name DROP NOT NULL;
+      ALTER TABLE suppliers ALTER COLUMN quality_person_mobile DROP NOT NULL;
+      ALTER TABLE suppliers ALTER COLUMN quality_person_email DROP NOT NULL;
+      ALTER TABLE suppliers ALTER COLUMN gst_return_type DROP DEFAULT;
+      ALTER TABLE suppliers ALTER COLUMN account_group DROP DEFAULT;
+      ALTER TABLE suppliers ALTER COLUMN quality_person_name DROP DEFAULT;
+      ALTER TABLE suppliers ALTER COLUMN quality_person_mobile DROP DEFAULT;
+      ALTER TABLE suppliers ALTER COLUMN quality_person_email DROP DEFAULT;
+    `);
+    supplierColsEnsured = true;
+  } catch {
+    // Ignore error
+  }
+}
+
 router.get(
   '/',
   requirePermission('supplier.view'),
   validateQuery(listSchema),
   asyncHandler(async (_req, res) => {
+    await ensureSupplierColumns();
     const q = parsedQuery<z.infer<typeof listSchema>>(res);
     const b = buildSupplierFilter(q);
 
@@ -82,7 +110,9 @@ router.get(
     const rows = await query(
       `SELECT s.id, s.supplier_code, s.supplier_name, s.address, s.state, s.city, s.country,
               s.mobile_no, s.email, s.gst_no, s.payment_terms, s.currency_code,
-              s.contact_person, s.pin_code, s.is_active, s.created_at, s.updated_at,
+              s.contact_person, s.pin_code, s.is_active,
+              s.gst_return_type, s.account_group, s.quality_person_name, s.quality_person_mobile, s.quality_person_email,
+              s.created_at, s.updated_at,
               COALESCE(p.po_count, 0)::int   AS po_count,
               COALESCE(p.total_value, 0)     AS total_purchase_value,
               p.last_po_date
@@ -150,7 +180,8 @@ router.get(
     const id = idParam(req);
     const s = await queryOne<Record<string, unknown>>(
       `SELECT id, supplier_code, supplier_name, address, state, city, country,
-              mobile_no, email, gst_no, payment_terms, currency_code, contact_person, pin_code, is_active
+              mobile_no, email, gst_no, payment_terms, currency_code, contact_person, pin_code, is_active,
+              gst_return_type, account_group, quality_person_name, quality_person_mobile, quality_person_email
          FROM suppliers WHERE id = $1 AND deleted_at IS NULL`,
       [id],
     );
@@ -173,6 +204,16 @@ router.get(
       contactPerson: s.contact_person,
       pinCode: s.pin_code,
       isActive: s.is_active,
+      gstReturnType: s.gst_return_type,
+      gst_return_type: s.gst_return_type,
+      accountGroup: s.account_group,
+      account_group: s.account_group,
+      qualityPersonName: s.quality_person_name,
+      quality_person_name: s.quality_person_name,
+      qualityPersonMobile: s.quality_person_mobile,
+      quality_person_mobile: s.quality_person_mobile,
+      qualityPersonEmail: s.quality_person_email,
+      quality_person_email: s.quality_person_email,
     });
   }),
 );
@@ -248,6 +289,12 @@ const supplierSchema = z.object({
   pinCode: z.string().trim().max(12).default(''),
   notes: z.string().trim().max(1000).default(''),
   isActive: z.boolean().default(true),
+  // Additional optional fields
+  gstReturnType: z.string().trim().max(100).default(''),
+  accountGroup: z.string().trim().max(100).default(''),
+  qualityPersonName: z.string().trim().max(150).default(''),
+  qualityPersonMobile: z.string().trim().max(30).default(''),
+  qualityPersonEmail: z.string().trim().max(200).default(''),
 });
 
 async function generateSupplierCode(): Promise<string> {
@@ -263,6 +310,7 @@ router.post(
   requirePermission('supplier.create'),
   validateBody(supplierSchema),
   asyncHandler(async (req, res) => {
+    await ensureSupplierColumns();
     const body = req.body as z.infer<typeof supplierSchema>;
     const code = body.supplierCode && body.supplierCode.length > 0
       ? body.supplierCode
@@ -274,12 +322,16 @@ router.post(
         `INSERT INTO suppliers
            (supplier_code, supplier_name, address, state, city, country, mobile_no, email,
             gst_no, payment_terms, currency_code, contact_person, pin_code, notes, is_active,
+            gst_return_type, account_group, quality_person_name, quality_person_mobile, quality_person_email,
             created_by, updated_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$21)
          RETURNING id`,
         [code, body.supplierName, body.address, body.state, body.city, body.country,
          body.mobileNo, body.email, body.gstNo.toUpperCase(), body.paymentTerms,
-         body.currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive, req.user!.id],
+         body.currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive,
+         body.gstReturnType || null, body.accountGroup || null, body.qualityPersonName || null,
+         body.qualityPersonMobile || null, body.qualityPersonEmail || null,
+         req.user!.id],
       );
       await auditIn(tx, {
         actor: actorFrom(req), action: 'CREATE', entity: 'supplier', entityId: row?.id,
@@ -297,6 +349,7 @@ router.put(
   requirePermission('supplier.edit'),
   validateBody(supplierSchema),
   asyncHandler(async (req, res) => {
+    await ensureSupplierColumns();
     const id = idParam(req);
     const body = req.body as z.infer<typeof supplierSchema>;
 
@@ -311,11 +364,16 @@ router.put(
             SET supplier_code = $2, supplier_name = $3, address = $4, state = $5, city = $6,
                 country = $7, mobile_no = $8, email = $9, gst_no = $10, payment_terms = $11,
                 currency_code = $12, contact_person = $13, pin_code = $14, notes = $15, is_active = $16,
-                updated_at = now(), updated_by = $17
+                gst_return_type = $17, account_group = $18, quality_person_name = $19,
+                quality_person_mobile = $20, quality_person_email = $21,
+                updated_at = now(), updated_by = $22
           WHERE id = $1`,
         [id, body.supplierCode || (before.supplier_code as string), body.supplierName, body.address,
          body.state, body.city, body.country, body.mobileNo, body.email, body.gstNo.toUpperCase(),
-         body.paymentTerms, body.currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive, req.user!.id],
+         body.paymentTerms, body.currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive,
+         body.gstReturnType || null, body.accountGroup || null, body.qualityPersonName || null,
+         body.qualityPersonMobile || null, body.qualityPersonEmail || null,
+         req.user!.id],
       );
       await auditIn(tx, {
         actor: actorFrom(req), action: 'UPDATE', entity: 'supplier', entityId: id,

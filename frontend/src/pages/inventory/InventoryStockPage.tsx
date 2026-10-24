@@ -369,6 +369,7 @@ export default function InventoryStockPage() {
   const [adjReason, setAdjReason] = useState<string>('Cycle Count Reconciliation');
   const [adjFindings, setAdjFindings] = useState<string>('');
   const [adjRemarks, setAdjRemarks] = useState<string>('');
+  const [adjMode, setAdjMode] = useState<'TARGET' | 'DELTA'>('TARGET');
   const [reversingAdj, setReversingAdj] = useState<AdjustmentRow | null>(null);
   const [reverseReason, setReverseReason] = useState('');
 
@@ -543,7 +544,7 @@ export default function InventoryStockPage() {
   const adjustment = useSubmitOnce({
     formId: 'stock-count',
     send: (payload: {
-      itemId: number; actualStockQty: number; expectedSystemQty: number; reason: string; findings: string; remarks: string;
+      itemId: number; actualStockQty: number; adjustmentQty?: number; mode?: 'TARGET' | 'DELTA'; expectedSystemQty: number; reason: string; findings: string; remarks: string;
     }, key) =>
       api.post<{ adjustmentNo: string; deltaQty: string; message: string }>('/inventory/adjustments', payload, { idempotencyKey: key }),
     onSuccess: (res) => {
@@ -698,6 +699,7 @@ export default function InventoryStockPage() {
     setAdjActualCount('');
     setAdjCountTyped(false);
     setAdjRefused(null);
+    setAdjMode('TARGET');
   };
 
   const openAdjustment = (item: NonNullable<typeof selectedAdjItem>) => {
@@ -711,12 +713,30 @@ export default function InventoryStockPage() {
   const openAdjustmentForItem = (r: StockRow) =>
     openAdjustment({ id: r.item_id, code: r.item_code, description: r.item_description, category: r.category, uom: r.uom_code });
 
-  const computedDelta = useMemo(() => {
-    if (adjBookStock === null || adjActualCount === '') return 0;
-    const actual = Number(adjActualCount);
-    if (isNaN(actual)) return 0;
-    return actual - adjBookStock;
-  }, [adjBookStock, adjActualCount]);
+  const { computedDelta, expectedResultStock } = useMemo(() => {
+    if (adjBookStock === null || adjActualCount === '') {
+      return { computedDelta: 0, expectedResultStock: adjBookStock ?? 0 };
+    }
+    const val = Number(adjActualCount);
+    if (isNaN(val)) return { computedDelta: 0, expectedResultStock: adjBookStock ?? 0 };
+
+    if (adjMode === 'DELTA') {
+      // Live Stock = -0.05, Adjustment = -0.05 -> Expected Result = 0.00
+      // Target = Current - Adjustment
+      const target = Number((adjBookStock - val).toFixed(4));
+      const delta = Number((target - adjBookStock).toFixed(4));
+      return { computedDelta: delta, expectedResultStock: target };
+    } else {
+      // Target Mode:
+      // If book stock is negative (e.g. -0.05) and the user typed -0.05 to offset it:
+      if (adjBookStock < 0 && Math.abs(val - adjBookStock) < 0.0001) {
+        return { computedDelta: -adjBookStock, expectedResultStock: 0 };
+      }
+      const target = val;
+      const delta = Number((target - adjBookStock).toFixed(4));
+      return { computedDelta: delta, expectedResultStock: target };
+    }
+  }, [adjBookStock, adjActualCount, adjMode]);
 
   /* ── Tab Columns ────────────────────────────────────────────────────────── */
 
@@ -2237,13 +2257,15 @@ export default function InventoryStockPage() {
               </Button>
               <Button
                 variant="primary"
-                disabled={!selectedAdjItem || adjBookStock === null || adjActualCount === '' || Number(adjActualCount) < 0 || !adjReason.trim()}
+                disabled={!selectedAdjItem || adjBookStock === null || adjActualCount === '' || isNaN(Number(adjActualCount)) || expectedResultStock < -0.0001 || !adjReason.trim()}
                 loading={adjustment.isPending}
                 onClick={() => {
                   if (!selectedAdjItem || adjBookStock === null) return;
                   adjustment.submit({
                     itemId: selectedAdjItem.id,
-                    actualStockQty: Number(adjActualCount),
+                    actualStockQty: Number(expectedResultStock),
+                    adjustmentQty: adjMode === 'DELTA' ? Number(adjActualCount) : undefined,
+                    mode: adjMode,
                     // The figure shown: the server refuses the count if the stock is no longer it.
                     expectedSystemQty: adjBookStock,
                     reason: adjReason,
@@ -2383,12 +2405,50 @@ export default function InventoryStockPage() {
 
             {selectedAdjItem && (
               <>
-                <Field label="Physical Count (Actual Stock)">
+                <div style={{ marginBottom: 'var(--sp-3)' }}>
+                  <label style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--text-muted)', display: 'block', marginBottom: 6 }}>
+                    COUNT MODE
+                  </label>
+                  <div className="row" style={{ gap: 8 }}>
+                    <Button
+                      type="button"
+                      variant={adjMode === 'TARGET' ? 'primary' : 'secondary'}
+                      size="sm"
+                      onClick={() => setAdjMode('TARGET')}
+                    >
+                      Target Physical Count
+                    </Button>
+                    <Button
+                      type="button"
+                      variant={adjMode === 'DELTA' ? 'primary' : 'secondary'}
+                      size="sm"
+                      onClick={() => setAdjMode('DELTA')}
+                    >
+                      Adjustment Quantity (Delta)
+                    </Button>
+                  </div>
+                </div>
+
+                <Field
+                  label={
+                    adjMode === 'TARGET'
+                      ? 'Physical Count (Target Actual Stock)'
+                      : 'Adjustment Quantity (Offset Delta)'
+                  }
+                  hint={
+                    adjMode === 'TARGET'
+                      ? 'Enter the actual physical stock counted in store. If current stock is negative (e.g. -0.05), entering -0.05 will clear the negative balance to 0.00.'
+                      : 'Enter delta to offset (e.g. Live Stock = -0.05, entering Adjustment = -0.05 will result in Expected Stock = 0.00).'
+                  }
+                >
                   <Input
                     type="number"
                     step="0.0001"
-                    min="0"
-                    placeholder="Enter verified physical count…"
+                    placeholder={
+                      adjMode === 'TARGET'
+                        ? 'Enter verified physical count…'
+                        : 'Enter adjustment delta qty…'
+                    }
                     value={adjActualCount}
                     onChange={(e) => {
                       setAdjActualCount(e.target.value);
@@ -2400,28 +2460,46 @@ export default function InventoryStockPage() {
                 {adjActualCount !== '' && adjBookStock !== null && (
                   <div
                     style={{
-                      padding: '8px 12px',
+                      padding: '10px 14px',
                       borderRadius: 'var(--radius-md)',
-                      backgroundColor: computedDelta > 0 ? 'var(--success-50)' : computedDelta < 0 ? 'var(--danger-50)' : 'var(--surface-muted)',
-                      border: `1px solid ${computedDelta > 0 ? 'var(--success-200)' : computedDelta < 0 ? 'var(--danger-200)' : 'var(--border-subtle)'}`,
+                      backgroundColor: expectedResultStock >= 0 ? 'var(--surface-muted)' : 'var(--danger-50)',
+                      border: `1px solid ${expectedResultStock >= 0 ? 'var(--border-subtle)' : 'var(--danger-200)'}`,
                       display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
+                      flexDirection: 'column',
+                      gap: 6,
                     }}
                   >
-                    <span style={{ fontSize: 'var(--text-xs)', fontWeight: 500 }}>
-                      Adjustment Variance (Delta):
-                    </span>
-                    <span
-                      className="num"
-                      style={{
-                        fontWeight: 700,
-                        fontSize: 'var(--text-md)',
-                        color: computedDelta > 0 ? 'var(--success-700)' : computedDelta < 0 ? 'var(--danger-700)' : 'inherit',
-                      }}
-                    >
-                      {computedDelta > 0 ? `+${qty(computedDelta)} (Surplus)` : computedDelta < 0 ? `${qty(computedDelta)} (Shortfall)` : '0.00 (No change)'}
-                    </span>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <span style={{ fontSize: 'var(--text-xs)', fontWeight: 500, color: 'var(--text-muted)' }}>
+                        Adjustment Variance (Delta):
+                      </span>
+                      <span
+                        className="num"
+                        style={{
+                          fontWeight: 700,
+                          fontSize: 'var(--text-sm)',
+                          color: computedDelta > 0 ? 'var(--success-700)' : computedDelta < 0 ? 'var(--danger-700)' : 'inherit',
+                        }}
+                      >
+                        {computedDelta > 0 ? `+${qty(computedDelta)} (Surplus)` : computedDelta < 0 ? `${qty(computedDelta)} (Shortfall)` : '0.00 (No change)'}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid var(--border-subtle)', paddingTop: 6 }}>
+                      <span style={{ fontSize: 'var(--text-xs)', fontWeight: 600 }}>
+                        Expected Result (New Stock):
+                      </span>
+                      <span
+                        className="num"
+                        style={{
+                          fontWeight: 700,
+                          fontSize: 'var(--text-md)',
+                          color: expectedResultStock >= 0 ? 'var(--primary-700, #0284c7)' : 'var(--danger-700)',
+                        }}
+                      >
+                        {qty(expectedResultStock)} {toShortUom(selectedAdjItem.uom)}
+                      </span>
+                    </div>
                   </div>
                 )}
 

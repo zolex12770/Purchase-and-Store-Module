@@ -1196,6 +1196,50 @@ async function resolveOrCreateSupplier(
   return Number(s.id);
 }
 
+/**
+ * The owner's cutover rule (2026-10-22): new indents and POs are made in the ERP, which
+ * continues each register series; the sync keeps importing the sheet's own rows but refuses
+ * a sheet row whose number the ERP has already issued - reported as a conflict, never
+ * imported, merged into the ERP document or linked to it. Numbers are compared without
+ * their zero padding (the ERP issued Z/PM/0381 while the register writes Z/PM/00381).
+ * ERP-made documents are the ones with created_by set; the sync never sets it.
+ */
+export function normalizeDocNo(no: string): string {
+  const s = no.trim().toUpperCase();
+  const m = /^(.*\/)0*(\d+)$/.exec(s);
+  return m ? `${m[1]}${Number(m[2])}` : s;
+}
+
+/** Per sheet run (keyed by its seenKeys set): the numbers the ERP itself issued. */
+const erpNumbersByRun = new WeakMap<object, Map<string, { no: string; createdAt: string }>>();
+
+async function erpIssuedNumber(ctx: RowContext, kind: 'INDENT' | 'PO', docNo: string) {
+  let issued = erpNumbersByRun.get(ctx.seenKeys);
+  if (!issued) {
+    issued = new Map();
+    for (const [k, table, column] of [['INDENT', 'purchase_indent_headers', 'indent_no'], ['PO', 'purchase_order_headers', 'po_no']] as const) {
+      const rows = await txQuery<{ no: string; created_at: string }>(
+        ctx.tx, `SELECT ${column} AS no, created_at FROM ${table} WHERE created_by IS NOT NULL`,
+      );
+      for (const r of rows) issued.set(`${k}|${normalizeDocNo(r.no)}`, { no: r.no, createdAt: String(r.created_at) });
+    }
+    erpNumbersByRun.set(ctx.seenKeys, issued);
+  }
+  return issued.get(`${kind}|${normalizeDocNo(docNo)}`) ?? null;
+}
+
+function refuseErpNumber(ctx: RowContext, kind: 'Indent' | 'PO', sheetNo: string, erpNo: string, column: string, about: string): void {
+  ctx.outcome.conflicts += 1;
+  ctx.errors.push({
+    sheet: ctx.sheet, row: ctx.rowNumber, column, businessKey: about, severity: 'CONFLICT',
+    code: kind === 'Indent' ? 'INDENT_NUMBER_ISSUED_BY_ERP' : 'PO_NUMBER_ISSUED_BY_ERP',
+    message: `${kind} number ${sheetNo} was already issued by the ERP (${erpNo}). Since the cutover the ERP issues these numbers, `
+      + 'so this sheet row was not imported, merged or linked. Enter the document in the ERP, or give the sheet row its own number.',
+    existing: { erpNumber: erpNo },
+    incoming: { sheetNumber: sheetNo },
+  });
+}
+
 async function syncPurchaseIndentRow(ctx: RowContext): Promise<void> {
   const indentNo = (ctx.values.indent_no ?? '').trim();
   const itemCode = (ctx.values.item_code ?? '').trim();
@@ -1204,6 +1248,8 @@ async function syncPurchaseIndentRow(ctx: RowContext): Promise<void> {
     ctx.outcome.skipped += 1;
     return;
   }
+  const erpIndent = await erpIssuedNumber(ctx, 'INDENT', indentNo);
+  if (erpIndent) { refuseErpNumber(ctx, 'Indent', indentNo, erpIndent.no, 'Indent No', `${indentNo} / ${itemCode}`); return; }
 
   // 1. Already in the ERP? The line may be stored under the item master's code
   //    rather than the sheet's (see findItem), so it is matched by the resolved
@@ -1291,11 +1337,13 @@ async function syncPurchaseIndentRow(ctx: RowContext): Promise<void> {
   const uomId = looksLikeUnit(uomRaw) ? await ensureLookup(ctx.tx, ctx.lookups, 'UOM', uomRaw) : null;
 
   // 3. Resolve Header
-  let header = await txQueryOne<{ id: number; status: string }>(
+  let header = await txQueryOne<{ id: number; status: string; created_by: number | null }>(
     ctx.tx,
-    'SELECT id, status FROM purchase_indent_headers WHERE indent_no = $1',
+    'SELECT id, status, created_by FROM purchase_indent_headers WHERE indent_no = $1',
     [indentNo],
   );
+  // Never add a sheet line to a document the ERP made (cutover rule above).
+  if (header?.created_by != null) { refuseErpNumber(ctx, 'Indent', indentNo, indentNo, 'Indent No', `${indentNo} / ${itemCode}`); return; }
 
   if (!header) {
     const rawStatus = (ctx.values.status || ctx.values.indent_approval || '').trim();
@@ -1311,7 +1359,7 @@ async function syncPurchaseIndentRow(ctx: RowContext): Promise<void> {
        RETURNING id`,
       [indentNo, indentDate, rawTime, indentTypeId, departmentId, costCentreId, (ctx.values.remarks ?? '').trim(), status, approvedAt],
     );
-    header = { id: Number(insH!.id), status };
+    header = { id: Number(insH!.id), status, created_by: null };
   }
 
   // 4. Resolve Item
@@ -1350,6 +1398,13 @@ async function syncPurchaseOrderRow(ctx: RowContext): Promise<void> {
     ctx.outcome.skipped += 1;
     return;
   }
+  const erpPo = await erpIssuedNumber(ctx, 'PO', poNo);
+  if (erpPo) { refuseErpNumber(ctx, 'PO', poNo, erpPo.no, 'Po no', `${poNo} / ${itemCode}`); return; }
+  // A sheet PO naming an indent number the ERP issued cannot say which indent it means
+  // (the sheet's own, refused above, or the ERP's): held for review, never linked.
+  const namedIndent = (ctx.values.indent_no ?? '').trim();
+  const erpNamedIndent = namedIndent ? await erpIssuedNumber(ctx, 'INDENT', namedIndent) : null;
+  if (erpNamedIndent) { refuseErpNumber(ctx, 'Indent', namedIndent, erpNamedIndent.no, 'Indent No', `${poNo} / ${itemCode}`); return; }
 
   // 1. Already in the ERP? Same matching as indent lines (see syncPurchaseIndentRow).
   const sheetDesc = (ctx.values.item_description ?? '').trim();
@@ -1435,11 +1490,12 @@ async function syncPurchaseOrderRow(ctx: RowContext): Promise<void> {
   const indentNo = (ctx.values.indent_no ?? '').trim();
 
   // 3. Resolve Header
-  let header = await txQueryOne<{ id: number; status: string }>(
+  let header = await txQueryOne<{ id: number; status: string; created_by: number | null }>(
     ctx.tx,
-    'SELECT id, status FROM purchase_order_headers WHERE po_no = $1',
+    'SELECT id, status, created_by FROM purchase_order_headers WHERE po_no = $1',
     [poNo],
   );
+  if (header?.created_by != null) { refuseErpNumber(ctx, 'PO', poNo, poNo, 'Po no', `${poNo} / ${itemCode}`); return; }
 
   if (!header) {
     const sourceMode = indentNo ? 'INDENT' : 'DIRECT';
@@ -1451,7 +1507,7 @@ async function syncPurchaseOrderRow(ctx: RowContext): Promise<void> {
        RETURNING id`,
       [poNo, poDate, rawTime, poTypeId, supplierId, sourceMode, (ctx.values.remarks ?? '').trim(), deliveryDate],
     );
-    header = { id: Number(insH!.id), status: 'OPEN' };
+    header = { id: Number(insH!.id), status: 'OPEN', created_by: null };
   }
 
   // 4. Resolve Item

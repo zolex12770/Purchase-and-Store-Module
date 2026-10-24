@@ -101,9 +101,9 @@ export default function PoAwaitingIndent() {
   return (
     <>
       <PageHeader
-        title="Indents Ready for PO"
+        title="Indent Pending For PO"
         subtitle="Approved indent items that do not have a purchase order yet"
-        breadcrumbs={[{ label: 'Purchase Order', to: '/purchase-orders' }, { label: 'Ready for PO' }]}
+        breadcrumbs={[{ label: 'Purchase Order', to: '/purchase-orders' }, { label: 'Indent Pending For PO' }]}
         actions={
           can('po.create') ? (
             <Button variant="primary" size="sm" icon={<ShoppingCart size={14} />} onClick={() => navigate('/purchase-orders/new')}>

@@ -266,6 +266,20 @@ export function toShortUom(raw?: string | null): string {
   return UOM_SHORT_MAP[key] ?? clean;
 }
 
+const COUNTABLE_INTEGER_UNITS = new Set([
+  'Nos', 'Pcs', 'Set', 'Pair', 'Box', 'Pkt', 'Can', 'Bag', 'Drum', 'Btl', 'Tube', 'Sheet', 'Lot',
+]);
+
+/**
+ * Whether a UOM represents discrete countable whole units (Nos, Pcs, Box, etc.)
+ * that reject fractional/decimal quantities.
+ */
+export function isIntegerUom(raw?: string | null): boolean {
+  if (!raw) return false;
+  const short = toShortUom(raw);
+  return COUNTABLE_INTEGER_UNITS.has(short);
+}
+
 /**
  * Splits `total` across `count` portions as equally as possible,
  * with any remainder placed on earlier portions. Matches backend distributeQty.

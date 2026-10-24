@@ -16,7 +16,7 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft, Pencil, Send, CheckCircle2, XCircle, RotateCcw, Ban, Printer, Eye,
-  Trash2, History, PackageCheck, TriangleAlert, FileText, Download, Undo2,
+  Trash2, History, PackageCheck, TriangleAlert, FileText, Download, Undo2, Layers,
 } from 'lucide-react';
 import { api, ApiError, downloadFile, fetchHtml } from '../../lib/api';
 import { useDownload } from '../../lib/useDownload';
@@ -31,7 +31,8 @@ import {
   LoadingBlock, ErrorState, Input, Checkbox, Field, Textarea, Banner,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
-import { qty, money, formatDate, formatDateTime, count, text, statusLabel } from '../../lib/format';
+import { qty, money, formatDate, formatDateTime, count, text, statusLabel, isIntegerUom, toShortUom } from '../../lib/format';
+import { MlnAllocationModal, type MlnAllocationSelection } from '../../components/MlnAllocationModal';
 
 interface RequisitionLine {
   requisition_line_id: number;
@@ -710,12 +711,15 @@ export default function RequisitionDetail() {
         onClose={() => setIssueOpen(false)}
         requisition={data}
         refreshing={isFetching}
-        onIssued={() => {
+        onIssued={(info?: { issueSlipNo?: string; issueId?: number }) => {
           setIssueOpen(false);
           void qc.invalidateQueries({ queryKey: ['requisitions'] });
           void qc.invalidateQueries({ queryKey: ['requisition', id] });
           void qc.invalidateQueries({ queryKey: ['inventory-requisition-queue'] });
           void qc.invalidateQueries({ queryKey: ['inventory-stock'] });
+          if (info?.issueId) {
+            void openIssuePreview(info.issueId, info.issueSlipNo || 'Issue Slip');
+          }
         }}
         onStale={() => void qc.invalidateQueries({ queryKey: ['requisition', id] })}
       />
@@ -787,10 +791,12 @@ function StoreIssueModal({
   open: boolean; onClose: () => void; requisition: RequisitionDoc;
   /** The requisition is being fetched again: Issue waits for the figures it will be checked against. */
   refreshing: boolean;
-  onIssued: () => void; onStale: () => void;
+  onIssued: (info?: { issueSlipNo: string; issueId?: number }) => void; onStale: () => void;
 }) {
   const toast = useToast();
   const [qtyByLine, setQtyByLine] = useState<Record<number, string>>({});
+  const [mlnAllocationsByLine, setMlnAllocationsByLine] = useState<Record<number, MlnAllocationSelection[]>>({});
+  const [activeMlnLine, setActiveMlnLine] = useState<RequisitionLine | null>(null);
   const [remarks, setRemarks] = useState('');
   const [confirmedExcess, setConfirmedExcess] = useState(false);
   const [figuresMoved, setFiguresMoved] = useState(false);
@@ -809,14 +815,15 @@ function StoreIssueModal({
           requisitionLineId: l.requisition_line_id,
           issueQty: qtyByLine[l.requisition_line_id] ?? '',
           expectedIssuedQty: l.issued_qty,
+          mlnAllocations: mlnAllocationsByLine[l.requisition_line_id],
         }))
         .filter((l) => Number(l.issueQty) > 0);
-      return api.post<{ issueSlipNo: string; status: string; message: string }>(`/requisitions/${requisition.id}/issue`, { lines, remarks });
+      return api.post<{ issueSlipNo: string; issueId?: number; status: string; message: string }>(`/requisitions/${requisition.id}/issue`, { lines, remarks });
     },
     onSuccess: (res) => {
       toast.success('Material issued', res.message);
-      setQtyByLine({}); setRemarks(''); setConfirmedExcess(false);
-      onIssued();
+      setQtyByLine({}); setMlnAllocationsByLine({}); setRemarks(''); setConfirmedExcess(false);
+      onIssued(res);
     },
     onError: (err) => {
       toast.fromError(err);
@@ -850,6 +857,7 @@ function StoreIssueModal({
     setFiguresMoved(shownFigures.current !== null && shownFigures.current !== figuresKey);
     shownFigures.current = figuresKey;
     setQtyByLine(defaultIssueQuantities(requisition.lines));
+    setMlnAllocationsByLine({});
     setConfirmedExcess(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, requisition.id, figuresKey]);
@@ -858,105 +866,170 @@ function StoreIssueModal({
   const { anyExcess, canSubmit } = summariseIssue(rows, confirmedExcess);
 
   return (
-    <Modal
-      open={open}
-      onClose={onClose}
-      busy={issue.isPending}
-      title="Issue material"
-      subtitle={`${requisition.requisition_no} · Stock availability is checked when you confirm — over-issue against the requested quantity is allowed, over-issue beyond current stock is not.`}
-      size="lg"
-      footer={
-        <>
-          <Button variant="ghost" onClick={onClose} disabled={issue.isPending}>Cancel</Button>
-          <Button variant="primary" loading={issue.isPending} disabled={!canSubmit || refreshing} onClick={submit}>
-            Issue material
-          </Button>
-        </>
-      }
-    >
-      {figuresMoved && (
-        <Banner tone="warning" block>
-          The issued quantities changed while this dialog was open: an issue was posted or reversed on this
-          requisition. The figures below are current and the quantities start again from what is pending. Check them
-          before issuing.
-        </Banner>
-      )}
-      <div className="table-wrap">
-        <table className="table table-compact">
-          <thead>
-            <tr>
-              <th>Item</th>
-              <th className="right">Requested</th>
-              <th className="right">Prev. Issued</th>
-              <th className="right">Pending</th>
-              <th className="right">Available Stock</th>
-              <th className="right" style={{ width: 130 }}>Issue Qty</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map(({ line: l, enteredQty, excess }) => (
-              <tr key={l.requisition_line_id}>
-                <td>
-                  <div className="cell-strong">{l.item_code}</div>
-                  <div className="cell-wrap cell-muted" style={{ minWidth: 160, maxWidth: 280 }}>{l.item_description}</div>
-                </td>
-                <td className="right num">{qty(l.requested_qty)}</td>
-                <td className="right num">{qty(l.issued_qty)}</td>
-                <td className="right num" style={{ fontWeight: 600, color: Number(l.pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)' }}>{qty(l.pending_qty)}</td>
-                <td className="right num cell-muted">{l.available_stock != null ? qty(l.available_stock) : '—'}</td>
-                <td>
-                  <Input
-                    numeric type="number" step="0.0001" min="0" className="input-sm"
-                    value={qtyByLine[l.requisition_line_id] ?? ''}
-                    placeholder="0"
-                    onChange={(e) => setQtyByLine((prev) => ({ ...prev, [l.requisition_line_id]: e.target.value }))}
-                    style={excess > 0 ? { borderColor: 'var(--warning-500)', color: 'var(--warning-700)', fontWeight: 600 } : undefined}
-                  />
-                  {excess > 0 && (
-                    <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--warning-600)', marginTop: 3 }}>
-                      Requested {qty(l.requested_qty)} · Issue {qty(enteredQty)} · Extra {qty(excess)}
-                    </div>
-                  )}
-                </td>
+    <>
+      <Modal
+        open={open}
+        onClose={onClose}
+        busy={issue.isPending}
+        title="Issue material"
+        subtitle={`${requisition.requisition_no} · Stock availability is checked when you confirm — over-issue against the requested quantity is allowed, over-issue beyond current stock is not.`}
+        size="lg"
+        footer={
+          <>
+            <Button variant="ghost" onClick={onClose} disabled={issue.isPending}>Cancel</Button>
+            <Button variant="primary" loading={issue.isPending} disabled={!canSubmit || refreshing} onClick={submit}>
+              Issue material
+            </Button>
+          </>
+        }
+      >
+        {figuresMoved && (
+          <Banner tone="warning" block>
+            The issued quantities changed while this dialog was open: an issue was posted or reversed on this
+            requisition. The figures below are current and the quantities start again from what is pending. Check them
+            before issuing.
+          </Banner>
+        )}
+        <div className="table-wrap">
+          <table className="table table-compact">
+            <thead>
+              <tr>
+                <th>Item</th>
+                <th className="right">Requested</th>
+                <th className="right">Prev. Issued</th>
+                <th className="right">Pending</th>
+                <th className="right">Available Stock</th>
+                <th style={{ width: 120 }}>MLN Lot</th>
+                <th className="right" style={{ width: 130 }}>Issue Qty</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody>
+              {rows.map(({ line: l, enteredQty, excess }) => {
+                const isInt = isIntegerUom(l.uom_code);
+                const allocs = mlnAllocationsByLine[l.requisition_line_id];
+                return (
+                  <tr key={l.requisition_line_id}>
+                    <td>
+                      <div className="cell-strong">{l.item_code}</div>
+                      <div className="cell-wrap cell-muted" style={{ minWidth: 160, maxWidth: 280 }}>{l.item_description}</div>
+                    </td>
+                    <td className="right num">{qty(l.requested_qty)} {toShortUom(l.uom_code)}</td>
+                    <td className="right num">{qty(l.issued_qty)}</td>
+                    <td className="right num" style={{ fontWeight: 600, color: Number(l.pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)' }}>{qty(l.pending_qty)}</td>
+                    <td className="right num cell-muted">{l.available_stock != null ? qty(l.available_stock) : '—'}</td>
+                    <td>
+                      {allocs && allocs.length > 0 ? (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          icon={<Layers size={12} />}
+                          onClick={() => setActiveMlnLine(l)}
+                          title="Custom MLN allocation configured"
+                        >
+                          Manual ({allocs.length})
+                        </Button>
+                      ) : (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          icon={<Layers size={12} />}
+                          onClick={() => setActiveMlnLine(l)}
+                          title="Default: Oldest lots issued first (FIFO). Click to customize."
+                        >
+                          FIFO (Auto)
+                        </Button>
+                      )}
+                    </td>
+                    <td>
+                      <Input
+                        numeric
+                        type="number"
+                        integerOnly={isInt}
+                        step={isInt ? 1 : '0.0001'}
+                        min="0"
+                        className="input-sm"
+                        value={qtyByLine[l.requisition_line_id] ?? ''}
+                        placeholder="0"
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setQtyByLine((prev) => ({ ...prev, [l.requisition_line_id]: val }));
+                          // Invalidate manual allocations when quantity changes
+                          if (mlnAllocationsByLine[l.requisition_line_id]) {
+                            setMlnAllocationsByLine((prev) => {
+                              const next = { ...prev };
+                              delete next[l.requisition_line_id];
+                              return next;
+                            });
+                          }
+                        }}
+                        style={excess > 0 ? { borderColor: 'var(--warning-500)', color: 'var(--warning-700)', fontWeight: 600 } : undefined}
+                      />
+                      {excess > 0 && (
+                        <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--warning-600)', marginTop: 3 }}>
+                          Requested {qty(l.requested_qty)} · Issue {qty(enteredQty)} · Extra {qty(excess)}
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
 
-      <div style={{ marginTop: 'var(--sp-3)' }}>
-        <Input value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Remarks (optional)" />
-      </div>
+        <div style={{ marginTop: 'var(--sp-3)' }}>
+          <Input value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Remarks (optional)" />
+        </div>
 
-      {anyExcess && (
-        <div
-          role="alert"
-          className="row"
-          style={{
-            gap: 8, marginTop: 'var(--sp-3)', padding: 'var(--sp-3) var(--sp-4)',
-            background: 'var(--warning-50)', border: '1px solid var(--warning-100)',
-            borderRadius: 'var(--radius-sm)', alignItems: 'flex-start',
-          }}
-        >
-          <TriangleAlert size={16} style={{ color: 'var(--warning-600)', flexShrink: 0, marginTop: 1 }} />
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--warning-700)' }}>
-              Issue quantity is greater than the pending requested quantity for one or more lines.
-            </div>
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--warning-700)', marginTop: 3 }}>
-              This is allowed — Stores may issue more than was originally requested — but it is unusual. The only
-              hard limit is current stock, checked when you confirm.
-            </div>
-            <div style={{ marginTop: 8 }}>
-              <Checkbox
-                checked={confirmedExcess}
-                onChange={setConfirmedExcess}
-                label={<span style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--warning-700)' }}>I confirm this over-issue is intentional</span>}
-              />
+        {anyExcess && (
+          <div
+            role="alert"
+            className="row"
+            style={{
+              gap: 8, marginTop: 'var(--sp-3)', padding: 'var(--sp-3) var(--sp-4)',
+              background: 'var(--warning-50)', border: '1px solid var(--warning-100)',
+              borderRadius: 'var(--radius-sm)', alignItems: 'flex-start',
+            }}
+          >
+            <TriangleAlert size={16} style={{ color: 'var(--warning-600)', flexShrink: 0, marginTop: 1 }} />
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--warning-700)' }}>
+                Issue quantity is greater than the pending requested quantity for one or more lines.
+              </div>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--warning-700)', marginTop: 3 }}>
+                This is allowed — Stores may issue more than was originally requested — but it is unusual. The only
+                hard limit is current stock, checked when you confirm.
+              </div>
+              <div style={{ marginTop: 8 }}>
+                <Checkbox
+                  checked={confirmedExcess}
+                  onChange={setConfirmedExcess}
+                  label={<span style={{ fontSize: 'var(--text-xs)', fontWeight: 600, color: 'var(--warning-700)' }}>I confirm this over-issue is intentional</span>}
+                />
+              </div>
             </div>
           </div>
-        </div>
+        )}
+      </Modal>
+
+      {activeMlnLine && (
+        <MlnAllocationModal
+          open={Boolean(activeMlnLine)}
+          onClose={() => setActiveMlnLine(null)}
+          itemId={activeMlnLine.item_id}
+          itemCode={activeMlnLine.item_code}
+          itemDescription={activeMlnLine.item_description}
+          uomCode={activeMlnLine.uom_code}
+          targetIssueQty={qtyByLine[activeMlnLine.requisition_line_id] || 0}
+          initialAllocations={mlnAllocationsByLine[activeMlnLine.requisition_line_id]}
+          onConfirm={(allocs) => {
+            setMlnAllocationsByLine((prev) => ({
+              ...prev,
+              [activeMlnLine.requisition_line_id]: allocs,
+            }));
+          }}
+        />
       )}
-    </Modal>
+    </>
   );
 }

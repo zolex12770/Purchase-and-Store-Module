@@ -14,7 +14,11 @@ param(
   [Parameter(Mandatory = $true)][string]$Migration,
   [string]$DataRoot = (Join-Path $env:USERPROFILE 'ZolexERP'),
   [int]$SyncIntervalMinutes = 15,
-  [switch]$SkipBackupCheck
+  [switch]$SkipBackupCheck,
+  # Optional: a command run with the data copy's path appended, after the copy and BEFORE the swap
+  # (e.g. a check that opens a scratch copy of it and compares its applied migrations with dist-next).
+  # A non-zero exit restarts the old build and stops the deploy with nothing swapped.
+  [string]$VerifyCommand
 )
 $ErrorActionPreference = 'Stop'
 $here    = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -81,6 +85,15 @@ $src = Tree $data; $dst = Tree $copy
 if ($src -ne $dst) {
   pm2 start $app | Out-Null
   throw "The data copy does not match the source ($src vs $dst). Old build restarted; nothing was swapped."
+}
+if ($VerifyCommand) {
+  "verifying the data copy: $VerifyCommand"
+  & cmd /c "$VerifyCommand `"$copy`""
+  if ($LASTEXITCODE -ne 0) {
+    pm2 start $app | Out-Null
+    throw "The data copy check failed (exit $LASTEXITCODE). Old build restarted; nothing was swapped. The copy is kept at $copy."
+  }
+  'data copy verified'
 }
 
 # 4. Swap the build. The old build is KEPT as the rollback copy.

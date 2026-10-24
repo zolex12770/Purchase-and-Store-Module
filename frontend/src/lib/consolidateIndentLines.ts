@@ -27,6 +27,8 @@ export interface EligibleIndentLine {
   pending_qty: string;
   estimated_rate: string | null;
   uom_id: number | null;
+  line_remarks?: string | null;
+  remarks?: string | null;
 }
 
 export interface ConsolidatedSource {
@@ -42,6 +44,7 @@ export interface ConsolidatedLine {
   itemCode: string;
   itemDescription: string;
   itemSpecification: string;
+  remarks?: string;
   /** Sum of `indent_qty` across every contributing indent line. */
   indentQty: string;
   /** Sum of `pending_qty` across every contributing indent line — the default PO quantity. */
@@ -104,16 +107,21 @@ export function consolidateEligibleLines(rows: EligibleIndentLine[]): Consolidat
       indentLineNo: e.line_no, consumedQty: e.pending_qty,
     };
     const line = byItem.get(e.item_id);
+    const itemRemarks = (e.line_remarks || e.remarks || '').trim();
     if (line) {
       line.indentQty = addQty(line.indentQty, e.indent_qty);
       line.poQty = addQty(line.poQty, e.pending_qty);
       line.sources.push(source);
+      if (itemRemarks && !line.remarks?.includes(itemRemarks)) {
+        line.remarks = line.remarks ? `${line.remarks}; ${itemRemarks}` : itemRemarks;
+      }
     } else {
       byItem.set(e.item_id, {
         itemId: e.item_id,
         itemCode: e.item_code,
         itemDescription: e.item_description,
         itemSpecification: e.item_specification,
+        remarks: itemRemarks,
         indentQty: e.indent_qty,
         poQty: e.pending_qty,
         uomId: e.uom_id,

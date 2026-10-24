@@ -235,6 +235,7 @@ export interface ItemProfile {
   standardRate: string | null;
   reorderLevel: string | null;
   isActive: boolean;
+  qcRequired?: boolean;
   live: {
     openIndentQty: string;
     pendingGrnQty: string;
@@ -263,6 +264,11 @@ export interface SupplierProfile {
   currencyCode: string;
   contactPerson: string;
   isActive: boolean;
+  gstReturnType?: string;
+  accountGroup?: string;
+  qualityPersonName?: string;
+  qualityPersonMobile?: string;
+  qualityPersonEmail?: string;
 }
 
 export const fetchSupplierProfile = (id: number) => api.get<SupplierProfile>(`/suppliers/${id}/profile`);

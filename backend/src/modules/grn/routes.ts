@@ -33,7 +33,7 @@ import { NotFoundError, BusinessRuleError, ValidationError } from '../../core/er
 import { requirePermission } from '../../auth/middleware.js';
 import { audit, auditIn, actorFrom } from '../../core/audit.js';
 import { idempotent } from '../../core/idempotency.js';
-import { nextDocumentNumber, dateStamp, timeStamp, toDateOnly } from '../../domain/numbering.js';
+import { nextDocumentNumber, dateStamp, timeStamp, toDateOnly, resolveMatchingLookupId } from '../../domain/numbering.js';
 import { assertGrnTransition, assertGrnEditable, assertNotAlready, statusLabel, type GrnStatus } from '../../domain/status.js';
 import {
   lockPoLineBalance, assertGrnReceiptAllowed, recomputePoStatus, type PoLineBalance,
@@ -363,12 +363,16 @@ router.get(
               v.po_qty, v.received_qty, v.pending_grn_qty, v.rate, v.final_rate, v.amount,
               v.line_status, v.is_receivable, v.delivery_date, v.age_days,
               poh.remarks AS po_remarks,
+              COALESCE(pol.remarks, '') AS line_remarks,
+              COALESCE(i.qc_required, FALSE) AS qc_required,
               (SELECT string_agg(DISTINCT ih.indent_no, ', ' ORDER BY ih.indent_no)
                  FROM po_indent_sources pis JOIN purchase_indent_headers ih ON ih.id = pis.indent_id
                 WHERE pis.po_line_id = v.po_line_id) AS indent_no
          FROM v_po_line_balance v
          JOIN suppliers s ON s.id = v.supplier_id
+         LEFT JOIN items i ON i.id = v.item_id
          LEFT JOIN purchase_order_headers poh ON poh.id = v.po_id
+         LEFT JOIN purchase_order_lines pol ON pol.id = v.po_line_id
          LEFT JOIN lookups pt ON pt.id = v.po_type_id
          LEFT JOIN lookups u ON u.id = v.uom_id
          ${b.where()}
@@ -725,6 +729,7 @@ router.get(
               gl.accepted_qty, gl.rejected_qty, gl.receipt_location,
               gl.batch_no, gl.package_count, gl.packing_type, gl.expiry_date,
               gl.label_count, gl.label_qty, gl.label_allocations, gl.remarks, gl.uom_id,
+              COALESCE(gl.qc_required, FALSE) AS qc_required,
               u.code AS uom_code, u.name AS uom_name,
               b.po_id, poh.po_no, b.po_qty, b.received_qty, b.pending_grn_qty, b.final_rate AS po_final_rate,
               b.line_no AS po_line_no,
@@ -787,6 +792,7 @@ const grnLineSchema = z.object({
   labelAllocations: z.array(numLike).nullable().optional(),
   location: z.string().trim().max(120).default(''),
   remarks: z.string().trim().max(500).default(''),
+  qcRequired: z.boolean().optional(),
 }).refine(
   (l) => l.acceptedQty == null || l.rejectedQty == null
     || Math.abs(Number(l.acceptedQty) + Number(l.rejectedQty) - Number(l.grnQty)) < 0.0005,
@@ -932,7 +938,7 @@ interface ResolvedLine {
   poLineBalance: PoLineBalance | null; // null for a Direct-mode line
   itemSnapshot: {
     id: number; item_code: string; item_description: string; item_specification: string;
-    uom_id: number | null; rate: string;
+    uom_id: number | null; rate: string; qc_required: boolean;
   };
 }
 
@@ -960,20 +966,37 @@ async function resolveGrnLines(
       takes.add(balance, toQty(line.grnQty), prior);
       poIdsTouched.add(Number(balance.po_id));
       supplierIdsSeen.set(Number(balance.supplier_id), balance.po_no);
+      if ((!line.remarks || line.remarks.trim() === '') && line.poLineId) {
+        const pol = await txQueryOne<{ remarks: string }>(
+          tx,
+          'SELECT remarks FROM purchase_order_lines WHERE id = $1',
+          [line.poLineId],
+        );
+        if (pol?.remarks) {
+          line.remarks = pol.remarks.trim();
+        }
+      }
+      const itemRow = await txQueryOne<{ qc_required: boolean }>(
+        tx,
+        'SELECT COALESCE(qc_required, FALSE) AS qc_required FROM items WHERE id = $1',
+        [balance.item_id],
+      );
       resolved.push({
         line, poLineBalance: balance,
         itemSnapshot: {
           id: balance.item_id, item_code: balance.item_code, item_description: balance.item_description,
           item_specification: balance.item_specification ?? '', uom_id: balance.uom_id, rate: balance.final_rate,
+          qc_required: Boolean(itemRow?.qc_required),
         },
       });
     } else {
       const item = await txQueryOne<{
         id: number; item_code: string; item_description: string; item_specification: string;
-        uom_id: number | null; standard_rate: string | null; is_active: boolean;
+        uom_id: number | null; standard_rate: string | null; is_active: boolean; qc_required: boolean;
       }>(
         tx,
-        `SELECT id, item_code, item_description, item_specification, uom_id, standard_rate, is_active
+        `SELECT id, item_code, item_description, item_specification, uom_id, standard_rate, is_active,
+                COALESCE(qc_required, FALSE) AS qc_required
            FROM items WHERE id = $1 AND deleted_at IS NULL`,
         [line.itemId],
       );
@@ -991,6 +1014,7 @@ async function resolveGrnLines(
         itemSnapshot: {
           id: item.id, item_code: item.item_code, item_description: item.item_description,
           item_specification: item.item_specification ?? '', uom_id: item.uom_id, rate: toRate(rate),
+          qc_required: Boolean(item.qc_required),
         },
       });
     }
@@ -1014,21 +1038,38 @@ async function resolveGrnLines(
   return { resolved, supplierId, poIdsTouched };
 }
 
+let grnLinesQcEnsured = false;
+async function ensureGrnLinesQcRequired(tx: Queryable) {
+  if (grnLinesQcEnsured) return;
+  try {
+    await tx.query('ALTER TABLE grn_lines ADD COLUMN IF NOT EXISTS qc_required BOOLEAN');
+    await tx.query('ALTER TABLE grn_lines ALTER COLUMN qc_required DROP NOT NULL');
+    await tx.query('ALTER TABLE grn_lines ALTER COLUMN qc_required DROP DEFAULT');
+    grnLinesQcEnsured = true;
+  } catch {
+    // Ignore error
+  }
+}
+
 /** Inserts the lines, numbered from `firstLineNo`, and returns their ids in line order. */
 async function insertGrnLines(tx: Queryable, grnId: number, resolved: ResolvedLine[], firstLineNo = 1): Promise<number[]> {
+  await ensureGrnLinesQcRequired(tx);
   const ids: number[] = [];
   for (const [i, r] of resolved.entries()) {
     const { line, itemSnapshot: s } = r;
     const allocationsJson = line.labelAllocations && line.labelAllocations.length > 0
       ? JSON.stringify(line.labelAllocations)
       : null;
+    const effectiveQcRequired = line.qcRequired !== undefined
+      ? Boolean(line.qcRequired)
+      : Boolean(s.qc_required);
     const row = await txQueryOne<{ id: number }>(
       tx,
       `INSERT INTO grn_lines
          (grn_id, line_no, po_line_id, item_id, item_code, item_description, item_specification,
           grn_qty, invoice_qty, uom_id, rate, accepted_qty, rejected_qty, receipt_location,
-          batch_no, package_count, packing_type, expiry_date, label_count, label_qty, remarks, label_allocations)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
+          batch_no, package_count, packing_type, expiry_date, label_count, label_qty, remarks, label_allocations, qc_required)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
        RETURNING id`,
       [
         grnId, firstLineNo + i, r.poLineBalance ? line.poLineId : null, s.id, s.item_code, s.item_description, s.item_specification,
@@ -1046,6 +1087,7 @@ async function insertGrnLines(tx: Queryable, grnId: number, resolved: ResolvedLi
         line.labelQty == null || line.labelQty === '' ? null : toQty(line.labelQty),
         line.remarks,
         allocationsJson,
+        effectiveQcRequired,
       ],
     );
     ids.push(row!.id);
@@ -1069,11 +1111,12 @@ interface LineToReceive extends GrnLineForStock {
 }
 
 async function loadLinesToReceive(tx: Queryable, grnId: number, lineIds?: number[]): Promise<LineToReceive[]> {
+  await ensureGrnLinesQcRequired(tx);
   return txQuery<LineToReceive>(
     tx,
     `SELECT gl.id, gl.line_no, gl.po_line_id, gl.item_id, gl.item_code, gl.item_description,
             gl.grn_qty, gl.accepted_qty, gl.uom_id, gl.batch_no, gl.receipt_location,
-            COALESCE(i.qc_required, FALSE) AS qc_required
+            COALESCE(gl.qc_required, i.qc_required, FALSE) AS qc_required
        FROM grn_lines gl
        LEFT JOIN items i ON i.id = gl.item_id
       WHERE gl.grn_id = $1 ${lineIds ? 'AND gl.id = ANY($2::bigint[])' : ''}
@@ -1102,6 +1145,19 @@ async function receiveLines(
         grnId: grn.id, grnNo: grn.grnNo, grnDate: grn.grnDate, supplierId: grn.supplierId, srNo: line.line_no, userId,
       });
       inwarded += 1;
+      continue;
+    }
+    const existingQc = await txQueryOne<{ id: number }>(
+      tx,
+      `SELECT id FROM qc_inspections WHERE grn_line_id = $1 AND status <> 'CANCELLED' LIMIT 1`,
+      [line.id],
+    );
+    if (existingQc) {
+      await tx.query(
+        'UPDATE qc_inspections SET received_qty = $2, updated_at = now() WHERE id = $1',
+        [existingQc.id, line.grn_qty],
+      );
+      heldForQc += 1;
       continue;
     }
     supplierName ??= (await txQueryOne<{ supplier_name: string }>(
@@ -1229,7 +1285,41 @@ router.post(
         }
       }
 
-      const grnNo = await nextDocumentNumber(tx, 'GRN', when, { typeId: body.grnTypeId });
+      let effectiveGrnTypeId = body.grnTypeId ?? null;
+      if (!effectiveGrnTypeId && headerPoId) {
+        const po = await txQueryOne<{ po_type_id: number | null }>(
+          tx,
+          'SELECT po_type_id FROM purchase_order_headers WHERE id = $1',
+          [headerPoId],
+        );
+        if (po?.po_type_id) {
+          effectiveGrnTypeId = await resolveMatchingLookupId(tx, po.po_type_id, 'GRN_TYPE');
+        }
+      } else if (!effectiveGrnTypeId && poIdsTouched.size > 0) {
+        const firstPoId = [...poIdsTouched][0]!;
+        const po = await txQueryOne<{ po_type_id: number | null }>(
+          tx,
+          'SELECT po_type_id FROM purchase_order_headers WHERE id = $1',
+          [firstPoId],
+        );
+        if (po?.po_type_id) {
+          effectiveGrnTypeId = await resolveMatchingLookupId(tx, po.po_type_id, 'GRN_TYPE');
+        }
+      } else if (!effectiveGrnTypeId && body.lines.length > 0) {
+        const firstItemId = body.lines[0]?.itemId;
+        if (firstItemId) {
+          const item = await txQueryOne<{ indent_type_id: number | null }>(
+            tx,
+            'SELECT indent_type_id FROM items WHERE id = $1',
+            [firstItemId],
+          );
+          if (item?.indent_type_id) {
+            effectiveGrnTypeId = await resolveMatchingLookupId(tx, item.indent_type_id, 'GRN_TYPE');
+          }
+        }
+      }
+
+      const grnNo = await nextDocumentNumber(tx, 'GRN', when, { typeId: effectiveGrnTypeId ?? body.grnTypeId });
       const status: GrnStatus = body.post ? 'POSTED' : 'DRAFT';
 
       // Saved as a draft first; posting it is postGrn's job, the same step as
@@ -1244,7 +1334,7 @@ router.post(
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'DRAFT',$18,$18)
          RETURNING id`,
         [
-          grnNo, dateStamp(when), timeStamp(), headerPoId, supplierId, body.grnTypeId ?? null,
+          grnNo, dateStamp(when), timeStamp(), headerPoId, supplierId, effectiveGrnTypeId ?? body.grnTypeId ?? null,
           body.invoiceNo, body.invoiceDate ?? null, body.challanNo, body.challanDate ?? null, body.vehicleNo,
           body.transporterName, body.driverName, body.lrNo, body.lrDate ?? null,
           body.receivedByUserId ?? userId, body.remarks, userId,
@@ -1473,7 +1563,8 @@ async function updatePostedGrn(
             SET grn_qty = $2, invoice_qty = $3, accepted_qty = $4, rejected_qty = $5,
                 receipt_location = $6, batch_no = $7, package_count = $8, packing_type = $9,
                 expiry_date = $10, label_count = $11, label_qty = $12, remarks = $13,
-                rate = COALESCE($14, rate), label_allocations = $15, updated_at = now()
+                rate = COALESCE($14, rate), label_allocations = $15,
+                qc_required = COALESCE($16, qc_required), updated_at = now()
           WHERE id = $1`,
         [
           existing.id, newGrnQty,
@@ -1485,6 +1576,7 @@ async function updatePostedGrn(
           line.labelCount == null || line.labelCount === '' ? null : toQty(line.labelCount),
           line.labelQty == null || line.labelQty === '' ? null : toQty(line.labelQty),
           line.remarks, newRate, allocationsJson,
+          line.qcRequired !== undefined ? Boolean(line.qcRequired) : null,
         ],
       );
 
@@ -1903,12 +1995,14 @@ async function buildDocument(id: number): Promise<GrnDocumentData> {
   const lines = await query<Record<string, unknown>>(
     `SELECT gl.line_no, gl.item_code, gl.item_description, gl.item_specification,
             gl.grn_qty, gl.invoice_qty, gl.rate, gl.amount, gl.batch_no, gl.receipt_location,
+            gl.remarks, i.hsn_code,
             u.code AS uom_code,
             (SELECT string_agg(DISTINCT poh.po_no, ', ') FROM purchase_order_lines pol
                JOIN purchase_order_headers poh ON poh.id = pol.po_id WHERE pol.id = gl.po_line_id) AS po_no,
             (SELECT string_agg(DISTINCT ih.indent_no, ', ') FROM po_indent_sources pis
                JOIN purchase_indent_headers ih ON ih.id = pis.indent_id WHERE pis.po_line_id = gl.po_line_id) AS indent_no
        FROM grn_lines gl
+       JOIN items i ON i.id = gl.item_id
        LEFT JOIN lookups u ON u.id = gl.uom_id
       WHERE gl.grn_id = $1
       ORDER BY gl.line_no`,
@@ -1934,6 +2028,8 @@ async function buildDocument(id: number): Promise<GrnDocumentData> {
       line_no: Number(l.line_no), item_code: String(l.item_code), item_description: String(l.item_description),
       item_specification: String(l.item_specification ?? ''), po_no: (l.po_no as string | null) ?? null,
       indent_no: (l.indent_no as string | null) ?? null, uom_code: l.uom_code as string | null,
+      hsn_code: l.hsn_code ? String(l.hsn_code) : null,
+      remarks: l.remarks ? String(l.remarks) : null,
       batch_no: String(l.batch_no ?? ''), receipt_location: String(l.receipt_location ?? ''),
       grn_qty: String(l.grn_qty), invoice_qty: l.invoice_qty == null ? null : String(l.invoice_qty),
       rate: String(l.rate), amount: String(l.amount),

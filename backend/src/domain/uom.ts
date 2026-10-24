@@ -134,6 +134,20 @@ export function toShortUom(raw?: string | null): string {
   return UOM_SHORT_MAP[key] ?? clean;
 }
 
+const COUNTABLE_INTEGER_UNITS = new Set([
+  'Nos', 'Pcs', 'Set', 'Pair', 'Box', 'Pkt', 'Can', 'Bag', 'Drum', 'Btl', 'Tube', 'Sheet', 'Lot',
+]);
+
+/**
+ * Whether a UOM is a discrete countable unit requiring whole-number integer quantities.
+ * Continuous units (Kg, Gm, Ton, Mtr, Cm, Mm, Ft, Inch, Ltr, Ml, Sqm, etc.) return false.
+ */
+export function isIntegerUom(raw?: string | null): boolean {
+  if (!raw) return false;
+  const short = toShortUom(raw);
+  return COUNTABLE_INTEGER_UNITS.has(short);
+}
+
 /**
  * Whether quantities recorded in units `a` and `b` may be added together.
  *

@@ -58,6 +58,7 @@ export const SCREEN_ACCESS = {
   '/inventory/direct-issue': { permission: 'direct_issue.view' },
   // backend admin/data-management.routes.ts: router.use(requirePermission('system.admin'))
   '/admin/data-management': { permission: 'system.admin' },
+  '/gstin-lookup': { permission: 'supplier.view', anyOf: ['supplier.view', 'item.view', 'po.view', 'grn.view', 'requisition.view'] },
 } satisfies Record<string, Access>;
 
 const INVENTORY_VIEW = SCREEN_ACCESS['/inventory'].anyOf;
@@ -95,6 +96,13 @@ export const NAV: NavEntry[] = [
     ],
   },
   {
+    to: '/gstin-lookup',
+    label: 'GSTIN Lookup',
+    icon: <ShieldCheck size={16} />,
+    hue: 'var(--module-master)',
+    ...SCREEN_ACCESS['/gstin-lookup'],
+  },
+  {
     label: 'Purchase indent', icon: <FileText size={16} />, base: '/indents', hue: 'var(--module-indent)',
     items: [
       { to: '/indents', label: 'All indents', icon: <FileText size={14} />, permission: 'indent.view' },
@@ -105,7 +113,7 @@ export const NAV: NavEntry[] = [
     label: 'Purchase order', icon: <ShoppingCart size={16} />, base: '/purchase-orders', hue: 'var(--module-po)',
     items: [
       { to: '/purchase-orders', label: 'All purchase orders', icon: <ShoppingCart size={14} />, permission: 'po.view' },
-      { to: '/purchase-orders/awaiting', label: 'Indents ready for PO', icon: <ClipboardList size={14} />, permission: 'po.create' },
+      { to: '/purchase-orders/awaiting', label: 'Indent Pending For PO', icon: <ClipboardList size={14} />, permission: 'po.create' },
       { to: '/purchase-orders/pending', label: 'Open POs', icon: <CircleAlert size={14} />, permission: 'po.view' },
       { to: '/purchase-orders/complete', label: 'Completed POs', icon: <PackageCheck size={14} />, permission: 'po.view' },
       { to: '/purchase-orders/analysis', label: 'PO analysis', icon: <BarChart3 size={14} />, ...analysisRights('po') },

@@ -4,19 +4,19 @@
  * Header, lines with live balances, approval history, and the purchase orders the
  * indent produced — the drill-down §14 requires from a document to what it became.
  */
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft, Pencil, Send, CheckCircle2, XCircle, Ban, Printer,
-  ShoppingCart, RotateCcw, Trash2, History,
+  ShoppingCart, RotateCcw, Trash2, History, Eye, Download,
 } from 'lucide-react';
-import { api } from '../../lib/api';
+import { api, fetchHtml, downloadFile } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader, PrintHeader } from '../../layout/AppShell';
 import {
-  Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog, DetailItem, DetailGrid, LoadingBlock, ErrorState, ProgressBar,
+  Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog, DetailItem, DetailGrid, LoadingBlock, ErrorState, ProgressBar, Modal,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
 import { money, qty, formatDate, formatDateTime, count, text, statusLabel } from '../../lib/format';
@@ -84,6 +84,43 @@ export default function IndentDetail() {
 
   const [action, setAction] = useState<ActionKind | null>(null);
   const [reason, setReason] = useState('');
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewHtml, setPreviewHtml] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
+  const previewFrameRef = useRef<HTMLIFrameElement>(null);
+
+  const openPreview = async () => {
+    setPreviewOpen(true);
+    setPreviewLoading(true);
+    try {
+      const html = await fetchHtml(`/indents/${id}/print-view`);
+      setPreviewHtml(html);
+    } catch (err) {
+      toast.fromError(err, 'Could not load the Indent preview');
+      setPreviewOpen(false);
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
+
+  const printFromPreview = () => {
+    const win = previewFrameRef.current?.contentWindow;
+    if (!win) return;
+    win.focus();
+    win.print();
+  };
+
+  const downloadPdf = async () => {
+    setDownloading(true);
+    try {
+      await downloadFile(`/indents/${id}/pdf`, `${data?.indent_no ?? 'purchase-indent'}.pdf`);
+    } catch (err) {
+      toast.fromError(err, 'Could not download the PDF');
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['indent', id],
@@ -147,7 +184,8 @@ export default function IndentDetail() {
         actions={
           <>
             <Button variant="ghost" size="sm" icon={<ArrowLeft size={13} />} onClick={() => navigate('/indents')}>Back</Button>
-            <Button variant="secondary" size="sm" icon={<Printer size={13} />} onClick={() => window.print()}>Print</Button>
+            <Button variant="secondary" size="sm" icon={<Eye size={13} />} onClick={() => void openPreview()}>Print / View</Button>
+            <Button variant="secondary" size="sm" icon={<Download size={13} />} loading={downloading} onClick={() => void downloadPdf()}>Download PDF</Button>
 
             {(isDraft || isPending) && (can('indent.edit') || can('indent.approve')) && (
               <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => navigate(`/indents/${id}/edit`)}>Edit</Button>
@@ -307,6 +345,11 @@ export default function IndentDetail() {
                       <div className="cell-strong cell-wrap">{l.item_description}</div>
                       {l.item_specification && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>{l.item_specification}</div>
+                      )}
+                      {l.remarks && (
+                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--ink-700)', fontStyle: 'italic', marginTop: 2 }}>
+                          Remark: {l.remarks}
+                        </div>
                       )}
                       <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)', marginTop: 2 }}>
                         {[l.department_name, l.cost_centre_name].filter(Boolean).join(' · ')}
@@ -468,6 +511,32 @@ export default function IndentDetail() {
             : <>Draft <strong>{data.indent_no}</strong> will be permanently deleted.</>
         }
       />
+
+      <Modal
+        open={previewOpen}
+        onClose={() => { setPreviewOpen(false); setPreviewHtml(null); }}
+        title={`Purchase Indent — ${data.indent_no}`}
+        subtitle="This is the same document generated as a PDF"
+        size="xl"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => { setPreviewOpen(false); setPreviewHtml(null); }}>Close</Button>
+            <Button variant="secondary" icon={<Printer size={14} />} onClick={printFromPreview} disabled={!previewHtml}>Print</Button>
+            <Button variant="primary" icon={<Download size={14} />} loading={downloading} onClick={() => void downloadPdf()}>Download PDF</Button>
+          </>
+        }
+      >
+        {previewLoading ? (
+          <LoadingBlock height={500} />
+        ) : (
+          <iframe
+            ref={previewFrameRef}
+            title={`Indent ${data.indent_no} preview`}
+            srcDoc={previewHtml ?? ''}
+            style={{ width: '100%', height: '72vh', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', background: '#fff' }}
+          />
+        )}
+      </Modal>
     </>
   );
 }

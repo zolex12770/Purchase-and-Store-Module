@@ -46,7 +46,7 @@ import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import {
   Button, Card, CardBody, CardHeader, Field, Input, Textarea, SearchSelect,
-  Modal, EmptyState, ErrorState, LoadingBlock,
+  Modal, EmptyState, ErrorState, LoadingBlock, Badge,
 } from '../../components/ui';
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
 import { StatTile } from '../../components/KpiCard';
@@ -59,6 +59,7 @@ import { qty, money, today, text, formatDate, count } from '../../lib/format';
 import {
   groupRows, groupState, toggleOne, toggleGroup, clearSelection,
 } from '../../lib/pickSelection';
+import { categoryTokenFromText, matchLookupByToken } from '../../lib/documentTypes';
 import {
   GRN_BLOCK, grnBlockReason, grnSupplierOf, selectAllPoLines, selectAllNote, grnSelectionText, grnFormStep,
   type GrnPickContext, type EligibleSupplier, groupPoSummary,
@@ -95,6 +96,8 @@ export interface PoItemRow {
   is_receivable: boolean;
   indent_no: string | null;
   po_remarks?: string | null;
+  line_remarks?: string | null;
+  qc_required?: boolean;
 }
 
 interface LineDraft {
@@ -134,6 +137,7 @@ interface LineDraft {
   labelAllocations?: string[];
   location: string;
   remarks: string;
+  qcRequired: boolean;
 }
 
 /**
@@ -163,6 +167,7 @@ interface GrnPayload {
     expiryDate: string | null; labelCount: string | null; labelQty: string | null;
     labelAllocations?: string[] | null;
     location: string; remarks: string;
+    qcRequired?: boolean;
   }[];
 }
 
@@ -184,12 +189,13 @@ const draftFromPoRow = (r: PoItemRow): LineDraft => ({
   uomId: r.uom_id, uomCode: r.uom_code,
   batchNo: '', packageCount: '', packingType: '', expiryDate: '', labelCount: '', labelQty: '',
   labelAllocations: undefined,
-  location: '', remarks: '',
+  location: '', remarks: r.line_remarks ?? '',
+  qcRequired: Boolean(r.qc_required),
 });
 
 /** Whether any of the optional per-line details has been filled in. */
 const hasDetails = (l: LineDraft) =>
-  Boolean(l.batchNo || l.packageCount || l.packingType || l.expiryDate || l.labelCount || l.labelQty || l.labelAllocations?.length || l.location || l.remarks);
+  Boolean(l.batchNo || l.packageCount || l.packingType || l.expiryDate || l.labelCount || l.labelQty || l.labelAllocations?.length || l.location || l.remarks || l.qcRequired);
 
 /**
  * One form per GRN: editing another GRN starts afresh, its own submission key included
@@ -224,6 +230,8 @@ function GrnFormView() {
   const [step, setStep] = useState<'select' | 'build'>(isEdit ? 'build' : 'select');
   const [grnDate, setGrnDate] = useState(today());
   const [grnTypeId, setGrnTypeId] = useState<number | null>(null);
+  const grnTypeManualRef = useRef(false);
+  const grnTypeAutoRef = useRef<number | null>(null);
   const [invoiceNo, setInvoiceNo] = useState('');
   const [invoiceDate, setInvoiceDate] = useState('');
   const [challanNo, setChallanNo] = useState('');
@@ -375,6 +383,22 @@ function GrnFormView() {
     [locationOptions.raw],
   );
 
+  // Auto-inherit GRN type from selected PO lines when not manually overridden
+  useEffect(() => {
+    if (isEdit || mode !== 'PO' || grnTypeManualRef.current || grnTypeOptions.options.length === 0) return;
+    const firstPoTypeName = lines.find((l) => l.poTypeName)?.poTypeName;
+    if (firstPoTypeName) {
+      const token = categoryTokenFromText(firstPoTypeName);
+      if (token) {
+        const match = matchLookupByToken(token, grnTypeOptions.options);
+        if (match != null && grnTypeId !== match) {
+          grnTypeAutoRef.current = match;
+          setGrnTypeId(match);
+        }
+      }
+    }
+  }, [isEdit, mode, lines, grnTypeOptions.options, grnTypeId]);
+
   /* ── Edit: load existing GRN ──────────────────────────────────────────── */
   const existing = useQuery({
     queryKey: ['grn-doc', id],
@@ -450,6 +474,7 @@ function GrnFormView() {
         labelQty: l.label_qty == null ? '' : String(l.label_qty),
         labelAllocations: labelAllocs,
         location: String(l.receipt_location ?? ''), remarks: String(l.remarks ?? ''),
+        qcRequired: Boolean(l.qc_required),
       };
     });
     setLines(loaded);
@@ -605,6 +630,7 @@ function GrnFormView() {
         batchNo: '', packageCount: '', packingType: '', expiryDate: '', labelCount: '', labelQty: '',
         labelAllocations: undefined,
         location: '', remarks: '',
+        qcRequired: Boolean(p.qcRequired),
       }]);
     } catch (err) {
       toast.fromError(err, 'Could not load item details');
@@ -662,6 +688,7 @@ function GrnFormView() {
       expiryDate: l.expiryDate || null, labelCount: l.labelCount || null, labelQty: l.labelQty || null,
       labelAllocations: l.labelAllocations && l.labelAllocations.length > 0 ? l.labelAllocations : null,
       location: l.location, remarks: l.remarks,
+      qcRequired: l.qcRequired,
     })),
   });
 
@@ -1403,7 +1430,10 @@ function GrnFormView() {
             </Field>
             <Field label="GRN type">
               <SearchSelect
-                value={grnTypeId} onChange={(v) => setGrnTypeId(v === null ? null : Number(v))}
+                value={grnTypeId} onChange={(v) => {
+                  grnTypeManualRef.current = true;
+                  setGrnTypeId(v === null ? null : Number(v));
+                }}
                 options={grnTypeChoices} placeholder="Select GRN type…" emptyText="No GRN types found. Ask the administrator to run the Google Sheets sync."
               />
             </Field>
@@ -1535,6 +1565,7 @@ function GrnFormView() {
                     <th className="right" style={{ width: 120 }}>Received Qty *</th>
                     <th className="right" style={{ width: 110 }}>Rate</th>
                     <th className="right" style={{ width: 110 }}>Amount</th>
+                    <th className="center" style={{ width: 95 }} title="Check to send line to Quality Inspection queue">QC Required</th>
                     <th style={{ width: 130 }} />
                   </tr>
                 </thead>
@@ -1542,7 +1573,7 @@ function GrnFormView() {
                   {lines.map((l, idx) => {
                     const over = l.pendingGrnQty != null && Number(l.grnQty || 0) > Number(l.pendingGrnQty) + 0.0001;
                     const open = openDetails.has(l.uid);
-                    const colCount = mode === 'PO' ? 11 : 10;
+                    const colCount = mode === 'PO' ? 12 : 11;
                     return [
                       <tr key={l.uid}>
                         <td className="cell-muted num grn-cell-index">{idx + 1}</td>
@@ -1606,19 +1637,6 @@ function GrnFormView() {
                               <AlertTriangle size={11} /> Only {qty(l.pendingGrnQty!)} pending
                             </div>
                           )}
-                          <div style={{ marginTop: 4 }}>
-                            <Button
-                              variant={l.labelAllocations && l.labelAllocations.length > 0 ? 'secondary' : 'ghost'}
-                              size="xs"
-                              icon={<Tag size={12} />}
-                              onClick={() => setLabelModalLineUid(l.uid)}
-                              title="Allocate custom quantity per label"
-                            >
-                              {l.labelAllocations && l.labelAllocations.length > 0
-                                ? `Labels (${l.labelAllocations.length}) ✓`
-                                : 'Label Qty'}
-                            </Button>
-                          </div>
                         </td>
                         <td data-label="Rate">
                           {mode === 'DIRECT' ? (
@@ -1630,6 +1648,19 @@ function GrnFormView() {
                           )}
                         </td>
                         <td className="right num cell-strong" data-label="Amount">{money(amountOf(l))}</td>
+                        <td className="center" data-label="QC Required" style={{ textAlign: 'center' }}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 'var(--text-xs)' }}>
+                            <input
+                              type="checkbox"
+                              checked={l.qcRequired}
+                              onChange={(e) => updateLine(l.uid, { qcRequired: e.target.checked })}
+                              style={{ cursor: 'pointer', width: 16, height: 16 }}
+                            />
+                            <span style={{ fontWeight: l.qcRequired ? 600 : 400, color: l.qcRequired ? 'var(--warning-700)' : 'var(--text-muted)' }}>
+                              {l.qcRequired ? 'QC' : 'Direct'}
+                            </span>
+                          </label>
+                        </td>
                         <td className="right grn-cell-actions">
                           <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }}>
                             <Button variant="ghost" size="sm" onClick={() => toggleDetails(l.uid)}
@@ -1677,13 +1708,13 @@ function GrnFormView() {
                                 </div>
                               </Field>
                               <Field label="Qty per label">
-                                <Input
-                                  numeric type="number" min="0" step="0.0001" className="input-sm"
-                                  value={l.labelAllocations && l.labelAllocations.length > 0 ? 'Custom allocated' : l.labelQty}
-                                  disabled={Boolean(l.labelAllocations && l.labelAllocations.length > 0)}
-                                  placeholder={l.labelAllocations && l.labelAllocations.length > 0 ? 'Custom' : '0'}
-                                  onChange={(e) => updateLine(l.uid, { labelQty: e.target.value })}
-                                />
+                                <div style={{ padding: '6px 8px', fontSize: 'var(--text-sm)', color: 'var(--text-muted)', fontWeight: 500, minHeight: 32, display: 'flex', alignItems: 'center' }}>
+                                  {l.labelAllocations && l.labelAllocations.length > 0
+                                    ? 'Custom allocated'
+                                    : Number(l.labelCount) > 0 && Number(l.grnQty) > 0
+                                      ? (Number(l.grnQty) / Number(l.labelCount)).toFixed(2)
+                                      : '—'}
+                                </div>
                               </Field>
                               <Field label="Location">
                                 <SearchSelect
@@ -1694,6 +1725,19 @@ function GrnFormView() {
                                 />
                               </Field>
                               <Field label="Remark"><Input className="input-sm" value={l.remarks} onChange={(e) => updateLine(l.uid, { remarks: e.target.value })} /></Field>
+                              <Field label="Quality Check">
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', paddingTop: 6 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={l.qcRequired}
+                                    onChange={(e) => updateLine(l.uid, { qcRequired: e.target.checked })}
+                                    style={{ cursor: 'pointer', width: 16, height: 16 }}
+                                  />
+                                  <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>
+                                    QC Required (Hold line for inspection before stock inward)
+                                  </span>
+                                </label>
+                              </Field>
                             </div>
                           </td>
                         </tr>
@@ -1814,6 +1858,7 @@ function GrnFormView() {
                 <th className="right">Received now</th>
                 {mode === 'PO' && <th className="right">Left after this</th>}
                 <th className="right">Amount</th>
+                <th className="center" style={{ width: 110 }}>Quality Check</th>
               </tr>
             </thead>
             <tbody>
@@ -1832,13 +1877,21 @@ function GrnFormView() {
                     </td>
                   )}
                   <td className="right num">{money(amountOf(l))}</td>
+                  <td className="center">
+                    {l.qcRequired ? (
+                      <Badge tone="warning" plain>QC Required</Badge>
+                    ) : (
+                      <span className="cell-muted" style={{ fontSize: 'var(--text-xs)' }}>Direct to Stock</span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
             <tfoot>
               <tr>
-                <td colSpan={mode === 'PO' ? 5 : 2} className="right">Total amount</td>
+                <td colSpan={mode === 'PO' ? 6 : 3} className="right">Total amount</td>
                 <td className="right num">{money(totals.amount)}</td>
+                <td />
               </tr>
             </tfoot>
           </table>

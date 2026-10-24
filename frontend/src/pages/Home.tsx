@@ -99,7 +99,7 @@ export default function Home() {
     },
     {
       key: 'ready-for-po', show: can('po.create'), count: readyForPo,
-      title: 'Indents Ready for PO',
+      title: 'Indent Pending For PO',
       hint: 'Approved indent items that do not have a purchase order yet.',
       action: 'Create PO', accent: 'var(--module-po)', to: '/purchase-orders/awaiting',
     },

@@ -162,4 +162,10 @@ export function handleFormKeyDown(
       }
     }
   }
+
+  // Prevent ArrowUp/ArrowDown from mutating number inputs when not handled by table navigation
+  // (e.g. inputs outside tables, or at table boundary where no adjacent row was found)
+  if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && target instanceof HTMLInputElement && (target.type === 'number' || target.inputMode === 'numeric' || target.inputMode === 'decimal')) {
+    e.preventDefault();
+  }
 }

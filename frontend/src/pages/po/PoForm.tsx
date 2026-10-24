@@ -62,6 +62,7 @@ import {
   type SavedPoState,
 } from '../../lib/poFromIndent';
 import { handleFormKeyDown } from '../../lib/keyboardNav';
+import { categoryTokenFromText, matchLookupByToken } from '../../lib/documentTypes';
 
 interface SourceRef {
   indentLineId: number;
@@ -91,6 +92,7 @@ interface PoLineDraft {
   rate: string;
   discountPct: string;
   gstPct: string;
+  remarks: string;
   liveQty: string | null;
   pendingGrnQty: string | null;
   sources: SourceRef[];
@@ -123,6 +125,7 @@ interface EligibleLine {
   suggested_supplier_id: number | null;
   suggested_supplier_name: string | null;
   indent_remarks?: string | null;
+  line_remarks?: string | null;
 }
 
 type Mode = 'choose' | 'indent' | 'direct';
@@ -138,7 +141,7 @@ interface PoPayload {
   remarks: string;
   lines: {
     id?: number; itemId: number | null; poQty: string; uomId: number | null; rate: string; discountPct: string; gstPct: string;
-    itemSpecification: string; deliveryDate: string | null; sources: { indentLineId: number; consumedQty: string }[];
+    itemSpecification: string; remarks: string; deliveryDate: string | null; sources: { indentLineId: number; consumedQty: string }[];
   }[];
   discount: Charge;
   freight: Charge;
@@ -158,6 +161,7 @@ const newLine = (): PoLineDraft => ({
   id: null, receivedQty: '0',
   itemId: null, itemCode: '', itemDescription: '', itemSpecification: '',
   indentQty: null, poQty: '', uomId: null, uomCode: null, rate: '', discountPct: '0', gstPct: '0',
+  remarks: '',
   liveQty: null, pendingGrnQty: null,
   sources: [], fullSources: [],
 });
@@ -246,6 +250,8 @@ export default function PoForm() {
   const [remarks, setRemarks] = useState('');
   const remarksManualRef = useRef(false);
   const remarksAutoRef = useRef<string | null>(null);
+  const poTypeManualRef = useRef(false);
+  const poTypeAutoRef = useRef<number | null>(null);
   // True once the user has explicitly chosen Payment Terms themselves — until
   // then, picking a supplier keeps it defaulted from the supplier master
   // (same auto-fill/override pattern as Department -> Cost Centre on Indent).
@@ -336,6 +342,24 @@ export default function PoForm() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [pickedKey],
   );
+
+  // Auto-inherit PO type from picked indents when not manually overridden
+  useEffect(() => {
+    if (isEdit || mode !== 'indent' || poTypeManualRef.current || poTypeBase.length === 0) return;
+    if (pickedIndentTypes.length === 0) {
+      if (poTypeAutoRef.current != null && poTypeId === poTypeAutoRef.current) setPoTypeId(null);
+      poTypeAutoRef.current = null;
+      return;
+    }
+    const token = categoryTokenFromText(pickedIndentTypes[0]!);
+    if (token) {
+      const match = matchLookupByToken(token, poTypeBase);
+      if (match != null && poTypeId !== match) {
+        poTypeAutoRef.current = match;
+        setPoTypeId(match);
+      }
+    }
+  }, [isEdit, mode, pickedIndentTypes, poTypeBase, poTypeId]);
 
   /* One supplier per purchase order (lib/poFromIndent.ts). The first ticked line whose
      indent names a supplier holds the PO to it; the indents naming another one are
@@ -454,6 +478,7 @@ export default function PoForm() {
           rate: old?.rate ?? c.estimatedRate ?? '',
           discountPct: old?.discountPct ?? '0',
           gstPct: old?.gstPct ?? '0',
+          remarks: old?.remarks || c.remarks || '',
           liveQty: old?.liveQty ?? null,
           pendingGrnQty: old?.pendingGrnQty ?? null,
           sources: sameSources ? old!.sources : c.sources,
@@ -632,6 +657,7 @@ export default function PoForm() {
         rate: String(l.rate ?? ''),
         discountPct: String(l.discount_pct ?? '0'),
         gstPct: String(l.gst_pct ?? '0'),
+        remarks: String(l.remarks ?? ''),
         liveQty: null,
         pendingGrnQty: null,
         sources: (l.sources ?? []).map((s) => ({
@@ -713,6 +739,7 @@ export default function PoForm() {
       itemId: l.itemId, poQty: l.poQty, uomId: l.uomId,
       rate: l.rate, discountPct: l.discountPct || '0', gstPct: l.gstPct || '0',
       itemSpecification: l.itemSpecification,
+      remarks: l.remarks.trim(),
       deliveryDate: expectedDate || null,
       sources: l.sources.map((s) => ({ indentLineId: s.indentLineId, consumedQty: s.consumedQty })),
     })),
@@ -1114,7 +1141,10 @@ export default function PoForm() {
             )}
             <Field label="PO type" error={errors.poTypeId}>
               <Select value={poTypeId ?? ''} placeholder="Select type"
-                      onChange={(e) => setPoTypeId(e.target.value ? Number(e.target.value) : null)}
+                      onChange={(e) => {
+                        poTypeManualRef.current = true;
+                        setPoTypeId(e.target.value ? Number(e.target.value) : null);
+                      }}
                       options={poTypes} />
             </Field>
             <Field label="PO date" required>
@@ -1221,6 +1251,7 @@ export default function PoForm() {
                       <th style={{ width: 190 }}>Item Code</th>
                       <th style={{ width: 220 }}>Item Description</th>
                       <th style={{ width: 190 }}>Item Specification</th>
+                      <th style={{ width: 160 }}>Remarks</th>
                       <th className="right" style={{ width: 120 }}>PO Qty</th>
                       <th className="right" style={{ width: 85 }}>Live Qty</th>
                       <th className="right" style={{ width: 110 }}>Pending GRN Qty</th>
@@ -1274,6 +1305,14 @@ export default function PoForm() {
                             onChange={(e) => updateLine(l.uid, { itemSpecification: e.target.value })}
                             placeholder="Specification for this PO"
                             title="Specific to this purchase order — does not change the Item Master"
+                          />
+                        </td>
+                        <td>
+                          <Input
+                            className="input-sm"
+                            value={l.remarks}
+                            onChange={(e) => updateLine(l.uid, { remarks: e.target.value })}
+                            placeholder="Line remark"
                           />
                         </td>
                         <td>
@@ -1333,7 +1372,7 @@ export default function PoForm() {
                   </tbody>
                   <tfoot>
                     <tr>
-                      <td colSpan={mode === 'indent' ? 5 : 4}>Totals</td>
+                      <td colSpan={mode === 'indent' ? 6 : 5}>Totals</td>
                       <td className="right num">{qty(totals.quantity)}</td>
                       <td colSpan={2} className="right cell-muted" style={{ fontWeight: 400 }}>
                         Gross {money(totals.gross)} · Line discount {money(totals.lineDiscount)}

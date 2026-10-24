@@ -27,7 +27,7 @@ import {
 } from '../../domain/status.js';
 import { toQty, dec } from '../../domain/money.js';
 import { recomputeRequisitionStatus } from '../../domain/quantities.js';
-import { issueRequisitionLine, reverseRequisitionIssueLine } from '../../domain/stock.js';
+import { issueRequisitionLine, reverseRequisitionIssueLine, ensureMlnIssueColumns } from '../../domain/stock.js';
 import { loadCompanySettings } from '../../domain/company.js';
 import { renderRequisitionDocumentHtml } from './requisition-document.js';
 import { renderIssueSlipHtml } from './issue-slip-document.js';
@@ -832,6 +832,10 @@ const issueLineSchema = z.object({
   expectedIssuedQty: z.union([z.number(), z.string()])
     .refine((v) => String(v).trim() !== '' && Number.isFinite(Number(v)) && Number(v) >= 0, 'Must be a quantity of zero or more.')
     .optional(),
+  mlnAllocations: z.array(z.object({
+    mlnNo: z.string().trim().min(1),
+    qty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Allocation quantity must be greater than zero.'),
+  })).optional(),
 });
 
 const issueSchema = z.object({
@@ -851,6 +855,7 @@ router.post(
     const when = new Date();
 
     const result = await withTransaction(async (tx) => {
+      await ensureMlnIssueColumns(tx);
       const header = await txQueryOne<{ id: number; requisition_no: string; status: RequisitionStatus }>(
         tx, 'SELECT id, requisition_no, status FROM requisition_headers WHERE id = $1 FOR UPDATE', [id],
       );
@@ -908,16 +913,25 @@ router.post(
         // Rule 8/24: the ONLY ceiling is current stock — issueRequisitionLine
         // enforces that atomically under the item row lock. Rule 24 (explicit):
         // NEVER check issueQty against requested/pending — over-issue is allowed.
-        await issueRequisitionLine(
+        const { resolvedAllocations } = await issueRequisitionLine(
           tx, { item_id: bal.item_id, uom_id: bal.uom_id }, issueQty,
-          { requisitionId: id, requisitionNo: header.requisition_no, issueId: issueHeader.id, issueSlipNo, issueDate: dateStamp(when), requisitionLineId: line.requisitionLineId, userId },
+          {
+            requisitionId: id,
+            requisitionNo: header.requisition_no,
+            issueId: issueHeader.id,
+            issueSlipNo,
+            issueDate: dateStamp(when),
+            requisitionLineId: line.requisitionLineId,
+            userId,
+            mlnAllocations: line.mlnAllocations,
+          },
         );
 
         await tx.query(
           `INSERT INTO requisition_issue_lines
-             (requisition_issue_id, requisition_line_id, item_id, requested_qty_snapshot, previously_issued_qty, issue_qty, uom_id, remarks)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-          [issueHeader.id, line.requisitionLineId, bal.item_id, bal.requested_qty, bal.issued_qty, issueQty, bal.uom_id, ''],
+             (requisition_issue_id, requisition_line_id, item_id, requested_qty_snapshot, previously_issued_qty, issue_qty, uom_id, remarks, mln_allocations)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [issueHeader.id, line.requisitionLineId, bal.item_id, bal.requested_qty, bal.issued_qty, issueQty, bal.uom_id, '', resolvedAllocations ? JSON.stringify(resolvedAllocations) : null],
         );
         issued.push({ itemCode: bal.item_code, issueQty });
       }
@@ -976,9 +990,15 @@ router.post(
       if (!slip) throw NotFoundError('Issue slip');
       if (slip.status === 'REVERSED') throw BusinessRuleError(`Issue slip ${slip.issue_slip_no} is already reversed.`);
 
-      const lines = await txQuery<{ item_id: number; uom_id: number | null; issue_qty: string; item_code: string }>(
+      const lines = await txQuery<{
+        item_id: number;
+        uom_id: number | null;
+        issue_qty: string;
+        item_code: string;
+        mln_allocations: any;
+      }>(
         tx,
-        `SELECT ril.item_id, ril.uom_id, ril.issue_qty, rl.item_code
+        `SELECT ril.item_id, ril.uom_id, ril.issue_qty, rl.item_code, ril.mln_allocations
            FROM requisition_issue_lines ril
            JOIN requisition_lines rl ON rl.id = ril.requisition_line_id
           WHERE ril.requisition_issue_id = $1
@@ -987,8 +1007,18 @@ router.post(
       );
       const today = dateStamp(new Date());
       for (const l of lines) {
+        let allocs: any = l.mln_allocations;
+        if (typeof allocs === 'string') {
+          try { allocs = JSON.parse(allocs); } catch { allocs = undefined; }
+        }
         await reverseRequisitionIssueLine(tx, { item_id: l.item_id, uom_id: l.uom_id }, l.issue_qty,
-          { requisitionId: id, issueSlipNo: slip.issue_slip_no, issueDate: today, userId });
+          {
+            requisitionId: id,
+            issueSlipNo: slip.issue_slip_no,
+            issueDate: today,
+            userId,
+            mlnAllocations: Array.isArray(allocs) ? allocs : undefined,
+          });
       }
       await tx.query(
         `UPDATE requisition_issues SET status = 'REVERSED', reversed_at = now(), reversed_by = $2, reversal_reason = $3

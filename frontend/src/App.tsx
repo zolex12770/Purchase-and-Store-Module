@@ -24,6 +24,7 @@ const Suppliers      = lazy(() => import('./pages/masters/Suppliers'));
 const Items          = lazy(() => import('./pages/masters/Items'));
 const Lookups        = lazy(() => import('./pages/masters/Lookups'));
 const StockReconciliation = lazy(() => import('./pages/masters/StockReconciliation'));
+const GstinLookupPage = lazy(() => import('./pages/gstin/GstinLookupPage'));
 const IndentList     = lazy(() => import('./pages/indent/IndentList'));
 const IndentForm     = lazy(() => import('./pages/indent/IndentForm'));
 const IndentDetail   = lazy(() => import('./pages/indent/IndentDetail'));
@@ -181,6 +182,7 @@ export default function App() {
                 <Route path="/masters/items/:id" element={guard('item.view', <Items />)} />
                 <Route path="/masters/lookups" element={guard('lookup.view', <Lookups />)} />
                 <Route path="/masters/stock-reconciliation" element={guard('item.view', <StockReconciliation />)} />
+                <Route path="/gstin-lookup" element={guardScreen('/gstin-lookup', <GstinLookupPage />)} />
 
                 <Route path="/indents" element={guard('indent.view', <IndentList />)} />
                 <Route path="/indents/new" element={guard('indent.create', <IndentForm />)} />

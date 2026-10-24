@@ -40,6 +40,11 @@ interface Supplier {
   pin_code: string;
   notes: string;
   is_active: boolean;
+  gst_return_type?: string;
+  account_group?: string;
+  quality_person_name?: string;
+  quality_person_mobile?: string;
+  quality_person_email?: string;
   po_count?: number;
   total_purchase_value?: string;
   last_po_date?: string | null;
@@ -55,6 +60,8 @@ const EMPTY: Partial<Supplier> = {
   supplier_name: '', address: '', state: '', city: '', country: 'India',
   mobile_no: '', email: '', gst_no: '', payment_terms: '', currency_code: 'INR',
   contact_person: '', pin_code: '', notes: '', is_active: true,
+  gst_return_type: '', account_group: '', quality_person_name: '',
+  quality_person_mobile: '', quality_person_email: '',
 };
 
 export default function Suppliers() {
@@ -126,6 +133,11 @@ export default function Suppliers() {
         paymentTerms: body.payment_terms, currencyCode: body.currency_code,
         contactPerson: body.contact_person, pinCode: body.pin_code,
         notes: body.notes, isActive: body.is_active ?? true,
+        gstReturnType: body.gst_return_type ?? '',
+        accountGroup: body.account_group ?? '',
+        qualityPersonName: body.quality_person_name ?? '',
+        qualityPersonMobile: body.quality_person_mobile ?? '',
+        qualityPersonEmail: body.quality_person_email ?? '',
       };
       return body.id
         ? api.put<Supplier>(`/suppliers/${body.id}`, payload)
@@ -316,6 +328,11 @@ export default function Suppliers() {
                 <DetailItem label="Email address">{text(detail.data.email)}</DetailItem>
                 <DetailItem label="Payment terms">{text(detail.data.payment_terms)}</DetailItem>
                 <DetailItem label="Country">{text(detail.data.country)}</DetailItem>
+                <DetailItem label="GST Return Type">{text(detail.data.gst_return_type)}</DetailItem>
+                <DetailItem label="Account Group">{text(detail.data.account_group)}</DetailItem>
+                <DetailItem label="Quality Person">{text(detail.data.quality_person_name)}</DetailItem>
+                <DetailItem label="Quality Mobile">{text(detail.data.quality_person_mobile)}</DetailItem>
+                <DetailItem label="Quality Email">{text(detail.data.quality_person_email)}</DetailItem>
                 <div style={{ gridColumn: '1 / -1' }}>
                   <DetailItem label="Address">
                     <span className="row" style={{ gap: 5, alignItems: 'flex-start' }}>
@@ -499,6 +516,74 @@ export default function Suppliers() {
                 {paymentTerms.map((o) => <option key={o.value} value={o.label}>{o.label}</option>)}
               </Select>
             </Field>
+
+            <Field label="GST Return Type" error={errors.gstReturnType} hint="Optional">
+              <Select
+                value={editing.gst_return_type ?? ''}
+                onChange={(e) => setEditing({ ...editing, gst_return_type: e.target.value })}
+                placeholder="Select GST return type (optional)"
+              >
+                <option value="">None / Not Specified</option>
+                <option value="Regular / Monthly">Regular / Monthly</option>
+                <option value="QRMP / Quarterly">QRMP / Quarterly</option>
+                <option value="Composition">Composition</option>
+                <option value="SEZ / Deemed Export">SEZ / Deemed Export</option>
+                <option value="Unregistered / Consumer">Unregistered / Consumer</option>
+                <option value="Input Service Distributor">Input Service Distributor</option>
+                <option value="Other">Other</option>
+              </Select>
+            </Field>
+
+            <Field label="Account Group" error={errors.accountGroup} hint="Optional">
+              <Select
+                value={editing.account_group ?? ''}
+                onChange={(e) => setEditing({ ...editing, account_group: e.target.value })}
+                placeholder="Select account group (optional)"
+              >
+                <option value="">None / Not Specified</option>
+                <option value="Sundry Creditors">Sundry Creditors</option>
+                <option value="Sundry Creditors - Raw Materials">Sundry Creditors - Raw Materials</option>
+                <option value="Sundry Creditors - Capital Goods">Sundry Creditors - Capital Goods</option>
+                <option value="Sundry Creditors - Services">Sundry Creditors - Services</option>
+                <option value="Sundry Creditors - Imported">Sundry Creditors - Imported</option>
+                <option value="Advances to Suppliers">Advances to Suppliers</option>
+                <option value="Other Liabilities">Other Liabilities</option>
+              </Select>
+            </Field>
+
+            <div className="field-span-full" style={{ marginTop: 'var(--sp-2)' }}>
+              <SectionTitle>Quality contact (Optional)</SectionTitle>
+            </div>
+
+            <Field label="Quality Person Name" error={errors.qualityPersonName} hint="Optional">
+              <Input
+                value={editing.quality_person_name ?? ''}
+                onChange={(e) => setEditing({ ...editing, quality_person_name: e.target.value })}
+                placeholder="e.g. Quality Manager / Contact Name"
+                maxLength={150}
+              />
+            </Field>
+
+            <Field label="Quality Person Mobile Number" error={errors.qualityPersonMobile} hint="Optional">
+              <Input
+                value={editing.quality_person_mobile ?? ''}
+                onChange={(e) => setEditing({ ...editing, quality_person_mobile: e.target.value })}
+                placeholder="e.g. 98765 43210"
+                type="tel"
+                maxLength={30}
+              />
+            </Field>
+
+            <Field label="Quality Person Gmail / Email Address" error={errors.qualityPersonEmail} hint="Optional">
+              <Input
+                value={editing.quality_person_email ?? ''}
+                onChange={(e) => setEditing({ ...editing, quality_person_email: e.target.value })}
+                placeholder="e.g. quality@supplier.com"
+                type="email"
+                maxLength={200}
+              />
+            </Field>
+
             <div className="field-span-full">
               <Checkbox
                 label="Active — appears in supplier dropdowns"

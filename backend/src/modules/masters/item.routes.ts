@@ -16,7 +16,10 @@ import {
 import { NotFoundError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
-import { toRate } from '../../domain/money.js';
+import { toRate, dec, toQty } from '../../domain/money.js';
+import { getEligibleMlnsForItem } from '../../domain/stock.js';
+import { isIntegerUom } from '../../domain/uom.js';
+import { getDatabase } from '../../db/index.js';
 
 const router = Router();
 
@@ -356,6 +359,47 @@ router.get(
         lastPurchaseRate: live?.last_purchase_rate ?? null,
         lastPurchaseDate: live?.last_purchase_date ?? null,
       },
+    });
+  }),
+);
+
+/* ── GET /items/:id/mlns — MLN-wise FIFO eligible lots ─────────────────────── */
+router.get(
+  '/:id/mlns',
+  requireAnyPermission('item.view', 'inventory.view', 'requisition.issue', 'direct_issue.create', 'direct_issue.view', 'requisition.view'),
+  asyncHandler(async (req, res) => {
+    const itemId = idParam(req);
+    const location = req.query.location ? String(req.query.location).trim() : undefined;
+
+    const item = await queryOne<{
+      id: number;
+      item_code: string;
+      item_description: string;
+      uom_code: string | null;
+      live_stock_qty: string;
+    }>(
+      `SELECT i.id, i.item_code, i.item_description, u.code AS uom_code, i.live_stock_qty
+         FROM items i
+         LEFT JOIN lookups u ON u.id = i.uom_id
+        WHERE i.id = $1 AND i.deleted_at IS NULL`,
+      [itemId],
+    );
+    if (!item) throw NotFoundError('Item');
+
+    const db = await getDatabase();
+    const mlns = await getEligibleMlnsForItem(db, itemId, location);
+    const mlnTotal = mlns.reduce((acc, m) => acc.plus(dec(m.availableQty)), dec(0));
+    const isInteger = isIntegerUom(item.uom_code);
+
+    sendOk(res, {
+      itemId: item.id,
+      itemCode: item.item_code,
+      itemDescription: item.item_description,
+      uomCode: item.uom_code,
+      isIntegerUom: isInteger,
+      liveStockQty: toQty(item.live_stock_qty),
+      mlnStockQty: toQty(mlnTotal),
+      mlns,
     });
   }),
 );

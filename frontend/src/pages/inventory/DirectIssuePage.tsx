@@ -11,7 +11,7 @@
 import { useState, useMemo, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Plus, Printer, Eye, Search, Trash2,
+  Plus, Printer, Eye, Search, Trash2, Layers,
 } from 'lucide-react';
 import { api, qs, fetchHtml, type PageMeta } from '../../lib/api';
 import { latestOnly } from '../../lib/latestOnly';
@@ -22,11 +22,12 @@ import { PageHeader } from '../../layout/AppShell';
 import { DataTable, type Column } from '../../components/DataTable';
 import { StatTile } from '../../components/KpiCard';
 import {
-  Button, Card, CardBody, Badge, Modal, Field, Textarea, LoadingBlock,
+  Button, Card, CardBody, Badge, Modal, Field, Textarea, LoadingBlock, Input,
 } from '../../components/ui';
-import { qty, formatDate, count, toShortUom } from '../../lib/format';
+import { qty, formatDate, count, toShortUom, isIntegerUom } from '../../lib/format';
 import { useLookupOptions, useUserOptions, type ItemOption } from '../../lib/masters';
 import { ItemSelect } from '../../components/MasterSelect';
+import { MlnAllocationModal, type MlnAllocationSelection } from '../../components/MlnAllocationModal';
 
 interface DirectIssueHeader {
   id: number;
@@ -40,6 +41,7 @@ interface DirectIssueHeader {
   department_name: string;
   cost_centre_id: number | null;
   cost_centre_name: string;
+  destination_location?: string | null;
   purpose: string;
   remarks: string;
   total_qty: string;
@@ -69,10 +71,11 @@ interface DirectIssuePayload {
   recipientUserId: number;
   departmentId: number | null;
   costCentreId: number | null;
+  destinationLocation?: string;
   issueDate: string;
   purpose: string;
   remarks: string;
-  lines: { itemId: number; issueQty: number; remarks: string }[];
+  lines: { itemId: number; issueQty: number; remarks: string; mlnAllocations?: MlnAllocationSelection[] }[];
 }
 
 interface LineDraft {
@@ -83,6 +86,7 @@ interface LineDraft {
   availableStock: number;
   issueQty: string;
   remarks: string;
+  mlnAllocations?: MlnAllocationSelection[];
 }
 
 export default function DirectIssuePage() {
@@ -108,12 +112,14 @@ export default function DirectIssuePage() {
   const [recipientUserId, setRecipientUserId] = useState<number | null>(null);
   const [departmentId, setDepartmentId] = useState<number | null>(null);
   const [costCentreId, setCostCentreId] = useState<number | null>(null);
+  const [destinationLocation, setDestinationLocation] = useState('');
   const [issueDate, setIssueDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [purpose, setPurpose] = useState('Machine maintenance & internal store issue');
   const [formRemarks, setFormRemarks] = useState('');
   const [lines, setLines] = useState<LineDraft[]>([
     { itemId: null, itemCode: '', itemDescription: '', uomCode: '', availableStock: 0, issueQty: '1', remarks: '' },
   ]);
+  const [activeMlnLineIndex, setActiveMlnLineIndex] = useState<number | null>(null);
 
   // Query: Direct Issues Register
   const queryParams = useMemo(() => ({
@@ -231,6 +237,7 @@ export default function DirectIssuePage() {
     setRecipientUserId(null);
     setDepartmentId(null);
     setCostCentreId(null);
+    setDestinationLocation('');
     setIssueDate(new Date().toISOString().slice(0, 10));
     setPurpose('Machine maintenance & internal store issue');
     setFormRemarks('');
@@ -266,6 +273,7 @@ export default function DirectIssuePage() {
         uomCode: selected.uom_code || 'NOS',
         availableStock: Number(selected.live_stock_qty ?? 0),
         issueQty: '1',
+        mlnAllocations: undefined,
       };
       return copy;
     });
@@ -281,7 +289,7 @@ export default function DirectIssuePage() {
   const handleLineQtyChange = (index: number, val: string) => {
     setLines((prev) => {
       const copy = [...prev];
-      copy[index] = { ...copy[index]!, issueQty: val };
+      copy[index] = { ...copy[index]!, issueQty: val, mlnAllocations: undefined };
       return copy;
     });
   };
@@ -326,6 +334,7 @@ export default function DirectIssuePage() {
       recipientUserId,
       departmentId,
       costCentreId,
+      destinationLocation: destinationLocation.trim(),
       issueDate,
       purpose,
       remarks: formRemarks,
@@ -333,6 +342,7 @@ export default function DirectIssuePage() {
         itemId: l.itemId!,
         issueQty: Number(l.issueQty),
         remarks: l.remarks,
+        mlnAllocations: l.mlnAllocations,
       })),
     });
   };
@@ -418,6 +428,16 @@ export default function DirectIssuePage() {
       align: 'right',
       width: '110px',
       render: (r) => <span className="num cell-strong">{qty(r.total_qty)}</span>,
+    },
+    {
+      key: 'destination_location',
+      header: 'Destination',
+      width: '130px',
+      render: (r) => (
+        <span style={{ fontSize: 'var(--text-xs)', color: r.destination_location ? 'inherit' : 'var(--text-muted)' }}>
+          {r.destination_location || '—'}
+        </span>
+      ),
     },
     {
       key: 'purpose',
@@ -688,6 +708,20 @@ export default function DirectIssuePage() {
             />
           </div>
 
+          <div>
+            <label style={{ fontSize: 'var(--text-xs)', fontWeight: 600, display: 'block', marginBottom: 4 }}>
+              Destination Location (Optional)
+            </label>
+            <input
+              className="input"
+              style={{ width: '100%', height: 34 }}
+              placeholder="e.g. Shop Floor / Bay 3 / Assembly Line (optional)"
+              value={destinationLocation}
+              onChange={(e) => setDestinationLocation(e.target.value)}
+              maxLength={200}
+            />
+          </div>
+
           {/* Line items table */}
           <div>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
@@ -701,76 +735,127 @@ export default function DirectIssuePage() {
               <table className="table" style={{ width: '100%', fontSize: 'var(--text-xs)' }}>
                 <thead>
                   <tr>
-                    <th style={{ width: '45%' }}>Select Item</th>
-                    <th style={{ width: '15%', textAlign: 'right' }}>Available</th>
-                    <th style={{ width: '18%', textAlign: 'right' }}>Issue Qty</th>
+                    <th style={{ width: '38%' }}>Select Item</th>
+                    <th style={{ width: '14%', textAlign: 'right' }}>Available</th>
+                    <th style={{ width: '14%' }}>MLN Lot</th>
+                    <th style={{ width: '16%', textAlign: 'right' }}>Issue Qty</th>
                     <th>Line Remarks</th>
                     <th style={{ width: '40px' }}></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {lines.map((l, idx) => (
-                    <tr key={idx}>
-                      <td style={{ minWidth: 240 }}>
-                        <ItemSelect
-                          value={l.itemId}
-                          selectedCode={l.itemCode}
-                          selectedDescription={l.itemDescription}
-                          onChange={(_id, it) => handleLineItemSelect(idx, it)}
-                        />
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        {l.itemId != null ? (
-                          <Badge tone={l.availableStock > 0 ? 'success' : 'danger'}>
-                            {qty(l.availableStock)} {toShortUom(l.uomCode)}
-                          </Badge>
-                        ) : '—'}
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <input
-                          type="number"
-                          step="0.01"
-                          min="0.01"
-                          max={l.availableStock > 0 ? l.availableStock : undefined}
-                          className="input"
-                          style={{
-                            width: '100%', height: 30, textAlign: 'right', fontSize: '12px',
-                            borderColor: Number(l.issueQty) > l.availableStock ? 'var(--danger-500)' : undefined,
-                          }}
-                          value={l.issueQty}
-                          onChange={(e) => handleLineQtyChange(idx, e.target.value)}
-                        />
-                      </td>
-                      <td>
-                        <input
-                          className="input"
-                          style={{ width: '100%', height: 30, fontSize: '11px' }}
-                          placeholder="Optional remarks"
-                          value={l.remarks}
-                          onChange={(e) => {
-                            const val = e.target.value;
-                            setLines((prev) => {
-                              const c = [...prev];
-                              c[idx] = { ...c[idx]!, remarks: val };
-                              return c;
-                            });
-                          }}
-                        />
-                      </td>
-                      <td style={{ textAlign: 'center' }}>
-                        <button
-                          onClick={() => handleRemoveLine(idx)}
-                          disabled={lines.length <= 1}
-                          style={{ color: 'var(--danger-500)', opacity: lines.length <= 1 ? 0.3 : 1 }}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {lines.map((l, idx) => {
+                    const isInt = isIntegerUom(l.uomCode);
+                    return (
+                      <tr key={idx}>
+                        <td style={{ minWidth: 220 }}>
+                          <ItemSelect
+                            value={l.itemId}
+                            selectedCode={l.itemCode}
+                            selectedDescription={l.itemDescription}
+                            onChange={(_id, it) => handleLineItemSelect(idx, it)}
+                          />
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          {l.itemId != null ? (
+                            <Badge tone={l.availableStock > 0 ? 'success' : 'danger'}>
+                              {qty(l.availableStock)} {toShortUom(l.uomCode)}
+                            </Badge>
+                          ) : '—'}
+                        </td>
+                        <td>
+                          {l.itemId != null ? (
+                            l.mlnAllocations && l.mlnAllocations.length > 0 ? (
+                              <Button
+                                size="xs"
+                                variant="secondary"
+                                icon={<Layers size={12} />}
+                                onClick={() => setActiveMlnLineIndex(idx)}
+                                title="Custom MLN allocation configured"
+                              >
+                                Manual ({l.mlnAllocations.length})
+                              </Button>
+                            ) : (
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                icon={<Layers size={12} />}
+                                onClick={() => setActiveMlnLineIndex(idx)}
+                                title="Default: Oldest lots issued first (FIFO). Click to customize."
+                              >
+                                FIFO (Auto)
+                              </Button>
+                            )
+                          ) : '—'}
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <Input
+                            numeric
+                            type="number"
+                            integerOnly={isInt}
+                            step={isInt ? 1 : '0.01'}
+                            min={isInt ? '1' : '0.01'}
+                            max={l.availableStock > 0 ? l.availableStock : undefined}
+                            className="input-sm"
+                            style={{
+                              width: '100%', height: 30, textAlign: 'right', fontSize: '12px',
+                              borderColor: Number(l.issueQty) > l.availableStock ? 'var(--danger-500)' : undefined,
+                            }}
+                            value={l.issueQty}
+                            onChange={(e) => handleLineQtyChange(idx, e.target.value)}
+                          />
+                        </td>
+                        <td>
+                          <input
+                            className="input"
+                            style={{ width: '100%', height: 30, fontSize: '11px' }}
+                            placeholder="Optional remarks"
+                            value={l.remarks}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setLines((prev) => {
+                                const c = [...prev];
+                                c[idx] = { ...c[idx]!, remarks: val };
+                                return c;
+                              });
+                            }}
+                          />
+                        </td>
+                        <td style={{ textAlign: 'center' }}>
+                          <button
+                            onClick={() => handleRemoveLine(idx)}
+                            disabled={lines.length <= 1}
+                            style={{ color: 'var(--danger-500)', opacity: lines.length <= 1 ? 0.3 : 1 }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
+
+            {activeMlnLineIndex !== null && lines[activeMlnLineIndex]?.itemId != null && (
+              <MlnAllocationModal
+                open={activeMlnLineIndex !== null}
+                onClose={() => setActiveMlnLineIndex(null)}
+                itemId={lines[activeMlnLineIndex]!.itemId!}
+                itemCode={lines[activeMlnLineIndex]!.itemCode}
+                itemDescription={lines[activeMlnLineIndex]!.itemDescription}
+                uomCode={lines[activeMlnLineIndex]!.uomCode}
+                targetIssueQty={lines[activeMlnLineIndex]!.issueQty || 0}
+                initialAllocations={lines[activeMlnLineIndex]!.mlnAllocations}
+                onConfirm={(allocs) => {
+                  setLines((prev) => {
+                    const copy = [...prev];
+                    copy[activeMlnLineIndex] = { ...copy[activeMlnLineIndex]!, mlnAllocations: allocs };
+                    return copy;
+                  });
+                }}
+              />
+            )}
           </div>
 
           <div>
@@ -829,6 +914,12 @@ export default function DirectIssuePage() {
                 <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>Department / Cost Centre</div>
                 <div>{detailData.department_name || '—'} / {detailData.cost_centre_name || '—'}</div>
               </div>
+              {detailData.destination_location && (
+                <div>
+                  <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>Destination Location</div>
+                  <div style={{ fontWeight: 600 }}>{detailData.destination_location}</div>
+                </div>
+              )}
             </div>
 
             {detailData.purpose && (

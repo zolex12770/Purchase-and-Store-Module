@@ -468,6 +468,11 @@ export default function PoDetail() {
                           {l.item_specification}
                         </div>
                       )}
+                      {l.remarks && (
+                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--warning-700)', marginTop: 2 }}>
+                          <strong>Note:</strong> {l.remarks}
+                        </div>
+                      )}
                       {/* SRS §11.3 — where did this quantity come from? */}
                       {l.sources.length > 0 && (
                         <div className="row" style={{ gap: 5, marginTop: 5, flexWrap: 'wrap' }}>
