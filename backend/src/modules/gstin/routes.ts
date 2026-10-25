@@ -28,7 +28,12 @@ import { auditIn, audit, actorFrom } from '../../core/audit.js';
 import {
   validateGstin, parseGstinStructure, toIsoDate, GSTIN_STATUSES, YES_NO_UNKNOWN, GST_STATE_CODES,
 } from './gstin.js';
-import { configuredProvider, runLookup, OFFICIAL_PORTAL_URL, type DetailKey, type GoodsOrService } from './provider.js';
+import {
+  configuredProvider, providerStatus, checkProviderConnection, runLookup, isAutomatedSource, OFFICIAL_PORTAL_URL, DETAIL_LABELS,
+  type DetailKey, type GoodsOrService, type TaxpayerDetails,
+} from './provider.js';
+import { providerSettingsFile } from './provider-settings.js';
+import { readGstnPayload } from './providers/gstn-payload.js';
 import { rememberLookup, recallLookup, type StoredLookup } from './lookup-store.js';
 import { toDateOnly } from '../../domain/numbering.js';
 
@@ -107,7 +112,8 @@ const saveRecordSchema = z.object({
   // Required: the status is what the portal showed; it is never assumed to be Active.
   status: z.string({ required_error: 'Choose the GSTIN status shown on the GST portal.' }).trim().toUpperCase()
     .pipe(z.enum(GSTIN_STATUSES, { errorMap: () => ({ message: `Status must be one of ${GSTIN_STATUSES.join(', ')}.` }) })),
-  taxpayerType: text(80),
+  // The GST system's longest type is 86 characters ("Non-Resident Online Services Provider and/or ...").
+  taxpayerType: text(200),
   cancellationDate: dateField,
   aadhaarAuthenticated: yesNo,
   ekycVerified: yesNo,
@@ -120,7 +126,7 @@ const saveRecordSchema = z.object({
     authority: text(120), zone: text(120), commissionerate: text(120), division: text(120), range: text(120), ...jurisdictionParts,
   }).partial().default({}),
   principalAddress: address,
-  additionalAddresses: z.array(address).max(200).optional().default([]),
+  additionalAddresses: z.array(address).max(1000).optional().default([]),
   loaLopFrom: dateField,
   loaLopTo: dateField,
   einvoiceStatus: yesNo,
@@ -129,12 +135,15 @@ const saveRecordSchema = z.object({
   // A person saves what they read on the portal (OFFICIAL_PORTAL) or on a document such as the
   // supplier's registration certificate (MANUAL_ENTRY). A save of fetched details names the fetch
   // (lookupId) instead, and the provider, fetch time and record are taken from the server's copy.
-  sourceProvider: z.enum(['OFFICIAL_PORTAL', 'MANUAL_ENTRY']).optional().default('OFFICIAL_PORTAL'),
+  // UNCHANGED (editing a saved record): keep its source and check time; the edit is audited.
+  sourceProvider: z.enum(['OFFICIAL_PORTAL', 'MANUAL_ENTRY', 'UNCHANGED']).optional().default('OFFICIAL_PORTAL'),
   lookupId: z.string().uuid('This fetched result is not one this server issued; search again.').optional(),
   /** true from the edit form, which holds every field: blanks then clear the saved value. */
   replace: z.boolean().optional().default(false),
   /** The record's updatedAt when the edit form was opened; a later change refuses the save. */
   expectedUpdatedAt: z.string().optional().nullable(),
+  /** true when the page saw no saved record (a new one): a record saved meanwhile refuses the save. */
+  expectNew: z.boolean().optional().default(false),
 }).superRefine((b, ctx) => {
   if (b.loaLopFrom && b.loaLopTo && b.loaLopTo < b.loaLopFrom) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['loaLopTo'], message: 'The LoA/LoP end date is before its start date.' });
@@ -261,19 +270,73 @@ const FIELD_OF_DETAIL: Partial<Record<DetailKey, keyof Fields>> = {
   einvoiceStatus: 'einvoiceStatus', filingFrequency: 'filingFrequency', gstLastUpdated: 'gstLastUpdated',
 };
 
-/** The fields where what was saved differs from what the provider returned (edited after the fetch). */
-function editedAfterFetch(incoming: Fields, fetch: StoredLookup): string[] {
-  const norm = (v: unknown) => stable(v);
+/**
+ * The returned fields the user changed before saving: the submitted value differs from what the
+ * review form was filled with. That is the returned value; for a jurisdiction of the same office it
+ * is the saved parts with the returned ones on top (frontend overlayFetched), so a saved part carried
+ * over untouched is not an edit, while a returned part changed or removed, or a part typed now, is.
+ * A returned address replaces the saved one whole, so any difference in it counts. The review form
+ * sends every part it shows (`replace`), so there a saved part removed by the user is an edit too;
+ * "Save Record" sends only what was returned (merge), and a saved part it leaves out is kept.
+ */
+function editedAfterFetch(incoming: Fields, fetch: StoredLookup, before: Fields | null, replace: boolean): string[] {
   return fetch.provided.flatMap((k) => {
     const f = FIELD_OF_DETAIL[k];
     if (!f) return [];
     const fetched = (fetch.details as Record<string, unknown>)[k];
     const sent = (incoming as Record<string, unknown>)[f];
     if (f === 'stateJurisdiction' || f === 'centralJurisdiction' || f === 'principalAddress') {
-      const a = fetched as Record<string, string>; const b = sent as Record<string, string>;
-      return Object.keys(a).some((p) => (a[p] ?? '') !== (b[p] ?? '')) ? [f] : [];
+      const a = (fetched ?? {}) as Record<string, string>; const b = (sent ?? {}) as Record<string, string>;
+      const saved = ((before as Record<string, unknown> | null)?.[f] ?? {}) as Record<string, string>;
+      const shown = f === 'principalAddress' || officeChanged(saved, a) ? a : { ...saved, ...a };
+      const parts = new Set([...Object.keys(replace ? shown : a), ...Object.keys(b)]);
+      return [...parts].some((p) => (shown[p] ?? '') !== (b[p] ?? '')) ? [f] : [];
     }
-    return norm(fetched) === norm(sent) ? [] : [f];
+    return stable(fetched) === stable(sent) ? [] : [f];
+  });
+}
+
+/**
+ * A known change of office. When both jurisdictions carry a code, the codes decide (each source words
+ * the same office differently: the portal's labelled text, a provider's short one). Otherwise both
+ * must carry a text as returned by a source, and the texts differ. A text or code on one side only
+ * (typed without a code, or a code the source left out) says nothing about the office, and parts
+ * typed by hand are never judged stale.
+ */
+const officeChanged = (a: unknown, b: unknown) => {
+  const x = (a ?? {}) as Record<string, string>; const y = (b ?? {}) as Record<string, string>;
+  return x.code && y.code ? x.code !== y.code : Boolean(x.text && y.text && x.text !== y.text);
+};
+
+/**
+ * What an automatic source returned for a saved record, read again from the source's own record kept
+ * with it: the register fields (every field such a source can return when that record cannot be read)
+ * and their values (null then).
+ */
+function sourceReturned(row: Json, gstin: string): { fields: Set<keyof Fields>; details: Partial<TaxpayerDetails> | null } {
+  const raw = parse<unknown>(row.raw_response, null);
+  const read = raw ? readGstnPayload(gstin, raw, 'The source') : null;
+  const keys = read?.ok ? read.provided : (Object.keys(FIELD_OF_DETAIL) as DetailKey[]);
+  return {
+    fields: new Set(keys.map((k) => FIELD_OF_DETAIL[k]).filter((f): f is keyof Fields => Boolean(f))),
+    details: read?.ok ? read.details : null,
+  };
+}
+
+/**
+ * The fields of an automatic source's record that a "keep its source" edit changes. A jurisdiction is
+ * merged part by part, so it holds parts typed by hand next to the source's: only a part the source
+ * returned counts (a typed part may be corrected while the source is kept).
+ */
+function providerValuesChanged(changed: string[], source: ReturnType<typeof sourceReturned>, before: Fields, next: Fields): string[] {
+  return changed.filter((k) => {
+    if (!source.fields.has(k as keyof Fields)) return false;
+    if ((k === 'stateJurisdiction' || k === 'centralJurisdiction') && source.details) {
+      const returned = (source.details[k] ?? {}) as Record<string, string>;
+      const was = before[k] as Record<string, string>; const now = next[k] as Record<string, string>;
+      return Object.keys(returned).some((p) => (was[p] ?? '') !== (now[p] ?? ''));
+    }
+    return true;
   });
 }
 
@@ -290,6 +353,9 @@ const isBlank = (v: unknown) =>
  *    jurisdiction and address parts merge key by key. A field the provider RETURNED (`returned`)
  *    is the GST system's current value even when empty (no cancellation date, no additional
  *    place), so it replaces the saved one; a field it did not return keeps the saved value.
+ *    A returned address replaces the saved one whole; a returned jurisdiction does too when it is
+ *    known to be another office (a different returned text or code) — parts kept from the old office
+ *    would mislead — and otherwise merges part by part.
  * Legal name, status and source are always the submitted ones.
  */
 function mergeFields(saved: Fields, incoming: Fields, replace: boolean, returned: ReadonlySet<keyof Fields> = new Set()): Fields {
@@ -300,6 +366,8 @@ function mergeFields(saved: Fields, incoming: Fields, replace: boolean, returned
     if (k === 'principalAddress' && returned.has(k)) {
       // A returned address is one whole address: a part kept from an older one (a typed full
       // address above all) would describe a different place.
+      out[k] = v;
+    } else if ((k === 'stateJurisdiction' || k === 'centralJurisdiction') && returned.has(k) && officeChanged(old, v)) {
       out[k] = v;
     } else if (['stateJurisdiction', 'centralJurisdiction', 'principalAddress'].includes(k)) {
       out[k] = { ...(old as object), ...(v as object) };
@@ -370,11 +438,53 @@ router.get(
         portalName: 'Official GST Portal (Search Taxpayer)',
         instructions: provider.automated
           ? 'To double-check, or for fields the source does not provide, open the official GST portal, type this GSTIN and the CAPTCHA there.'
-          : 'Open the official GST portal, type this GSTIN and the CAPTCHA, and read the details there. Then choose "Save Record" and enter what the portal shows.',
+          : 'Open the official GST portal, type this GSTIN and the CAPTCHA, and read the details there. Then choose "Enter details manually" and type what the portal shows.',
       },
       savedRecord: saved ? formatRecordRow(saved) : null,
       sourceConfig: { configuredProvider: provider.code, automatedLookupAvailable: provider.automated },
     });
+  }),
+);
+
+/**
+ * Where automatic lookup stands. Everyone who uses the screen sees whether a provider is connected
+ * and which setting NAMES are missing; administrators also see the file the keys go in (never its
+ * content: the keys are read on the server only and never sent out).
+ */
+router.get(
+  '/provider',
+  requireAnyPermission(...VIEW_RIGHTS),
+  asyncHandler(async (req, res) => {
+    const s = providerStatus();
+    const admin = req.user!.permissions.has('system.admin');
+    sendOk(res, {
+      connected: s.connected,
+      provider: s.provider.code,
+      providerName: s.provider.name,
+      chosen: s.chosen,
+      environment: s.environment,
+      missing: s.missing,
+      note: s.note,
+      isAdmin: admin,
+      settingsFile: admin ? providerSettingsFile() : null,
+      // Settings are read when the file changes: adding the keys needs no restart.
+      restartNeeded: false,
+    });
+  }),
+);
+
+/** An administrator's "Check connection": the provider's sign-in step only (no lookup is spent). */
+router.post(
+  '/provider/check',
+  requirePermission('system.admin'),
+  asyncHandler(async (_req, res) => {
+    const s = providerStatus();
+    if (!s.connected) {
+      sendOk(res, { ok: false, code: 'NOT_CONFIGURED', message: s.note ?? 'No automated GSTIN provider is configured.', missing: s.missing });
+      return;
+    }
+    const result = await checkProviderConnection(s.provider);
+    sendOk(res, { provider: s.provider.code, providerName: s.provider.name, ...result });
   }),
 );
 
@@ -401,7 +511,6 @@ router.post(
     }
     const incoming = fieldsFromBody(body, fetched ? fetched.providerCode : body.sourceProvider);
     const returned = new Set((fetched?.provided ?? []).map((k) => FIELD_OF_DETAIL[k]).filter((f): f is keyof Fields => Boolean(f)));
-    const edited = fetched ? editedAfterFetch(incoming, fetched) : [];
 
     const result = await withTransaction(async (tx) => {
       const existing = await txQueryOne<Json>(tx, `SELECT ${RECORD_COLUMNS} ${RECORD_FROM} WHERE r.gstin = $1 FOR UPDATE OF r`, [body.gstin]);
@@ -412,11 +521,47 @@ router.post(
         throw AuthorizationError('Adding a GSTIN to the register needs the supplier.create right.');
       }
       const before = existing ? formatRecordRow(existing) : null;
+      if (before && body.expectNew) {
+        // The page saw no saved record: saving into one made meanwhile would overwrite it unseen.
+        throw ConflictError(`${body.gstin} is already in the register: ${before.updatedByName ?? 'someone else'} saved it at ${ist(before.updatedAt)} IST. Search it again to see the saved record, then update that.`, { updatedAt: before.updatedAt });
+      }
       if (before && body.expectedUpdatedAt && before.updatedAt !== new Date(body.expectedUpdatedAt).toISOString()) {
         throw ConflictError(`${body.gstin} was changed by ${before.updatedByName ?? 'someone else'} after you opened it. Reload it and make your change again.`, { updatedAt: before.updatedAt });
       }
+      if (fetched && before?.lookupTimestamp && new Date(fetched.fetchedAt) < new Date(before.lookupTimestamp)) {
+        // An older answer never replaces a newer check (the same fetch saved again is not older).
+        throw ConflictError(`${body.gstin} has a newer check in the register (${SOURCE_WORDS[before.sourceProvider] ?? before.sourceProvider}, ${ist(before.lookupTimestamp)} IST) than these details, fetched ${ist(fetched.fetchedAt)} IST. Search again, then save.`, { updatedAt: before.updatedAt });
+      }
+      // "Keep its source": a hand edit of a saved record is not a new check of any source, so the
+      // record keeps its source and last-checked time and the audit says it was edited by hand.
+      const keepSource = !fetched && body.sourceProvider === 'UNCHANGED';
+      // The same fetch saved again (its time is already the record's check time): no new check happened.
+      const sameFetch = Boolean(fetched && before?.lookupTimestamp && Date.parse(fetched.fetchedAt) === Date.parse(before.lookupTimestamp));
+      if (keepSource && !before) {
+        throw ValidationError('A new record needs its source: choose the official GST portal or a document.', [{ field: 'sourceProvider', message: 'Choose the source.' }]);
+      }
+      if (keepSource && before) incoming.sourceProvider = before.sourceProvider;
       const next = before ? mergeFields(before, incoming, body.replace, returned) : incoming;
       const changed = before ? changedKeys(before, next) : Object.keys(next);
+      if (keepSource && before && isAutomatedSource(before.sourceProvider)) {
+        // A value the provider returned, changed by hand, would still read as the provider's answer.
+        const touched = providerValuesChanged(changed, sourceReturned(existing!, body.gstin), before, next);
+        if (touched.length) {
+          const names = touched.map((k) => DETAIL_LABELS[k as DetailKey] ?? k).join(', ');
+          throw ValidationError(
+            `${names} came from ${SOURCE_WORDS[before.sourceProvider] ?? before.sourceProvider}, so a change to ${touched.length === 1 ? 'it' : 'them'} cannot keep that source. Choose where the new details come from ("Read on the official GST portal now" or "From a document"), or search again to fetch the current details.`,
+            [{ field: 'sourceProvider', message: 'Choose the source of this change.' }],
+          );
+        }
+      }
+      // Fetched details: what the user changed in what the source returned, chose or typed (fields the
+      // source did not return) is named in the audit.
+      const edited = fetched ? editedAfterFetch(incoming, fetched, before, body.replace) : [];
+      const statusChosen = Boolean(fetched && fetched.provided.includes('statusText') && !fetched.provided.includes('status'));
+      const entered = fetched
+        ? (before ? changed : Object.keys(next).filter((k) => !isBlank((next as Record<string, unknown>)[k])))
+          .filter((k) => !returned.has(k as keyof Fields) && k !== 'sourceProvider' && !(statusChosen && k === 'status'))
+        : [];
 
       const params = [
         body.gstin, next.legalName, next.tradeName, next.registrationDate, next.constitutionOfBusiness,
@@ -426,8 +571,10 @@ router.post(
         JSON.stringify(next.principalAddress), JSON.stringify(next.additionalAddresses),
         next.loaLopFrom, next.loaLopTo, next.sourceProvider, req.user!.id,
         next.coreBusinessActivity || null, next.einvoiceStatus, next.filingFrequency || null, next.gstLastUpdated,
-        // $26..$29: the fetch (or none): its time, its record, its request id
-        fetched ? fetched.fetchedAt : null, fetched ? JSON.stringify(fetched.raw) : null, fetched?.reference ?? null, Boolean(fetched),
+        // $26..$30: the fetch (or none): its time (or the kept check time), its record, its request
+        // id, whether it is a fetch, whether the source is kept
+        fetched ? fetched.fetchedAt : keepSource && before ? before.lookupTimestamp : null,
+        fetched ? JSON.stringify(fetched.raw) : null, fetched?.reference ?? null, Boolean(fetched), keepSource,
       ];
       let row: Json | null;
       if (!existing) {
@@ -442,10 +589,12 @@ router.post(
              lookup_timestamp, raw_response, source_reference)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, $21, $21,
                    $22, $23, $24, $25, COALESCE($26::timestamptz, now()), $27::jsonb, CASE WHEN $29 THEN $28 ELSE NULL END)
-           RETURNING id`, params);
+           RETURNING id`, params.slice(0, 29)); // $30 (keep the source) applies to an update only
       } else {
         // Saving again is a fresh check: the check time moves even when nothing changed (to the
-        // fetch time for fetched details). A manual save keeps the last fetch's record and request id.
+        // fetch time for fetched details) — except a "keep its source" hand edit, which keeps it.
+        // A portal or document save keeps the last fetch's record (for audit) but not its request
+        // id: the record no longer comes from that fetch. A "keep its source" edit keeps both.
         row = await txQueryOne<Json>(tx,
           `UPDATE gstin_lookup_records SET
              legal_name = $2, trade_name = $3, registration_date = $4, constitution_of_business = $5,
@@ -456,28 +605,42 @@ router.post(
              core_business_activity = $22, einvoice_status = $23, filing_frequency = $24, gst_last_updated = $25,
              lookup_timestamp = COALESCE($26::timestamptz, now()),
              raw_response = CASE WHEN $29 THEN $27::jsonb ELSE raw_response END,
-             source_reference = CASE WHEN $29 THEN $28 ELSE source_reference END,
+             source_reference = CASE WHEN $29 THEN $28 WHEN $30 THEN source_reference ELSE NULL END,
              updated_by = $21, updated_at = now()
            WHERE gstin = $1 RETURNING id`, params);
       }
       const id = Number(row!.id);
       const pick = (f: Fields | null) => (f ? Object.fromEntries(changed.map((k) => [k, (f as Record<string, unknown>)[k]])) : undefined);
       const source = fetched
-        ? `fetched from ${fetched.providerName} at ${fetched.fetchedAt}${fetched.reference ? ` (request ${fetched.reference})` : ''}${edited.length ? `; edited before saving: ${edited.join(', ')}` : ''}`
-        : `source ${next.sourceProvider}`;
+        ? `fetched from ${fetched.providerName} at ${fetched.fetchedAt}${fetched.reference ? ` (request ${fetched.reference})` : ''}`
+          + `${edited.length ? `; edited before saving: ${edited.join(', ')}` : ''}`
+          + `${entered.length ? `; changed by hand before saving: ${entered.join(', ')}` : ''}`
+          + `${statusChosen ? `; status chosen by the user: ${next.status} (the source said "${fetched.details.statusText ?? ''}")` : ''}`
+        : keepSource && before
+          ? `edited by hand; source kept: ${before.sourceProvider}, last checked ${before.lookupTimestamp ?? 'never'}`
+          : `source ${next.sourceProvider}`;
       await auditIn(tx, {
         actor: actorFrom(req), action: existing ? 'UPDATE' : 'CREATE', entity: 'gstin_record', entityId: id,
         entityLabel: `${body.gstin} ${next.legalName}`,
         before: pick(before), after: pick(next),
         message: existing
-          ? (changed.length ? `Updated ${changed.join(', ')} (${body.replace ? 'replace' : 'merge'}); ${source}.` : `Re-checked; no field changed; ${source}.`)
+          ? (changed.length ? `Updated ${changed.join(', ')} (${body.replace ? 'replace' : 'merge'}); ${source}.`
+            // A "keep its source" save is not a check: its check time stays where it was.
+            : keepSource ? `Saved with no field changed (not a new check); source kept: ${before!.sourceProvider}, last checked ${before!.lookupTimestamp ?? 'never'}.`
+              : sameFetch ? `Saved again with no field changed (not a new check); ${source}.`
+                : `Re-checked; no field changed; ${source}.`)
           : `Saved; ${source}.`,
       });
       const saved = await txQueryOne<Json>(tx, `SELECT ${RECORD_COLUMNS} ${RECORD_FROM} WHERE r.id = $1`, [id]);
-      return { created: !existing, changed, record: formatRecordRow(saved!) };
+      return { created: !existing, changed, rechecked: !keepSource && !sameFetch, record: formatRecordRow(saved!) };
     });
 
-    const payload = { ...result.record, outcome: result.created ? 'CREATED' : result.changed.length ? 'UPDATED' : 'UNCHANGED', changedFields: result.changed };
+    const payload = {
+      ...result.record, outcome: result.created ? 'CREATED' : result.changed.length ? 'UPDATED' : 'UNCHANGED', changedFields: result.changed,
+      // Whether this save was a check (its last-checked time moved): not a "keep its source" edit, nor
+      // the same fetch saved again.
+      rechecked: result.rechecked,
+    };
     if (result.created) sendCreated(res, payload);
     else sendOk(res, payload);
   }),
@@ -542,6 +705,22 @@ const joinAddress = (a: Record<string, string>) =>
   a.fullAddress || [a.building, a.floor, a.street, a.locality, a.landmark, a.city, a.district, a.state, a.pincode].filter(Boolean).join(', ');
 const goodsText = (g: GoodsOrService) => [g.hsn, g.description].filter(Boolean).join(' - ');
 
+/** Excel holds at most 32,767 characters in a cell (and cuts or "repairs" a longer one). */
+const CELL_MAX = 32_000;
+/** A list joined into one cell; past the limit it stops, saying how many more there are and where every one is. */
+function joinWithin(items: string[], sep: string, sheet: string): string {
+  const all = items.join(sep);
+  if (all.length <= CELL_MAX) return all;
+  const kept: string[] = [];
+  let length = 0;
+  for (const item of items) {
+    if (length + sep.length + item.length > CELL_MAX - 200) break; // room for the note
+    kept.push(item);
+    length += sep.length + item.length;
+  }
+  return `${kept.length ? `${kept.join(sep)}${sep}` : ''}… and ${items.length - kept.length} more: every one is on the "${sheet}" sheet of the Excel export.`;
+}
+
 interface Col { header: string; width: number; get: (r: RecordView) => string | number | null; date?: boolean }
 const COLUMNS: Col[] = [
   { header: 'GSTIN/UIN', width: 18, get: (r) => r.gstin },
@@ -559,7 +738,7 @@ const COLUMNS: Col[] = [
   { header: 'e-KYC Verified', width: 14, get: (r) => YES_NO_WORDS[r.ekycVerified] ?? r.ekycVerified },
   { header: 'Nature of Core Business Activity', width: 28, get: (r) => r.coreBusinessActivity },
   { header: 'Nature of Business Activities', width: 34, get: (r) => r.natureOfBusiness.join('; ') },
-  { header: 'Goods and Services (HSN/SAC - Description)', width: 36, get: (r) => r.goodsAndServices.map(goodsText).join('; ') },
+  { header: 'Goods and Services (HSN/SAC - Description)', width: 36, get: (r) => joinWithin(r.goodsAndServices.map(goodsText), '; ', 'Goods and Services') },
   { header: 'e-Invoice Enabled', width: 12, get: (r) => YES_NO_WORDS[r.einvoiceStatus] ?? r.einvoiceStatus },
   { header: 'Return Filing Frequency', width: 14, get: (r) => r.filingFrequency },
   { header: 'Registration Last Updated (GST system)', width: 16, get: (r) => r.gstLastUpdated, date: true },
@@ -590,7 +769,7 @@ const COLUMNS: Col[] = [
   { header: 'Central Jurisdiction: Division', width: 16, get: (r) => r.centralJurisdiction.division ?? '' },
   { header: 'Central Jurisdiction: Range', width: 16, get: (r) => r.centralJurisdiction.range ?? '' },
   { header: 'Additional Places of Business (count)', width: 12, get: (r) => r.additionalAddresses.length },
-  { header: 'Additional Places of Business', width: 60, get: (r) => r.additionalAddresses.map((a, i) => `${i + 1}) ${joinAddress(a)}${a.nature ? ` [${a.nature}]` : ''}`).join(' | ') },
+  { header: 'Additional Places of Business', width: 60, get: (r) => joinWithin(r.additionalAddresses.map((a, i) => `${i + 1}) ${joinAddress(a)}${a.nature ? ` [${a.nature}]` : ''}`), ' | ', 'Additional Business Places') },
   { header: 'LoA/LoP Valid From', width: 14, get: (r) => r.loaLopFrom, date: true },
   { header: 'LoA/LoP Valid To', width: 14, get: (r) => r.loaLopTo, date: true },
   { header: 'Source', width: 24, get: (r) => SOURCE_WORDS[r.sourceProvider] ?? r.sourceProvider },

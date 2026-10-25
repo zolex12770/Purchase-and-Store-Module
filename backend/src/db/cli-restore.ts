@@ -13,7 +13,7 @@ import { runMigrations } from './migrate.js';
 import { getDatabase, closeDatabase, databaseLabel } from './driver.js';
 import { withTransaction } from './index.js';
 import { probeDatabase, removeDataDirectory } from './probe.js';
-import { restoreFromPayload, type BackupPayload } from './restore.js';
+import { restoreFromPayload, keptNote, type BackupPayload } from './restore.js';
 import { analyseDatabase } from './statistics.js';
 import { logger } from '../core/logger.js';
 
@@ -108,6 +108,7 @@ async function main(): Promise<void> {
   if (result.notInBackup.length > 0) {
     logger.warn(`This backup predates ${result.notInBackup.join(', ')} — those tables are now empty.`);
   }
+  if (result.keptAsTheyWere.length > 0) logger.warn(keptNote(result.keptAsTheyWere).trim());
   await closeDatabase();
 }
 

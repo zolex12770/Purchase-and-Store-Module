@@ -15,6 +15,9 @@
  * The integration files share one database, so every GSTIN and user here is unique to the run.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
 import ExcelJS from 'exceljs';
 import type { Express } from 'express';
@@ -22,6 +25,8 @@ process.env.NODE_ENV = 'test';
 process.env.SEED_DEMO_DATA = 'false';
 process.env.LOG_LEVEL = 'silent';
 delete process.env.GST_API_PROVIDER;
+// Provider settings from the environment only: a settings file that never exists, never a checkout's backend/.env.
+process.env.GST_PROVIDER_SETTINGS_FILE = path.join(os.tmpdir(), `gstin-no-settings-lookup-${process.pid}.env`);
 
 import {
   gstinCheckCharacter, validateGstin, parseGstinStructure, toIsoDate, normalizeGstin, GSTIN_REGEX,
@@ -42,10 +47,12 @@ const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
 const api = (p: string) => `/api/v1${p}`;
 
 // Run-unique, well-formed GSTINs: state + PAN (5 letters, 4 digits, letter) + entity + Z + check.
-const RUN = Date.now().toString(36).toUpperCase().replace(/[^A-Z]/g, 'Q').padEnd(5, 'Q').slice(-5);
+// The test database persists between runs: four random letters in every PAN (26^4 runs) keep this
+// run's GSTINs from meeting an earlier run's (a clock-based tag repeated within hours).
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const RUN = Array.from({ length: 5 }, () => LETTERS[crypto.randomInt(26)]).join('');
 function makeGstin(state: string, n: number, type = 'C'): string {
-  const pan = `${RUN.slice(0, 3)}${type}${LETTERS[n % 26]}${String(1000 + n).slice(-4)}${LETTERS[(n * 7) % 26]}`;
+  const pan = `${RUN.slice(0, 3)}${type}${RUN[3]}${String(1000 + n).slice(-4)}${LETTERS[(n * 7) % 26]}`;
   const first14 = `${state}${pan}1Z`;
   return first14 + gstinCheckCharacter(first14);
 }

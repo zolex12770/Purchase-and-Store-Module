@@ -5,6 +5,10 @@
 # Migrations are additive (new tables, widened CHECKs), so a previous build runs on the newer schema: its
 # migration runner applies only the files it knows and ignores newer ones. This was proven on 2026-10-18 with
 # the 1a21b6d build on a schema-030 copy (all reads 200, a write round trip succeeded).
+# Rolling back past the GSTIN provider release (the one after d994038, migration 043): roll the frontend back
+# too (its edit form sends a source value, UNCHANGED, that d994038 refuses). d994038 also refuses an edit of a
+# GSTIN record whose taxpayer type is longer than 80 characters or that has more than 200 additional places
+# until it is shortened. Nothing is lost: migration 043 only widens the taxpayer type column.
 #
 # DATA rollback (only when the data itself must go back, for example a bad repair that cannot be undone):
 #   ... -PrevBuild dist-prev-<stamp> -RestoreDataCopy <data root>\backups\data-copy-<stamp> -AcceptLosingChangesAfterTheCopy

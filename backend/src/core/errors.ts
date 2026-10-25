@@ -145,6 +145,7 @@ export function translateDatabaseError(err: unknown): AppError | null {
   const isCheck = pgCode === '23514' || /check constraint/i.test(text);
   const isFk = pgCode === '23503' || /foreign key constraint/i.test(text);
   const isNotNull = pgCode === '23502' || /null value in column/i.test(text);
+  const isTooLong = pgCode === '22001' || /value too long for type/i.test(text);
 
   if (isUnique) {
     return ConflictError(friendly ?? 'A record with these details already exists.', { constraint });
@@ -162,6 +163,10 @@ export function translateDatabaseError(err: unknown): AppError | null {
   if (isNotNull) {
     const col = e?.column ?? /null value in column "([^"]+)"/i.exec(text)?.[1];
     return ValidationError('A required field is missing.', col ? [{ field: col, message: 'Required.' }] : undefined);
+  }
+  if (isTooLong) {
+    // A value longer than its column: the caller's input, never a server fault.
+    return ValidationError('A value is longer than the register can hold. Shorten it and save again.');
   }
   return null;
 }

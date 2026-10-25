@@ -7,18 +7,19 @@
  *    apart from any record already SAVED in the register. A field the provider does not return
  *    says "Not provided by source"; nothing is guessed.
  * 2. "Save Record" stores the fetched details (the server records the provider, fetch time and its
- *    own copy of the answer); "Review before saving" opens them in the form first. Saving again
- *    updates the one row and keeps saved values the provider did not return.
+ *    own copy of the answer); "Review before saving" opens them in the form first. "Save Record"
+ *    again updates the one row and keeps saved values the provider did not return; the review form
+ *    shows those too, and saves the record as it shows it.
  * 3. Without a configured provider, or when it fails, the official GST portal is the fallback: the
  *    user reads the details there (its CAPTCHA is never bypassed) and enters them in the form.
  * 4. The saved register: search, state and status filters, pages, and Excel / CSV exports.
  */
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  Search, ExternalLink, Download, FileSpreadsheet, Building2, MapPin, Plus, Edit3, Eye, Trash2, ClipboardPaste, RefreshCw, Save,
+  Search, ExternalLink, Download, FileSpreadsheet, Building2, MapPin, Plus, Edit3, Eye, Trash2, ClipboardPaste, RefreshCw, Save, PlugZap,
 } from 'lucide-react';
-import { api, qs, type PageMeta } from '../../lib/api';
+import { api, qs, ApiError, type PageMeta } from '../../lib/api';
 import { PageHeader } from '../../layout/AppShell';
 import {
   Button, Card, Input, Badge, LoadingBlock, EmptyState, ErrorState, Modal, Field, Select, Textarea, Banner,
@@ -29,10 +30,13 @@ import { useAuth } from '../../lib/auth';
 import { useDownload } from '../../lib/useDownload';
 import { formatDate } from '../../lib/format';
 import {
-  gstinProblem, normalizeGstin, readPortalDetails, formatAddress, statusLabel, statusTone, goodsLines, overlayFetched,
+  gstinProblem, normalizeGstin, readPortalDetails, formatAddress, statusLabel, statusTone, goodsLines, overlayFetched, providerBadge,
+  jurisdictionOfficeChanged,
   GSTIN_STATUS_OPTIONS, YES_NO_OPTIONS, TAXPAYER_TYPES, ADDRESS_PARTS, NOT_PROVIDED, LOOKUP_ERROR_TITLES,
   type GstinAddress, type GoodsOrService, type Jurisdiction, type LookupOutcome, type FetchedKey,
+  type ProviderInfo, type ConnectionCheckResult,
 } from '../../lib/gstin';
+import { ConnectProviderCard } from './ConnectProviderCard';
 
 export interface GstinRecord {
   id: number;
@@ -69,7 +73,8 @@ export interface GstinRecord {
   updatedAt: string | null;
   updatedByName: string | null;
 }
-type SaveResult = GstinRecord & { outcome: 'CREATED' | 'UPDATED' | 'UNCHANGED'; changedFields: string[] };
+/** `rechecked` false: a "keep its source" edit or the same fetch saved again, neither a check (the last-checked time stays). */
+type SaveResult = GstinRecord & { outcome: 'CREATED' | 'UPDATED' | 'UNCHANGED'; changedFields: string[]; rechecked?: boolean };
 
 interface LookupResponse {
   gstin: string;
@@ -93,7 +98,8 @@ interface FormState {
   principalAddress: GstinAddress; additionalAddresses: GstinAddress[];
   loaLopFrom: string; loaLopTo: string;
   einvoiceStatus: string; filingFrequency: string; gstLastUpdated: string;
-  sourceProvider: 'OFFICIAL_PORTAL' | 'MANUAL_ENTRY';
+  /** UNCHANGED (editing a saved record): keep its source and last-checked time; the edit is audited. */
+  sourceProvider: 'OFFICIAL_PORTAL' | 'MANUAL_ENTRY' | 'UNCHANGED';
   /** Set when the form holds a provider's answer: the save names the fetch, not a manual source. */
   fetched: { lookupId: string; providerName: string; fetchedAt: string } | null;
 }
@@ -116,7 +122,9 @@ const formFromRecord = (r: GstinRecord): FormState => ({
   principalAddress: { ...r.principalAddress }, additionalAddresses: r.additionalAddresses.map((a) => ({ ...a })),
   loaLopFrom: r.loaLopFrom ?? '', loaLopTo: r.loaLopTo ?? '',
   einvoiceStatus: r.einvoiceStatus, filingFrequency: r.filingFrequency, gstLastUpdated: r.gstLastUpdated ?? '',
-  sourceProvider: r.sourceProvider === 'MANUAL_ENTRY' ? 'MANUAL_ENTRY' : 'OFFICIAL_PORTAL',
+  // A hand edit of a saved record keeps its source and check time unless the user says a new check
+  // happened ("Read on the official GST portal now" / "From a document"): an edit is not a check.
+  sourceProvider: r.id ? 'UNCHANGED' : 'OFFICIAL_PORTAL',
   fetched: null,
 });
 const lines = (s: string) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
@@ -128,6 +136,39 @@ const SOURCE_WORD: Record<string, string> = {
   CLEARTAX: 'ClearTax GST API (automatic)', SANDBOX: 'Sandbox GST API (automatic)',
 };
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '');
+
+/** What a "Check connection" answer depends on: the provider, whether it is connected, the keys' environment and what is missing. */
+const statusKeyOf = (info: ProviderInfo | null) => (info ? [info.provider, info.connected, info.environment, info.missing.join(',')].join('|') : 'none');
+
+/** The form's labels, for a server refusal that names a field (its path, e.g. additionalAddresses.2.pincode). */
+const FORM_LABELS: Record<string, string> = {
+  gstin: 'GSTIN / UIN', legalName: 'Legal Name of Business', tradeName: 'Trade Name', status: 'GSTIN/UIN status',
+  registrationDate: 'Effective Date of Registration', constitutionOfBusiness: 'Constitution of Business', taxpayerType: 'Taxpayer Type',
+  cancellationDate: 'Cancellation Date', aadhaarAuthenticated: 'Aadhaar Authenticated', ekycVerified: 'e-KYC Verified',
+  coreBusinessActivity: 'Nature of Core Business Activity', natureOfBusiness: 'Nature of Business Activities',
+  goodsAndServices: 'Dealing in Goods and Services', additionalTradeNames: 'Additional Trade Names',
+  stateJurisdiction: 'State Jurisdiction', centralJurisdiction: 'Central Jurisdiction', principalAddress: 'Principal Place of Business',
+  additionalAddresses: 'Additional Places of Business', loaLopFrom: 'LoA/LoP Valid From', loaLopTo: 'LoA/LoP Valid To',
+  einvoiceStatus: 'e-Invoice Enabled', filingFrequency: 'Return Filing Frequency', gstLastUpdated: 'Registration Last Updated',
+  sourceProvider: 'Source',
+};
+const fieldLabel = (path: string) => {
+  const [head, ...rest] = path.split('.');
+  const part = rest.map((p) => (/^\d+$/.test(p) ? `place ${Number(p) + 1}` : p)).join(', ');
+  return `${FORM_LABELS[head ?? ''] ?? head}${part ? ` (${part})` : ''}`;
+};
+/**
+ * A refusal for the open form's banner. The server's generic "Please correct the highlighted
+ * fields." highlights nothing on this form, so each field is named with its reason.
+ */
+function refusalText(err: unknown): string {
+  if (!(err instanceof ApiError)) return `Could not save the GSTIN record${err instanceof Error && err.message ? `: ${err.message}` : ''}.`;
+  const reference = err.status >= 500 && err.requestId ? ` (Reference: ${err.requestId})` : '';
+  if (err.issues.length && /highlighted fields/i.test(err.message)) {
+    return `Please correct: ${err.issues.map((i) => `${fieldLabel(i.field)}: ${i.message}`).join(' ')}${reference}`;
+  }
+  return `${err.message}${reference}`;
+}
 const grid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 'var(--sp-3)' } as const;
 const panel = { padding: 'var(--sp-3)', background: 'var(--bg-inset)', borderRadius: 6 } as const;
 const STATE_PARTS = [['state', 'State'], ['division', 'Division'], ['range', 'Range'], ['unitGhatak', 'Unit / Ghatak']] as const;
@@ -243,6 +284,9 @@ export default function GstinLookupPage() {
   const [editing, setEditing] = useState<GstinRecord | null>(null);
   const [form, setForm] = useState<FormState>(formFromRecord(emptyRecord('')));
   const [formError, setFormError] = useState<string | null>(null);
+  // The form is long: a message shown above its fields is brought into view (the buttons are at its foot).
+  const formErrorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (formError) formErrorRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }); }, [formError]);
   const [pasteText, setPasteText] = useState('');
   const [pasteNote, setPasteNote] = useState<string | null>(null);
   const saving = useRef(false);
@@ -261,6 +305,9 @@ export default function GstinLookupPage() {
     queryFn: () => api.get<LookupResponse>(`/gstin/lookup/${activeGstin}`),
     enabled: Boolean(activeGstin),
     staleTime: Infinity,
+    // Dropped as soon as another GSTIN is searched: coming back to a number always fetches afresh,
+    // never shows an older answer (or an older saved-record snapshot) as the live result.
+    gcTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     retry: false,
@@ -277,6 +324,42 @@ export default function GstinLookupPage() {
     queryFn: () => api.getWithMeta<GstinRecord[], PageMeta>(`/gstin/records${qs({ ...filters, page, pageSize })}`),
   });
 
+  // Whether a GSTIN data provider is connected. The server reads its settings when they change (no
+  // restart), so this is re-read when the page regains focus, after a check, and when a search's
+  // answer came from a different provider than the one shown. It costs no provider call.
+  const providerInfo = useQuery({
+    queryKey: ['gstin-provider'],
+    queryFn: () => api.get<ProviderInfo>('/gstin/provider'),
+    staleTime: 15_000,
+    refetchOnWindowFocus: true,
+    retry: false,
+  });
+  const providerSyncedFor = useRef<unknown>(null);
+  useEffect(() => {
+    const sc = result?.sourceConfig;
+    const shownInfo = providerInfo.data;
+    // Once per answer, so a setting changed after the search cannot start a refetch loop.
+    if (!sc || !shownInfo || providerSyncedFor.current === result) return;
+    providerSyncedFor.current = result;
+    if (sc.configuredProvider !== shownInfo.provider || sc.automatedLookupAvailable !== shownInfo.connected) void providerInfo.refetch();
+  }, [result, providerInfo]);
+  // A check's answer is shown only while the status it was given under still holds: once the
+  // settings change (a focus refetch), it would contradict the badge.
+  const [check, setCheck] = useState<{ result: ConnectionCheckResult; status: string } | null>(null);
+  const checkConnection = useMutation({
+    mutationFn: () => api.post<ConnectionCheckResult>('/gstin/provider/check', {}),
+    onSuccess: async (r) => {
+      const fresh = await providerInfo.refetch();
+      setCheck({ result: r, status: statusKeyOf(fresh.data ?? null) });
+    },
+    onError: (err) => toast.fromError(err, 'Could not check the provider connection'),
+  });
+  const info = providerInfo.data ?? null;
+  const checkResult = check && check.status === statusKeyOf(info) ? check.result : null;
+  useEffect(() => { if (check && check.status !== statusKeyOf(info)) setCheck(null); }, [check, info]);
+  // No answer at all (the backend down or older than this page): say so, never "checking…" for ever.
+  const badge = !info && providerInfo.isError ? { tone: 'neutral' as const, label: 'Automatic lookup: status unavailable' } : providerBadge(info);
+
   const save = useMutation({
     mutationFn: (payload: Record<string, unknown>) => api.post<SaveResult>('/gstin/records', payload),
     onSuccess: (saved) => {
@@ -287,9 +370,15 @@ export default function GstinLookupPage() {
       setModalOpen(false);
       if (saved.outcome === 'CREATED') toast.success('Saved to the register', `${saved.gstin} · ${saved.legalName}`);
       else if (saved.outcome === 'UPDATED') toast.success('Record updated', `${saved.gstin}: ${saved.changedFields.length} field(s) changed.`);
+      else if (saved.rechecked === false) toast.info('Nothing changed', `${saved.gstin}: no field changed. This was not a new check, so its last-checked time stays as it was.`);
       else toast.info('Nothing changed', `${saved.gstin} was already up to date; its last-checked time was updated.`);
     },
-    onError: (err) => toast.fromError(err, 'Could not save the GSTIN record'),
+    onError: (err) => {
+      // In the open form a refusal (a source to choose, a record saved meanwhile) is shown above its
+      // fields, not in a toast: an error toast stays until dismissed and would cover the form's buttons.
+      if (!modalOpen) { toast.fromError(err, 'Could not save the GSTIN record'); return; }
+      setFormError(refusalText(err));
+    },
     onSettled: () => { saving.current = false; },
   });
 
@@ -312,12 +401,20 @@ export default function GstinLookupPage() {
     setPasteNote(null);
     setModalOpen(true);
   };
+  /**
+   * "Enter manually": a new record for the searched GSTIN, or its saved record when the search shows
+   * it is already in the register (a second, new record would only be refused).
+   */
+  const enterManually = () => (result?.savedRecord ? openForm(result.savedRecord) : openForm(null, activeGstin ?? ''));
   /** The form holding the provider's answer laid over the saved record (if any). */
   const openFetchedForm = (f: Found, gstin: string, saved: GstinRecord | null, providerName: string) => {
     const merged = overlayFetched(saved ?? emptyRecord(gstin), f.details, f.provided) as GstinRecord;
     setEditing(saved);
     setForm({ ...formFromRecord(merged), fetched: { lookupId: f.lookupId, providerName, fetchedAt: f.fetchedAt } });
-    setFormError(null);
+    // Whichever way the form is opened, say what the user must still decide.
+    setFormError(!f.details.legalName ? 'The source did not return the legal name: type it, then save.'
+      : !f.details.status ? `The source's status "${f.details.statusText ?? ''}" is not one the register knows: choose the status, then save.`
+        : null);
     setPasteText('');
     setPasteNote(null);
     setModalOpen(true);
@@ -328,7 +425,6 @@ export default function GstinLookupPage() {
     if (saving.current) return;
     if (!f.details.legalName || !f.details.status) {
       openFetchedForm(f, data.gstin, data.savedRecord, data.verification.providerName);
-      setFormError(!f.details.legalName ? 'The source did not return the legal name: type it, then save.' : `The source's status "${f.details.statusText ?? ''}" is not one the register knows: choose the status, then save.`);
       return;
     }
     saving.current = true;
@@ -337,34 +433,51 @@ export default function GstinLookupPage() {
       gstin: data.gstin, lookupId: f.lookupId,
       ...Object.fromEntries(f.provided.filter((k) => k !== 'statusText').map((k) => [k, d[k]])),
       legalName: d.legalName, status: d.status,
-      ...(data.savedRecord ? { expectedUpdatedAt: data.savedRecord.updatedAt } : {}),
+      // No saved record when searched: a record saved meanwhile refuses this save (never overwritten unseen).
+      ...(data.savedRecord ? { expectedUpdatedAt: data.savedRecord.updatedAt } : { expectNew: true }),
     });
   };
 
   const applyPaste = () => {
+    let read: ReturnType<typeof readPortalDetails>;
     try {
-      const { fields, missing } = readPortalDetails(pasteText);
-      setForm((f) => ({
-        ...f,
-        ...(fields.legalName ? { legalName: fields.legalName } : {}),
-        ...(fields.tradeName ? { tradeName: fields.tradeName } : {}),
-        ...(fields.status ? { status: fields.status } : {}),
-        ...(fields.taxpayerType ? { taxpayerType: fields.taxpayerType } : {}),
-        ...(fields.registrationDate ? { registrationDate: fields.registrationDate } : {}),
-        ...(fields.constitutionOfBusiness ? { constitutionOfBusiness: fields.constitutionOfBusiness } : {}),
-        ...(fields.cancellationDate ? { cancellationDate: fields.cancellationDate } : {}),
-        ...(fields.natureOfBusiness ? { natureOfBusiness: fields.natureOfBusiness.join('\n') } : {}),
-        ...(fields.aadhaarAuthenticated ? { aadhaarAuthenticated: fields.aadhaarAuthenticated } : {}),
-        ...(fields.ekycVerified ? { ekycVerified: fields.ekycVerified } : {}),
-        ...(fields.stateJurisdiction ? { stateJurisdiction: { ...f.stateJurisdiction, ...fields.stateJurisdiction } } : {}),
-        ...(fields.centralJurisdiction ? { centralJurisdiction: { ...f.centralJurisdiction, ...fields.centralJurisdiction } } : {}),
-        ...(fields.principalAddress ? { principalAddress: fields.principalAddress } : {}),
-        ...(fields.additionalAddresses ? { additionalAddresses: fields.additionalAddresses } : {}),
-      }));
-      setPasteNote(missing.length ? `Filled what was there. Not in the pasted details (left as they are): ${missing.join(', ')}.` : 'Filled every field from the pasted details.');
+      read = readPortalDetails(pasteText);
     } catch {
       setPasteNote('That is not portal data this screen can read. Type the details into the form instead.');
+      return;
     }
+    const { gstin, fields, missing, notes, unknownStatus } = read;
+    // The server's rule for a provider's answer: details about another GSTIN are never filled in under this one.
+    const formGstin = normalizeGstin(form.gstin);
+    if (gstin && formGstin && gstin !== formGstin) {
+      setPasteNote(`These details are about ${gstin}, not ${formGstin}, so nothing was filled in.`);
+      return;
+    }
+    setForm((f) => {
+      const next: FormState = { ...f };
+      if (gstin && !normalizeGstin(f.gstin)) next.gstin = gstin;
+      // Every value the paste states is applied, an empty one too (it clears); one it does not state is left as it is.
+      for (const k of ['legalName', 'tradeName', 'taxpayerType', 'registrationDate', 'constitutionOfBusiness', 'cancellationDate',
+        'aadhaarAuthenticated', 'ekycVerified', 'coreBusinessActivity', 'einvoiceStatus', 'filingFrequency', 'gstLastUpdated'] as const) {
+        if (k in fields) next[k] = fields[k] ?? '';
+      }
+      // A status the register does not know empties the field, so it is chosen, never left as it was.
+      if (fields.status) next.status = fields.status;
+      else if (unknownStatus) next.status = '';
+      if (fields.natureOfBusiness) next.natureOfBusiness = fields.natureOfBusiness.join('\n');
+      // Another office replaces the jurisdiction whole; the same office keeps the parts typed by hand (as after a fetch).
+      for (const k of ['stateJurisdiction', 'centralJurisdiction'] as const) {
+        const pasted = fields[k];
+        if (pasted) next[k] = jurisdictionOfficeChanged(f[k], pasted) ? { ...pasted } as Record<string, string> : { ...f[k], ...pasted } as Record<string, string>;
+      }
+      if (fields.principalAddress) next.principalAddress = fields.principalAddress;
+      if (fields.additionalAddresses) next.additionalAddresses = fields.additionalAddresses;
+      // Details copied from the portal now are a new check on the portal.
+      next.sourceProvider = 'OFFICIAL_PORTAL';
+      return next;
+    });
+    const said = [...(missing.length ? [`Not in the pasted details (left as they are): ${missing.join(', ')}.`] : []), ...notes];
+    setPasteNote(`${said.length ? `Filled what was there. ${said.join(' ')}` : 'Filled every field from the pasted details.'} Source: read on the official GST portal now.`);
   };
 
   const submit = () => {
@@ -391,11 +504,13 @@ export default function GstinLookupPage() {
       loaLopFrom: form.loaLopFrom || null, loaLopTo: form.loaLopTo || null,
       einvoiceStatus: form.einvoiceStatus, filingFrequency: form.filingFrequency, gstLastUpdated: form.gstLastUpdated || null,
       ...(form.fetched
-        // Fetched details: the server takes their source from its copy of the fetch, and keeps
-        // saved values the provider did not return (merge).
-        ? { lookupId: form.fetched.lookupId, ...(editing ? { expectedUpdatedAt: editing.updatedAt } : {}) }
+        // Fetched details: the server takes their source from its copy of the fetch. For a saved
+        // record the form holds every saved field with the answer laid over it, so what it sends is
+        // the record (a value cleared here is cleared), guarded by the record's updatedAt.
+        ? { lookupId: form.fetched.lookupId, ...(editing ? { replace: true, expectedUpdatedAt: editing.updatedAt } : { expectNew: true }) }
         // The edit form holds every saved field, so what it sends is the record (a cleared field clears).
-        : { sourceProvider: form.sourceProvider, ...(editing ? { replace: true, expectedUpdatedAt: editing.updatedAt } : {}) }),
+        // A new record: one saved meanwhile under this GSTIN refuses the save instead of being merged into.
+        : { sourceProvider: form.sourceProvider, ...(editing ? { replace: true, expectedUpdatedAt: editing.updatedAt } : { expectNew: true }) }),
     });
   };
 
@@ -417,9 +532,15 @@ export default function GstinLookupPage() {
         subtitle="Search a GSTIN, see its registration details, and keep them in one register"
         breadcrumbs={[{ label: 'GSTIN Lookup' }]}
         actions={
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+            <Badge tone={badge.tone}>{badge.label}</Badge>
+            {info?.connected && info.isAdmin && (
+              <Button variant="ghost" size="sm" icon={<PlugZap size={14} />} disabled={checkConnection.isPending} onClick={() => checkConnection.mutate()}>
+                {checkConnection.isPending ? 'Checking…' : 'Check connection'}
+              </Button>
+            )}
             <Button variant="secondary" size="sm" icon={<ExternalLink size={14} />} onClick={openPortal}>Open GST Portal</Button>
-            {mayCreate && <Button variant="secondary" size="sm" icon={<Plus size={14} />} onClick={() => openForm(null, activeGstin ?? '')}>Enter manually</Button>}
+            {mayCreate && <Button variant="secondary" size="sm" icon={<Plus size={14} />} onClick={enterManually}>Enter manually</Button>}
           </div>
         }
       />
@@ -428,6 +549,20 @@ export default function GstinLookupPage() {
         1. Type the GSTIN and press Search: the taxpayer's details are fetched and shown here. 2. Check them, then press
         "Save Record". If automatic lookup is not available, verify on the GST portal and enter the details yourself.
       </HelpStrip>
+
+      {info && (!info.connected || info.environment === 'TEST') && (
+        <ConnectProviderCard
+          info={info}
+          onCheck={() => checkConnection.mutate()}
+          checking={checkConnection.isPending}
+          result={checkResult}
+          onOpenPortal={openPortal}
+          onEnterManually={mayCreate ? enterManually : undefined}
+        />
+      )}
+      {info?.connected && info.environment === 'LIVE' && checkResult && (
+        <Banner tone={checkResult.ok ? 'info' : 'danger'}>{checkResult.message}</Banner>
+      )}
 
       {/* ── Search ─────────────────────────────────────────────────────── */}
       <Card style={{ marginBottom: 'var(--sp-4)' }}>
@@ -520,13 +655,18 @@ export default function GstinLookupPage() {
               </Banner>
             )}
             {outcome.kind === 'ERROR' && (
-              <Banner tone="warning">
+              <Banner
+                tone="warning"
+                action={(outcome.code === 'AUTH_FAILED' || outcome.code === 'PROVIDER_MISCONFIGURED') && info?.isAdmin
+                  ? <Button size="xs" variant="secondary" icon={<PlugZap size={12} />} disabled={checkConnection.isPending} onClick={() => checkConnection.mutate()}>Check connection</Button>
+                  : undefined}
+              >
                 <strong>{LOOKUP_ERROR_TITLES[outcome.code] ?? 'The lookup failed'}.</strong> {outcome.message} Saved details were not changed.
               </Banner>
             )}
             {outcome.kind === 'MANUAL_ONLY' && (
               <Banner tone="info">
-                <strong>Automatic lookup is not set up on this server.</strong> {result.verification.note ?? ''} {result.officialPortal.instructions}
+                <strong>Automatic lookup is not connected, so no taxpayer details were fetched.</strong> {result.verification.note ?? ''} {result.officialPortal.instructions}
               </Banner>
             )}
             {outcome.kind !== 'FOUND' && (
@@ -569,7 +709,8 @@ export default function GstinLookupPage() {
                 {shown.gstinState && ` · ${shown.gstinState}`}
                 {' · '}Source: {SOURCE_WORD[shown.sourceProvider] ?? shown.sourceProvider}
                 {shown.lookupTimestamp && ` · Last checked ${when(shown.lookupTimestamp)}`}
-                {shown.updatedByName && ` by ${shown.updatedByName}`}
+                {/* Apart from the check: a hand edit that keeps the source moves this, not the check time. */}
+                {shown.updatedAt && ` · Last updated ${when(shown.updatedAt)}${shown.updatedByName ? ` by ${shown.updatedByName}` : ''}`}
               </div>
             </div>
             {mayEdit && <Button size="sm" variant="secondary" icon={<Edit3 size={13} />} onClick={() => openForm(shown)}>Update Record</Button>}
@@ -730,9 +871,9 @@ export default function GstinLookupPage() {
         }
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' }}>
-          {formError && <Banner tone="danger">{formError}</Banner>}
+          {formError && <div ref={formErrorRef}><Banner tone="danger">{formError}</Banner></div>}
           {form.fetched && editing && (
-            <Banner tone="info">Saved values the source does not return (e.g. goods and services, Aadhaar, core business activity) are kept.</Banner>
+            <Banner tone="info">Saved values the source does not return (e.g. goods and services, Aadhaar, core business activity) are filled in from the saved record. The record is saved as this form shows it: a value you clear is cleared.</Banner>
           )}
 
           {!form.fetched && (
@@ -762,7 +903,12 @@ export default function GstinLookupPage() {
             ) : (
               <Field label="Source">
                 <Select value={form.sourceProvider} onChange={(e) => set('sourceProvider', e.target.value as FormState['sourceProvider'])}
-                        options={[{ value: 'OFFICIAL_PORTAL', label: 'Read on the official GST portal' }, { value: 'MANUAL_ENTRY', label: 'From a document (e.g. certificate)' }]} />
+                        options={[
+                          // Editing a saved record: keeping its source is not a new check, so its check time stays too.
+                          ...(editing ? [{ value: 'UNCHANGED', label: `Keep: ${SOURCE_WORD[editing.sourceProvider] ?? editing.sourceProvider}${editing.lookupTimestamp ? `, checked ${when(editing.lookupTimestamp)}` : ''} (this edit is recorded)` }] : []),
+                          { value: 'OFFICIAL_PORTAL', label: 'Read on the official GST portal now' },
+                          { value: 'MANUAL_ENTRY', label: 'From a document (e.g. certificate)' },
+                        ]} />
               </Field>
             )}
           </div>
@@ -774,7 +920,7 @@ export default function GstinLookupPage() {
             <Field label="Effective Date of Registration"><Input type="date" value={form.registrationDate} onChange={(e) => set('registrationDate', e.target.value)} /></Field>
             <Field label="Constitution of Business"><Input value={form.constitutionOfBusiness} placeholder="e.g. Private Limited Company" onChange={(e) => set('constitutionOfBusiness', e.target.value)} /></Field>
             <Field label="Taxpayer Type">
-              <Input value={form.taxpayerType} list="gstin-taxpayer-types" placeholder="e.g. Regular" onChange={(e) => set('taxpayerType', e.target.value)} />
+              <Input value={form.taxpayerType} maxLength={200} list="gstin-taxpayer-types" placeholder="e.g. Regular" onChange={(e) => set('taxpayerType', e.target.value)} />
               <datalist id="gstin-taxpayer-types">{TAXPAYER_TYPES.map((t) => <option key={t} value={t} />)}</datalist>
             </Field>
             <Field label="Cancellation Date"><Input type="date" value={form.cancellationDate} onChange={(e) => set('cancellationDate', e.target.value)} /></Field>

@@ -64,7 +64,8 @@ async function main(): Promise<void> {
     // eslint-disable-next-line no-console
     console.log(ok
       ? `RESTORABLE — ${result.totalRows} rows across ${BACKUP_TABLES.length} tables restored and counted in ${((Date.now() - started) / 1000).toFixed(1)} s.` +
-        (result.notInBackup.length ? ` (File predates: ${result.notInBackup.join(', ')}.)` : '')
+        (result.notInBackup.length ? ` (File predates: ${result.notInBackup.join(', ')}.)` : '') +
+        (result.keptAsTheyWere.length ? ` (Not in the file, kept as they were: ${result.keptAsTheyWere.map((k) => `${k.table} (${k.rows} rows)`).join(', ')}.)` : '')
       : `NOT RESTORABLE — ${problems.join('; ')}`);
   } catch (err) {
     // eslint-disable-next-line no-console

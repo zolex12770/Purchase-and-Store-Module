@@ -120,7 +120,7 @@ export type FetchedKey = keyof FetchedDetails;
 
 export type LookupErrorCode =
   | 'TIMEOUT' | 'RATE_LIMITED' | 'SOURCE_UNAVAILABLE' | 'INCOMPLETE_RESPONSE'
-  | 'AUTH_FAILED' | 'MISMATCHED_RESPONSE' | 'INVALID_REQUEST';
+  | 'AUTH_FAILED' | 'MISMATCHED_RESPONSE' | 'INVALID_REQUEST' | 'PROVIDER_MISCONFIGURED';
 
 export type LookupOutcome =
   | {
@@ -140,6 +140,50 @@ export const LOOKUP_ERROR_TITLES: Record<LookupErrorCode, string> = {
   AUTH_FAILED: 'The source refused this server\'s credentials',
   MISMATCHED_RESPONSE: 'The source answered about a different GSTIN',
   INVALID_REQUEST: 'The source refused the request',
+  PROVIDER_MISCONFIGURED: 'The provider connection is set up wrongly',
+};
+
+/* ── Connecting a provider (GET /gstin/provider, POST /gstin/provider/check) ─── */
+
+/** Where automatic lookup stands. Setting NAMES only; the keys never leave the server. */
+export interface ProviderInfo {
+  connected: boolean;
+  provider: string;
+  providerName: string;
+  /** The provider GST_API_PROVIDER names (its code), 'UNKNOWN' for a name this build has no connector for, or null. */
+  chosen: string | null;
+  environment: 'LIVE' | 'TEST' | null;
+  missing: string[];
+  note: string | null;
+  isAdmin: boolean;
+  /** Administrators only: the server file the keys go in. */
+  settingsFile: string | null;
+  restartNeeded: boolean;
+}
+export type ConnectionCheckResult =
+  | { ok: true; environment: 'LIVE' | 'TEST'; message: string; provider?: string; providerName?: string }
+  | { ok: false; code: string; message: string; missing?: string[] };
+
+/** The status shown next to the page title. */
+export function providerBadge(info: ProviderInfo | null | undefined): { tone: 'success' | 'warning' | 'neutral'; label: string } {
+  if (!info) return { tone: 'neutral', label: 'Automatic lookup: checking…' };
+  if (!info.connected) return { tone: 'neutral', label: 'Automatic lookup: not connected' };
+  if (info.environment === 'TEST') return { tone: 'warning', label: `Automatic lookup: ${info.providerName} (test keys — sample data)` };
+  return { tone: 'success', label: `Automatic lookup: ${info.providerName}` };
+}
+
+/** The lines an administrator adds to the server's settings file (placeholders, never values). */
+export const PROVIDER_SETUP_LINES: Record<'CLEARTAX' | 'SANDBOX', string[]> = {
+  CLEARTAX: [
+    'GST_API_PROVIDER=CLEARTAX',
+    'CLEARTAX_TAXABLE_ENTITY_ID=<taxable entity id of your GSTIN in Clear>',
+    'CLEARTAX_CLIENT_SECRET=<client secret of the API client>',
+  ],
+  SANDBOX: [
+    'GST_API_PROVIDER=SANDBOX',
+    'SANDBOX_API_KEY=<live API key, starts with key_live_>',
+    'SANDBOX_API_SECRET=<live API secret>',
+  ],
 };
 
 /** "8536 - Electrical switches" lines from HSN/SAC rows, and back (the server reads the same form). */
@@ -148,28 +192,54 @@ export function goodsLines(rows: GoodsOrService[]): string {
 }
 
 /**
+ * A known change of office (the same rule as the server's merge). When both jurisdictions carry a
+ * code, the codes decide (the portal and a provider word the same office differently); otherwise both
+ * must carry a text as returned by a source, and the texts differ. A text or code on one side only
+ * says nothing about the office; parts typed by hand are never judged stale.
+ */
+export function jurisdictionOfficeChanged(saved?: Jurisdiction | null, returned?: Jurisdiction | null): boolean {
+  const a = saved ?? {}; const b = returned ?? {};
+  return a.code && b.code ? a.code !== b.code : Boolean(a.text && b.text && a.text !== b.text);
+}
+
+/**
  * The form after a fetch: the saved record's values (if any), with every field the source
  * returned laid over them. A field the source did not return keeps the saved value; one it
- * returned empty (no cancellation date, no additional place) is empty.
+ * returned empty (no cancellation date, no additional place) is empty. A status word the register
+ * does not know leaves the status EMPTY, so the user must choose it (never the old saved status).
  */
 export function overlayFetched<T extends object>(base: T, details: FetchedDetails, provided: FetchedKey[]): T {
   const from = base as Record<string, unknown>;
   const out: Record<string, unknown> = { ...from };
   for (const k of provided) {
-    if (k === 'statusText') continue;
+    if (k === 'statusText') {
+      if (!provided.includes('status')) out.status = '';
+      continue;
+    }
     const v = details[k];
-    if (k === 'stateJurisdiction' || k === 'centralJurisdiction') out[k] = { ...(from[k] as object), ...(v as object) };
-    else out[k] = v;
+    if (k === 'stateJurisdiction' || k === 'centralJurisdiction') {
+      out[k] = jurisdictionOfficeChanged(from[k] as Jurisdiction, v as Jurisdiction) ? v : { ...(from[k] as object), ...(v as object) };
+    } else {
+      out[k] = v;
+    }
   }
   return out as T;
 }
 
-/** DD/MM/YYYY (the portal) or YYYY-MM-DD as YYYY-MM-DD; '' when blank or not a real date. */
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+/**
+ * DD/MM/YYYY (the portal), DD/Mon/YYYY (ClearTax's "21/Sep/2020") or YYYY-MM-DD as YYYY-MM-DD; ''
+ * when blank or not a real date (the server's toIsoDate reads the same forms).
+ */
 export function toInputDate(v: unknown): string {
   const s = String(v ?? '').trim();
   let y = 0; let m = 0; let d = 0;
   let match = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
-  if (match) { y = +match[1]!; m = +match[2]!; d = +match[3]!; } else {
+  if (match) { y = +match[1]!; m = +match[2]!; d = +match[3]!; } else if ((match = /^(\d{1,2})[/-]([A-Za-z]{3})[/-](\d{4})$/.exec(s))) {
+    m = MONTHS.indexOf(match[2]!.toLowerCase()) + 1;
+    if (m === 0) return '';
+    d = +match[1]!; y = +match[3]!;
+  } else {
     match = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(s);
     if (!match) return '';
     d = +match[1]!; m = +match[2]!; y = +match[3]!;
@@ -179,16 +249,33 @@ export function toInputDate(v: unknown): string {
   return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
+/**
+ * The form fields a paste fills. A key that is present with an empty value ('' or []) is the
+ * source saying "none" and clears the form's value; a key that is absent was not stated.
+ */
 export interface PortalFields {
   legalName?: string; tradeName?: string; status?: string; taxpayerType?: string; registrationDate?: string;
   constitutionOfBusiness?: string; cancellationDate?: string; natureOfBusiness?: string[];
-  aadhaarAuthenticated?: string; ekycVerified?: string;
-  stateJurisdiction?: Record<string, string>; centralJurisdiction?: Record<string, string>;
+  aadhaarAuthenticated?: string; ekycVerified?: string; coreBusinessActivity?: string;
+  einvoiceStatus?: string; filingFrequency?: string; gstLastUpdated?: string;
+  stateJurisdiction?: Jurisdiction; centralJurisdiction?: Jurisdiction;
   principalAddress?: GstinAddress; additionalAddresses?: GstinAddress[];
 }
 
 const STATUS_WORDS: Record<string, string> = {
   ACTIVE: 'ACTIVE', CANCELLED: 'CANCELLED', CANCELED: 'CANCELLED', SUSPENDED: 'SUSPENDED', INACTIVE: 'INACTIVE', PROVISIONAL: 'PROVISIONAL',
+};
+/** "Active", "Cancelled suo-moto", "Cancelled on application of Taxpayer" -> the register's status (as the server maps it). */
+export function statusFromText(text: string): string | undefined {
+  const m = /^(active|cancelled|canceled|suspended|inactive|provisional)\b/i.exec(text.trim());
+  return m ? STATUS_WORDS[m[1]!.toUpperCase()] : undefined;
+}
+/** "NA", "N/A", "Not applicable" or a dash: the source's way of saying "not stated" (read as the server does). */
+const NOT_STATED = /^(n\.?\s?a\.?|n\/a|not applicable|-+)$/i;
+/** A value as text, whitespace collapsed; '' for blank and for a "not stated" placeholder. */
+const stated = (v: unknown): string => {
+  const s = String(v ?? '').replace(/\s+/g, ' ').trim();
+  return NOT_STATED.test(s) ? '' : s;
 };
 const yesNo = (v: unknown): string | undefined => {
   const s = String(v ?? '').trim().toUpperCase();
@@ -197,70 +284,145 @@ const yesNo = (v: unknown): string | undefined => {
   return undefined; // "Not applicable", blank or absent: not stated, never read as No
 };
 
-/** "State - Maharashtra,Division - Pune,Range - II" -> { state, division, range } */
-function jurisdiction(v: unknown, keys: Record<string, string>): Record<string, string> | undefined {
-  if (v && typeof v === 'object') return v as Record<string, string>;
-  const s = String(v ?? '').trim();
-  if (!s) return undefined;
-  const out: Record<string, string> = {};
-  for (const part of s.split(',')) {
-    const [rawKey, ...rest] = part.split(' - ');
-    const key = keys[(rawKey ?? '').trim().toLowerCase()];
-    const value = rest.join(' - ').trim();
-    if (key && value) out[key] = value;
+/** A "not stated" placeholder (not a blank: a blank value is the source saying "none"). */
+const isPlaceholder = (v: unknown): boolean => typeof v === 'string' && v.trim() !== '' && stated(v) === '';
+const uniq = (a: string[]) => [...new Set(a.filter(Boolean))];
+/** A list sent as an array or as one comma-separated text, placeholders dropped. */
+const listOf = (v: unknown): string[] => (Array.isArray(v) ? uniq(v.map(stated)) : uniq(stated(v).split(',').map(stated)));
+
+const STATE_LABELS: Record<string, keyof Jurisdiction> = {
+  state: 'state', division: 'division', range: 'range', unit: 'unitGhatak', ghatak: 'unitGhatak', 'unit/ghatak': 'unitGhatak',
+};
+const CENTRAL_LABELS: Record<string, keyof Jurisdiction> = {
+  state: 'authority', authority: 'authority', zone: 'zone', commissionerate: 'commissionerate', division: 'division', range: 'range',
+};
+const LABELLED = /^\s*([A-Za-z][A-Za-z /]{1,40}?)\s+-\s+(.+)$/;
+/**
+ * A jurisdiction read as the server reads it (gstn-payload.ts readJurisdiction): the text as returned
+ * and its code are kept, and "Division - DGSTO-4, Bengaluru,Range - II" splits only before a label,
+ * so a comma inside a value stays. The register's own export sends the object itself.
+ */
+function jurisdiction(textIn: unknown, codeIn: unknown, labels: Record<string, keyof Jurisdiction>): Jurisdiction | undefined {
+  if (textIn && typeof textIn === 'object') {
+    const o = Object.fromEntries(Object.entries(textIn as Record<string, unknown>).map(([k, v]) => [k, stated(v)]).filter(([, v]) => v)) as Jurisdiction;
+    return Object.keys(o).length ? o : undefined;
+  }
+  const text = stated(textIn);
+  const code = stated(codeIn);
+  const out: Jurisdiction = {};
+  if (text) out.text = text;
+  if (code) out.code = code;
+  for (const part of text.split(/,(?=\s*[A-Za-z][A-Za-z /]{1,40}\s+-\s)/)) {
+    const m = LABELLED.exec(part);
+    if (!m) continue;
+    const key = labels[m[1]!.trim().toLowerCase()];
+    if (key && !out[key]) out[key] = m[2]!.trim();
   }
   return Object.keys(out).length ? out : undefined;
 }
+/** One place of business ({ addr: {...}, ntr } or the address itself), read as the server reads it. */
 function portalAddress(a: unknown): GstinAddress | undefined {
-  const raw = (a && typeof a === 'object' && 'addr' in (a as object) ? (a as { addr: unknown }).addr : a) as Record<string, unknown> | undefined;
-  if (!raw || typeof raw !== 'object') return undefined;
-  const pick = (...k: string[]) => k.map((x) => String(raw[x] ?? '').trim()).find(Boolean) ?? '';
+  const outer = a && typeof a === 'object' ? a as Record<string, unknown> : undefined;
+  const raw = (outer && outer.addr && typeof outer.addr === 'object' ? outer.addr : outer) as Record<string, unknown> | undefined;
+  if (!raw) return undefined;
+  const pick = (...k: string[]) => k.map((x) => stated(raw[x])).find(Boolean) ?? '';
+  const nature = outer?.ntr !== undefined ? listOf(outer.ntr).join(', ') : pick('nature');
   const addr: GstinAddress = {
     fullAddress: pick('fullAddress'),
-    building: [pick('bno', 'building'), pick('bnm')].filter(Boolean).join(', '),
-    floor: pick('flno', 'floor'), street: pick('st', 'street'), locality: pick('loc', 'locality'),
+    building: uniq([pick('bno', 'building'), pick('bnm')]).join(', '),
+    floor: pick('flno', 'floor'), street: pick('st', 'street'),
+    locality: uniq([pick('loc'), pick('locality')]).join(', '),
     city: pick('city'), district: pick('dst', 'district'), state: pick('stcd', 'state'), pincode: pick('pncd', 'pincode'),
+    landmark: pick('landMark', 'landmark'), latitude: pick('lt', 'latitude'), longitude: pick('lg', 'longitude'), nature,
   };
   const cleaned = Object.fromEntries(Object.entries(addr).filter(([, v]) => v)) as GstinAddress;
   return Object.keys(cleaned).length ? cleaned : undefined;
 }
 
-/**
- * Reads details copied from the GST portal's taxpayer search (its JSON: lgnm, tradeNam, sts,
- * dty, rgdt, ctb, cxdt, nba, pradr, adadr, stj, ctj) or from this register's own export
- * (camelCase). Returns only the fields that were present, and the labels of those that were not.
- */
-export function readPortalDetails(text: string): { fields: PortalFields; missing: string[] } {
-  const p = JSON.parse(text) as Record<string, unknown>;
-  const str = (...k: string[]) => k.map((x) => String(p[x] ?? '').trim()).find(Boolean);
-  const fields: PortalFields = {};
-  const set = <K extends keyof PortalFields>(k: K, v: PortalFields[K] | undefined) => {
-    if (v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0)) fields[k] = v;
-  };
-  set('legalName', str('lgnm', 'legalName'));
-  set('tradeName', str('tradeNam', 'tradeName'));
-  set('status', STATUS_WORDS[(str('sts', 'status') ?? '').toUpperCase()]);
-  set('taxpayerType', str('dty', 'taxpayerType'));
-  set('registrationDate', toInputDate(str('rgdt', 'registrationDate')) || undefined);
-  set('constitutionOfBusiness', str('ctb', 'constitutionOfBusiness'));
-  set('cancellationDate', toInputDate(str('cxdt', 'cancellationDate')) || undefined);
-  const nba = p.nba ?? p.natureOfBusiness;
-  set('natureOfBusiness', Array.isArray(nba) ? nba.map(String).map((s) => s.trim()).filter(Boolean) : undefined);
-  set('aadhaarAuthenticated', yesNo(p.adhrVFlag ?? p.aadhaarAuthenticated));
-  set('ekycVerified', yesNo(p.ekycVFlag ?? p.ekycVerified));
-  set('stateJurisdiction', jurisdiction(p.stj ?? p.stateJurisdiction, { state: 'state', division: 'division', range: 'range', ghatak: 'unitGhatak', unit: 'unitGhatak', 'unit/ghatak': 'unitGhatak' }));
-  set('centralJurisdiction', jurisdiction(p.ctj ?? p.centralJurisdiction, { state: 'authority', authority: 'authority', zone: 'zone', commissionerate: 'commissionerate', division: 'division', range: 'range' }));
-  set('principalAddress', portalAddress(p.pradr ?? p.principalAddress));
-  const ad = p.adadr ?? p.additionalAddresses;
-  set('additionalAddresses', Array.isArray(ad) ? ad.map(portalAddress).filter((a): a is GstinAddress => Boolean(a)) : undefined);
+const PASTE_LABELS: Record<keyof PortalFields, string> = {
+  legalName: 'Legal Name', tradeName: 'Trade Name', status: 'Status', taxpayerType: 'Taxpayer Type',
+  registrationDate: 'Registration Date', constitutionOfBusiness: 'Constitution', cancellationDate: 'Cancellation Date',
+  natureOfBusiness: 'Nature of Business', aadhaarAuthenticated: 'Aadhaar Authenticated', ekycVerified: 'e-KYC Verified',
+  coreBusinessActivity: 'Nature of Core Business Activity', einvoiceStatus: 'e-Invoice Enabled',
+  filingFrequency: 'Return Filing Frequency', gstLastUpdated: 'Registration Last Updated',
+  stateJurisdiction: 'State Jurisdiction', centralJurisdiction: 'Central Jurisdiction',
+  principalAddress: 'Principal Place of Business', additionalAddresses: 'Additional Places of Business',
+};
 
-  const LABELS: Record<keyof PortalFields, string> = {
-    legalName: 'Legal Name', tradeName: 'Trade Name', status: 'Status', taxpayerType: 'Taxpayer Type',
-    registrationDate: 'Registration Date', constitutionOfBusiness: 'Constitution', cancellationDate: 'Cancellation Date',
-    natureOfBusiness: 'Nature of Business', aadhaarAuthenticated: 'Aadhaar Authenticated', ekycVerified: 'e-KYC Verified',
-    stateJurisdiction: 'State Jurisdiction', centralJurisdiction: 'Central Jurisdiction',
-    principalAddress: 'Principal Place of Business', additionalAddresses: 'Additional Places of Business',
+/**
+ * Reads details copied from the GST portal's taxpayer search (its JSON: gstin, lgnm, tradeNam, sts,
+ * dty, rgdt, ctb, cxdt, nba, ntcrbs, einvoiceStatus, filingFreq, lstupdt, pradr, adadr, stj/stjCd,
+ * ctj/ctjCd) or from this register's own export (camelCase), by the server's rules for the same record
+ * (gstn-payload.ts): "NA" and the like say nothing (the form keeps its value), a literally empty value
+ * says "none" (the form's value is cleared), a status is read by its first word ("Cancelled suo-moto"
+ * is Cancelled), a blank cancellation date means "not cancelled" unless the status is cancelled.
+ * Returns the GSTIN the record is about (when it names one), the fields, the labels of those not in
+ * it, and notes on what was in it but could not be used.
+ */
+export function readPortalDetails(text: string): { gstin?: string; fields: PortalFields; missing: string[]; notes: string[]; unknownStatus?: string } {
+  let p = JSON.parse(text) as Record<string, unknown>;
+  if (!p || typeof p !== 'object' || Array.isArray(p)) throw new Error('not a taxpayer record');
+  // A provider's whole answer ({ data: { data: {...} } } or { data: {...} }): its record.
+  for (let i = 0; i < 2 && !('lgnm' in p || 'legalName' in p || 'gstin' in p) && p.data && typeof p.data === 'object'; i += 1) p = p.data as Record<string, unknown>;
+  const has = (...k: string[]) => k.some((x) => x in p);
+  const first = (...k: string[]) => p[k.find((x) => x in p) ?? ''];
+  const fields: PortalFields = {};
+  const notes: string[] = [];
+  const text1 = (k: keyof PortalFields, ...keys: string[]) => { const v = stated(first(...keys)); if (v) (fields as Record<string, unknown>)[k] = v; };
+  const date = (k: keyof PortalFields, label: string, ...keys: string[]) => {
+    const raw = stated(first(...keys));
+    if (!raw) return;
+    const iso = toInputDate(raw);
+    if (iso) (fields as Record<string, unknown>)[k] = iso;
+    else notes.push(`The pasted ${label} "${raw}" is not a date, so it was left out.`);
   };
-  const missing = (Object.keys(LABELS) as (keyof PortalFields)[]).filter((k) => !(k in fields)).map((k) => LABELS[k]);
-  return { fields, missing };
+
+  const gstin = normalizeGstin(String(first('gstin', 'gstinUin') ?? ''));
+  text1('legalName', 'lgnm', 'legalName');
+  if (has('tradeNam', 'tradeName') && !isPlaceholder(first('tradeNam', 'tradeName'))) fields.tradeName = stated(first('tradeNam', 'tradeName'));
+  const statusText = stated(first('sts', 'status'));
+  const status = statusFromText(statusText);
+  if (status) fields.status = status;
+  const unknownStatus = statusText && !status ? statusText : undefined;
+  if (unknownStatus) notes.push(`The pasted status "${unknownStatus}" is not one the register knows: choose the status.`);
+  text1('taxpayerType', 'dty', 'taxpayerType');
+  date('registrationDate', 'registration date', 'rgdt', 'registrationDate');
+  text1('constitutionOfBusiness', 'ctb', 'constitutionOfBusiness');
+  if (has('cxdt', 'canclDt', 'cancellationDate')) {
+    if (stated(first('cxdt', 'canclDt', 'cancellationDate'))) date('cancellationDate', 'cancellation date', 'cxdt', 'canclDt', 'cancellationDate');
+    // Blank or "NA": not cancelled — unless the record says it is cancelled; then the date is just not stated.
+    else if (status === 'CANCELLED') notes.push('The pasted details say the GSTIN is cancelled but give no cancellation date.');
+    else fields.cancellationDate = '';
+  }
+  if (has('nba', 'natureOfBusiness')) {
+    const v = first('nba', 'natureOfBusiness');
+    const onlyPlaceholders = Array.isArray(v) ? v.length > 0 && v.every(isPlaceholder) : isPlaceholder(v);
+    if (!onlyPlaceholders) fields.natureOfBusiness = listOf(v);
+  }
+  text1('coreBusinessActivity', 'ntcrbs', 'coreBusinessActivity');
+  const yn = (k: keyof PortalFields, ...keys: string[]) => { const v = yesNo(first(...keys)); if (v) (fields as Record<string, unknown>)[k] = v; };
+  yn('aadhaarAuthenticated', 'adhrVFlag', 'aadhaarAuthenticated');
+  yn('ekycVerified', 'ekycVFlag', 'ekycVerified');
+  yn('einvoiceStatus', 'einvoiceStatus');
+  text1('filingFrequency', 'filingFreq', 'filingFrequency');
+  date('gstLastUpdated', 'last-updated date', 'lstupdt', 'lastUpdated', 'gstLastUpdated');
+  const stj = jurisdiction(first('stj', 'stateJurisdiction'), p.stjCd, STATE_LABELS);
+  if (stj) fields.stateJurisdiction = stj;
+  const ctj = jurisdiction(first('ctj', 'centralJurisdiction'), p.ctjCd, CENTRAL_LABELS);
+  if (ctj) fields.centralJurisdiction = ctj;
+  const principal = portalAddress(first('pradr', 'principalAddress'));
+  if (principal) fields.principalAddress = principal;
+  const ad = first('adadr', 'additionalAddresses');
+  if (Array.isArray(ad)) {
+    const places = ad.map(portalAddress);
+    const read = places.filter((a): a is GstinAddress => Boolean(a));
+    // An empty list says there are none; one with an entry that has nothing readable ("NA"
+    // everywhere) is not a full list, so the form's places stay as they are.
+    if (read.length === ad.length) fields.additionalAddresses = read;
+    else notes.push(`${ad.length - read.length} of the ${ad.length} pasted additional places had no details, so the places were left as they are; add them by hand.`);
+  }
+
+  const missing = (Object.keys(PASTE_LABELS) as (keyof PortalFields)[])
+    .filter((k) => !(k in fields) && !(k === 'status' && unknownStatus)).map((k) => PASTE_LABELS[k]);
+  return { ...(gstin ? { gstin } : {}), fields, missing, notes, ...(unknownStatus ? { unknownStatus } : {}) };
 }

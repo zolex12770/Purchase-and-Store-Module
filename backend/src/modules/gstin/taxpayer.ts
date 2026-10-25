@@ -82,7 +82,9 @@ export const DETAIL_LABELS: Record<DetailKey, string> = {
 
 export type LookupErrorCode =
   | 'TIMEOUT' | 'RATE_LIMITED' | 'SOURCE_UNAVAILABLE' | 'INCOMPLETE_RESPONSE'
-  | 'AUTH_FAILED' | 'MISMATCHED_RESPONSE' | 'INVALID_REQUEST';
+  | 'AUTH_FAILED' | 'MISMATCHED_RESPONSE' | 'INVALID_REQUEST'
+  /** The provider answered in a way that points at our settings (wrong address or entity), not at the GSTIN. */
+  | 'PROVIDER_MISCONFIGURED';
 
 export type LookupOutcome =
   | {
@@ -110,6 +112,14 @@ export type LookupOutcome =
 
 export interface ProviderReadiness { ready: boolean; missing: string[] }
 
+/** LIVE: real taxpayer records. TEST: the provider's test environment (sample data, never saved). */
+export type ProviderEnvironment = 'LIVE' | 'TEST';
+
+/** An administrator's "Check connection": the provider's sign-in step only, no lookup is spent. */
+export type ConnectionCheck =
+  | { ok: true; environment: ProviderEnvironment; message: string }
+  | { ok: false; code: LookupErrorCode; message: string };
+
 export interface GstinProvider {
   /** Stored as the record's source_provider. */
   readonly code: string;
@@ -119,4 +129,8 @@ export interface GstinProvider {
   /** Which of its settings (backend/.env names, never values) are missing. */
   readiness(): ProviderReadiness;
   lookup(gstin: string, signal: AbortSignal): Promise<LookupOutcome>;
+  /** Automated providers: which environment the settings point at. */
+  environment?(): ProviderEnvironment;
+  /** Automated providers: check the credentials with the provider's sign-in step only. */
+  checkConnection?(signal: AbortSignal): Promise<ConnectionCheck>;
 }

@@ -18,10 +18,14 @@
  *      the server's copy of the fetch; a repeat save updates the one row; values the provider did
  *      not return are kept; stale, foreign and test-environment fetches are refused; the export
  *      carries every stored field.
+ *   4. Connecting a provider: settings read when they change, the status, "Check connection".
+ *   5-6. The findings of the two adversarial reviews, each pinned; the backup set last (a restore).
  *
  * The integration files share one database, so every GSTIN and user here is unique to the run.
+ * Provider settings come from the environment only: GST_PROVIDER_SETTINGS_FILE points at a file
+ * that does not exist, so no checkout's backend/.env (perhaps holding live keys) is ever read.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
 import http from 'node:http';
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
@@ -32,8 +36,14 @@ process.env.NODE_ENV = 'test';
 process.env.SEED_DEMO_DATA = 'false';
 process.env.LOG_LEVEL = 'silent';
 
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { gstinCheckCharacter } from '../modules/gstin/gstin.js';
-import { configuredProvider, runLookup, officialPortalProvider } from '../modules/gstin/provider.js';
+import {
+  configuredProvider, runLookup, officialPortalProvider, providerStatus, checkProviderConnection,
+} from '../modules/gstin/provider.js';
+import { providerSetting, providerSettingsFile } from '../modules/gstin/provider-settings.js';
 import { readGstnPayload, readJurisdiction } from '../modules/gstin/providers/gstn-payload.js';
 import { cleartaxProvider, clearCleartaxToken } from '../modules/gstin/providers/cleartax.js';
 import { sandboxProvider, clearSandboxToken } from '../modules/gstin/providers/sandbox.js';
@@ -56,17 +66,20 @@ const SEZ = () => clone(SAMPLES.sandbox['200 SEZ']!.body.data.data) as Json;
 const CLEARTAX_PROFILE = () => clone(SAMPLES.cleartax['200 Get Taxpayer Profile']!.body) as Json;
 
 // Run-unique, well-formed GSTINs (P-prefixed run tag, so they never meet the other GSTIN file's).
-const RUN = (`P${Date.now().toString(36).toUpperCase().replace(/[^A-Z]/g, 'X')}`).slice(-5);
+// The test database persists between runs: four random letters in every PAN (26^4 runs) keep this
+// run's GSTINs from meeting an earlier run's (or the other GSTIN test file's).
 const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const RUN = Array.from({ length: 5 }, () => LETTERS[crypto.randomInt(26)]).join('');
 function makeGstin(state: string, n: number, type = 'C'): string {
-  const pan = `${RUN.slice(0, 3)}${type}${LETTERS[n % 26]}${String(1000 + n).slice(-4)}${LETTERS[(n * 7) % 26]}`;
+  const pan = `${RUN.slice(0, 3)}${type}${RUN[3]}${String(1000 + n).slice(-4)}${LETTERS[(n * 7) % 26]}`;
   const first14 = `${state}${pan}1Z`;
   return first14 + gstinCheckCharacter(first14);
 }
 
 /* ── The fake provider: the documented contracts of both providers, on 127.0.0.1 ───────────── */
 
-interface Reply { status?: number; body?: unknown; raw?: string; delayMs?: number }
+/** destroy: the connection is closed without an answer (a reset), after delayMs if given. */
+interface Reply { status?: number; body?: unknown; raw?: string; delayMs?: number; destroy?: boolean }
 const fake = {
   port: 0,
   sandboxSecret: 'secret_live_fixture',
@@ -86,6 +99,7 @@ let server: http.Server;
 
 function send(res: http.ServerResponse, r: Reply) {
   const go = () => {
+    if (r.destroy) { res.socket?.destroy(); return; }
     res.statusCode = r.status ?? 200;
     if (r.raw !== undefined) { res.setHeader('content-type', 'text/html'); res.end(r.raw); return; }
     res.setHeader('content-type', 'application/json');
@@ -158,9 +172,13 @@ async function startFakeProvider() {
 }
 
 const PROVIDER_ENV = ['GST_API_PROVIDER', 'SANDBOX_BASE_URL', 'SANDBOX_API_KEY', 'SANDBOX_API_SECRET',
-  'CLEARTAX_BASE_URL', 'CLEARTAX_TAXABLE_ENTITY_ID', 'CLEARTAX_CLIENT_SECRET', 'CLEARTAX_AUTH_TOKEN', 'GST_API_TIMEOUT_MS'];
+  'CLEARTAX_BASE_URL', 'CLEARTAX_TAXABLE_ENTITY_ID', 'CLEARTAX_CLIENT_SECRET', 'CLEARTAX_AUTH_TOKEN', 'GST_API_TIMEOUT_MS',
+  'GST_PROVIDER_SETTINGS_FILE'];
+/** A settings file that never exists: the settings come from the environment the tests set. */
+const NO_SETTINGS_FILE = path.join(os.tmpdir(), `gstin-no-settings-${RUN}.env`);
 function resetProviderEnv() {
   for (const k of PROVIDER_ENV) delete process.env[k];
+  process.env.GST_PROVIDER_SETTINGS_FILE = NO_SETTINGS_FILE;
   clearSandboxToken();
   clearCleartaxToken();
   fake.replies.clear();
@@ -391,7 +409,7 @@ describe('Sandbox GST API adapter (fake provider, published samples)', () => {
     expect((await runLookup(sandboxProvider, g)).kind).toBe('FOUND');
     expect(fake.calls.sandboxAuth - before).toBe(1);
     fake.replies.set(g, [{ status: 403, body: { code: 403, message: 'Insufficient credits' } }]);
-    expect(await runLookup(sandboxProvider, g)).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED', message: expect.stringMatching(/Insufficient credits.*wallet credits/) });
+    expect(await runLookup(sandboxProvider, g)).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED', message: expect.stringMatching(/Insufficient credits.*monthly quota or the free trial/) });
   });
 
   it('rate limit, source down, gateway timeout, invalid GSTIN, a malformed and a mismatched answer', async () => {
@@ -655,5 +673,958 @@ describe('export of fetched and entered fields', () => {
     let nature = '';
     places.eachRow((r, n) => { if (n > 1 && r.getCell(1).value === g) nature = String(r.getCell(placeHeaders.indexOf('Nature of Business at this Place') + 1).value); });
     expect(nature).toBe('Warehouse / Depot');
+  });
+});
+
+/* ── 4. Connecting a provider: settings read when they change, status, "Check connection" ────── */
+
+describe('provider settings are read when they change (no restart needed)', () => {
+  const file = path.join(os.tmpdir(), `gstin-provider-settings-${RUN}.env`);
+  beforeEach(() => { resetProviderEnv(); fs.rmSync(file, { force: true }); });
+  afterAll(() => { fs.rmSync(file, { force: true }); resetProviderEnv(); });
+
+  it('uses the settings file when it exists (it wins over the environment), and the environment when it does not', () => {
+    process.env.GST_PROVIDER_SETTINGS_FILE = file;
+    process.env.GST_API_PROVIDER = 'CLEARTAX';
+    expect(providerSettingsFile()).toBe(path.resolve(file));
+    expect(providerSetting('GST_API_PROVIDER')).toBe('CLEARTAX'); // no file yet: the environment
+    fs.writeFileSync(file, 'GST_API_PROVIDER=SANDBOX\nAUTH_SECRET=never-read-here\n');
+    expect(providerSetting('GST_API_PROVIDER')).toBe('SANDBOX');
+    fs.writeFileSync(file, '# provider removed\nAUTH_SECRET=never-read-here\n');
+    expect(providerSetting('GST_API_PROVIDER')).toBe(''); // removed from the file: off at once, despite the environment
+    expect(() => providerSetting('AUTH_SECRET')).toThrow(/not a GSTIN provider setting/);
+  });
+
+  it('a search turns from manual to fetched as soon as the keys are written to the file', async () => {
+    process.env.GST_PROVIDER_SETTINGS_FILE = file;
+    fs.writeFileSync(file, 'PORT=4001\n');
+    const g = makeGstin('24', 14);
+    const before = await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken));
+    expect(before.body.data.verification.outcome.kind).toBe('MANUAL_ONLY');
+    fs.writeFileSync(file, [
+      'PORT=4001', 'GST_API_PROVIDER=SANDBOX', `SANDBOX_BASE_URL=http://127.0.0.1:${fake.port}`,
+      'SANDBOX_API_KEY=key_live_fixture', `SANDBOX_API_SECRET=${fake.sandboxSecret}`, '',
+    ].join('\n'));
+    const after = await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken));
+    expect(after.body.data.verification).toMatchObject({ provider: 'SANDBOX', automated: true, outcome: { kind: 'FOUND' } });
+  });
+});
+
+describe('GET /gstin/provider and POST /gstin/provider/check', () => {
+  let viewerToken = '';
+  beforeAll(async () => {
+    const perms = (await request(app).get(api('/roles/permissions')).set(auth(adminToken))).body.data
+      .flatMap((grp: { permissions: { id: number; code: string }[] }) => grp.permissions);
+    const role = await request(app).post(api('/roles')).set(auth(adminToken))
+      .send({ code: `T_GSTP_VIEW_${RUN}`, name: `GSTIN provider viewer ${RUN}`, permissionIds: [perms.find((p: { code: string }) => p.code === 'supplier.view').id] });
+    expect(role.status).toBe(201);
+    const employeeId = `TGSTP${RUN}`.slice(0, 20);
+    const user = await request(app).post(api('/users')).set(auth(adminToken)).send({
+      employeeId, employeeName: `GSTIN provider viewer ${RUN}`, designation: 'test', password: 'Secur@Test2026', mustChangePassword: false, roleIds: [role.body.data.id],
+    });
+    expect(user.status).toBe(201);
+    viewerToken = (await request(app).post(api('/auth/login')).send({ employeeId, password: 'Secur@Test2026' })).body.data.accessToken;
+  });
+  afterAll(() => resetProviderEnv());
+
+  it('not connected: says so, names the missing setting, and tells only an administrator where the keys go', async () => {
+    resetProviderEnv();
+    const asAdmin = await request(app).get(api('/gstin/provider')).set(auth(adminToken));
+    expect(asAdmin.status).toBe(200);
+    expect(asAdmin.body.data).toMatchObject({ connected: false, provider: 'OFFICIAL_PORTAL', chosen: null, missing: ['GST_API_PROVIDER'], isAdmin: true, restartNeeded: false });
+    expect(asAdmin.body.data.settingsFile).toMatch(/\.env$/);
+    const asViewer = await request(app).get(api('/gstin/provider')).set(auth(viewerToken));
+    expect(asViewer.body.data).toMatchObject({ connected: false, isAdmin: false, settingsFile: null });
+    const check = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+    expect(check.body.data).toMatchObject({ ok: false, code: 'NOT_CONFIGURED', missing: ['GST_API_PROVIDER'] });
+  });
+
+  it('chosen but incomplete: names exactly the missing keys, never a value', async () => {
+    resetProviderEnv();
+    Object.assign(process.env, { GST_API_PROVIDER: 'CLEARTAX', CLEARTAX_CLIENT_SECRET: 'super-secret-value' });
+    const res = await request(app).get(api('/gstin/provider')).set(auth(adminToken));
+    expect(res.body.data).toMatchObject({ connected: false, chosen: 'CLEARTAX', missing: ['CLEARTAX_TAXABLE_ENTITY_ID'] });
+    expect(JSON.stringify(res.body)).not.toContain('super-secret-value');
+  });
+
+  it('connected: an administrator checks the credentials with the sign-in step only; a wrong secret is reported; a viewer may not check', async () => {
+    useSandbox();
+    const status = await request(app).get(api('/gstin/provider')).set(auth(adminToken));
+    expect(status.body.data).toMatchObject({ connected: true, provider: 'SANDBOX', providerName: 'Sandbox GST API', environment: 'LIVE', missing: [] });
+    const searchesBefore = fake.calls.sandboxSearch;
+    const ok = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+    expect(ok.body.data).toMatchObject({ ok: true, environment: 'LIVE', provider: 'SANDBOX' });
+    expect(fake.calls.sandboxSearch).toBe(searchesBefore); // no lookup was spent
+    expect(JSON.stringify(ok.body)).not.toContain(fake.sandboxSecret);
+
+    process.env.SANDBOX_API_SECRET = 'wrong-secret';
+    clearSandboxToken();
+    const bad = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+    expect(bad.body.data).toMatchObject({ ok: false, code: 'AUTH_FAILED' });
+
+    const viewer = await request(app).post(api('/gstin/provider/check')).set(auth(viewerToken));
+    expect(viewer.status).toBe(403);
+
+    useSandbox('key_test_fixture');
+    const test = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+    expect(test.body.data).toMatchObject({ ok: true, environment: 'TEST', message: expect.stringMatching(/sample data only/) });
+  });
+
+  it('ClearTax: the check issues an access token; the taxable entity id is left to the first search, and says so', async () => {
+    useClearTax();
+    const ok = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+    expect(ok.body.data).toMatchObject({ ok: true, environment: 'LIVE', provider: 'CLEARTAX', message: expect.stringMatching(/taxable entity id is checked by the first search/) });
+  });
+});
+
+/* ── 5. Findings of the adversarial review (2026-10-25), each pinned ─────────────────────────── */
+
+describe('review fixes: reading the record', () => {
+  it('"NA" placeholders are not stated (never saved over a real value); an "NA" cancellation date means not cancelled', () => {
+    const g = '27AAPFU0939F1ZV';
+    const n = readGstnPayload(g, {
+      gstin: g, lgnm: 'NA PLACEHOLDER LTD', ctb: 'NA', stj: 'NA', stjCd: 'NA', ctj: 'N/A', dty: '-', sts: 'Active', cxdt: 'NA', rgdt: 'NA',
+    }, 'S');
+    expect(n.ok).toBe(true);
+    if (!n.ok) return;
+    expect(n.details).toEqual({ legalName: 'NA PLACEHOLDER LTD', statusText: 'Active', status: 'ACTIVE', cancellationDate: null });
+    expect(n.missingFields).toEqual(expect.arrayContaining(['Constitution of Business', 'State Jurisdiction', 'Central Jurisdiction', 'Taxpayer Type', 'Effective Date of Registration']));
+    expect(n.notes.join(' ')).not.toMatch(/not a date/);
+    // The published NRI sample: its NA constitution and jurisdiction are not taken as values.
+    const nri = SAMPLES.sandbox['200 NRI GSTIN']!.body.data.data as Json;
+    const r = readGstnPayload(nri.gstin, nri, 'S');
+    expect(r.ok && r.details.constitutionOfBusiness).toBeFalsy();
+    expect(r.ok && r.details.stateJurisdiction).toBeFalsy();
+  });
+
+  it("status phrases map to the register's status with the exact words kept; an unknown word is never guessed", () => {
+    const g = '27AAPFU0939F1ZV';
+    const cases: [string, string][] = [
+      ['Cancelled suo-moto', 'CANCELLED'], ['Cancelled on application of Taxpayer', 'CANCELLED'], ['Canceled', 'CANCELLED'],
+      ['Inactive', 'INACTIVE'], ['Suspended', 'SUSPENDED'],
+    ];
+    for (const [sts, expected] of cases) {
+      const n = readGstnPayload(g, { gstin: g, lgnm: 'X', sts }, 'S');
+      expect(n.ok && n.details).toMatchObject({ status: expected, statusText: sts });
+    }
+    const words = readGstnPayload(g, { gstin: g, lgnm: 'X', sts: 'Cancelled suo-moto' }, 'S');
+    expect(words.ok && words.notes.join(' ')).toMatch(/"Cancelled suo-moto" is recorded as Cancelled/);
+    const unknown = readGstnPayload(g, { gstin: g, lgnm: 'X', sts: 'Under Review' }, 'S');
+    expect(unknown.ok && unknown.details.status).toBeUndefined();
+  });
+});
+
+describe('review fixes: provider answers', () => {
+  it('Sandbox: a 404 is a settings problem, never "not registered"; FO8000 stays NOT_FOUND and carries the request id', async () => {
+    useSandbox();
+    const g = makeGstin('24', 20);
+    fake.replies.set(g, [{ status: 404, body: { code: 404, message: 'Not Found', transaction_id: 'txn-404' } }]);
+    expect(await runLookup(sandboxProvider, g)).toMatchObject({ kind: 'ERROR', code: 'PROVIDER_MISCONFIGURED', message: expect.stringMatching(/does not mean .* is unregistered.*SANDBOX_BASE_URL.*txn-404/) });
+    const nf = makeGstin('24', 21);
+    fake.replies.set(nf, [{ body: sandboxAnswer('FO8000 No records found') }]);
+    expect(await runLookup(sandboxProvider, nf)).toMatchObject({ kind: 'NOT_FOUND', message: expect.stringMatching(/Sandbox request id: 4ebb94a3/) });
+  });
+
+  it("ClearTax: a 404 names the entity id; an error sent with HTTP 200 keeps ClearTax's words; a keyed errors object is read", async () => {
+    useClearTax();
+    const g = makeGstin('29', 22);
+    fake.replies.set(g, [{ status: 404, body: { message: 'Not Found' } }]);
+    expect(await runLookup(cleartaxProvider, g)).toMatchObject({ kind: 'ERROR', code: 'PROVIDER_MISCONFIGURED', message: expect.stringMatching(/CLEARTAX_TAXABLE_ENTITY_ID/) });
+    fake.replies.set(g, [{ status: 200, body: { errorResponse: { errors: [{ message: 'GSTIN could not be verified right now', error_id: 'E-77' }] } } }]);
+    expect(await runLookup(cleartaxProvider, g)).toMatchObject({ kind: 'ERROR', code: 'INVALID_REQUEST', message: expect.stringMatching(/GSTIN could not be verified right now/) });
+    fake.replies.set(g, [{ status: 400, body: { errors: { err_1: { code: '400', message: 'Invalid GSTIN for this entity' } } } }]);
+    expect(await runLookup(cleartaxProvider, g)).toMatchObject({ kind: 'ERROR', code: 'INVALID_REQUEST', message: expect.stringMatching(/Invalid GSTIN for this entity/) });
+  });
+
+  it('ClearTax tokens: a 403 never re-issues; a never-expiring token is not re-issued on a timer; forced re-issues are throttled', async () => {
+    useClearTax();
+    const g = makeGstin('29', 23);
+    await runLookup(cleartaxProvider, g); // a token is held
+    const before = fake.calls.clearToken;
+    fake.replies.set(g, [{ status: 403, body: { message: 'Forbidden' } }]);
+    expect(await runLookup(cleartaxProvider, g)).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED' });
+    expect(fake.calls.clearToken).toBe(before); // no token spent on a 403
+    fake.replies.delete(g);
+
+    // valid_till null ("Never expires"): one token, reused.
+    useClearTax();
+    fake.clearToken = 'never-expiring-token';
+    fake.tokenReply = { body: { access_token: 'never-expiring-token', valid_till: null } };
+    const t0 = fake.calls.clearToken;
+    await runLookup(cleartaxProvider, makeGstin('29', 24));
+    await runLookup(cleartaxProvider, makeGstin('29', 25));
+    expect(fake.calls.clearToken - t0).toBe(1);
+
+    // A revoked token: one forced re-issue; a second refusal within ten minutes is reported, not re-issued.
+    fake.clearToken = 'revoked-elsewhere';
+    const t1 = fake.calls.clearToken;
+    expect((await runLookup(cleartaxProvider, makeGstin('29', 26))).kind).toBe('FOUND');
+    expect(fake.calls.clearToken - t1).toBe(1);
+    fake.clearToken = 'revoked-again';
+    expect(await runLookup(cleartaxProvider, makeGstin('29', 27))).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED' });
+    expect(fake.calls.clearToken - t1).toBe(1);
+  });
+
+  it("a slow token request is not cancelled by another search's time limit", async () => {
+    useSandbox();
+    fake.sandboxToken = 'slow-token';
+    fake.tokenReply = { delayMs: 1500, body: { code: 200, data: { access_token: 'slow-token' } } };
+    const a = runLookup(sandboxProvider, makeGstin('24', 28), 1000);
+    await new Promise((r) => setTimeout(r, 300));
+    const b = runLookup(sandboxProvider, makeGstin('24', 29), 6000);
+    expect(await a).toMatchObject({ kind: 'ERROR', code: 'TIMEOUT' });
+    expect((await b).kind).toBe('FOUND');
+  });
+
+  it('a setting with a line break is named as unusable and never reaches a request (or a log)', async () => {
+    useSandbox();
+    process.env.SANDBOX_API_SECRET = 'first-part\nsecond-part';
+    expect(configuredProvider().note).toMatch(/SANDBOX_API_SECRET \(contains a character that cannot be sent: a line break/);
+    const { providerRequest } = await import('../modules/gstin/providers/http.js');
+    let message = '';
+    try {
+      await providerRequest('http://127.0.0.1:9/never', { method: 'GET', headers: { 'x-api-secret': 'a\nb' } }, AbortSignal.timeout(1000));
+    } catch (e) { message = (e as Error).message; }
+    expect(message).toMatch(/x-api-secret header value contains a character that cannot be sent/);
+    expect(message).not.toContain('a\nb');
+  });
+
+  it('a database "value too long" is a 422 with a plain message, not a server error', async () => {
+    const { translateDatabaseError } = await import('../core/errors.js');
+    const e = translateDatabaseError({ code: '22001', message: 'value too long for type character varying(50)' });
+    expect(e).toMatchObject({ status: 422, code: 'VALIDATION_ERROR', message: expect.stringMatching(/longer than the register can hold/) });
+  });
+});
+
+describe('review fixes: saving', () => {
+  beforeEach(() => useSandbox());
+
+  async function lookupOf(g: string) {
+    const res = await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken));
+    return res.body.data.verification.outcome;
+  }
+  async function lastAudit(id: number): Promise<string> {
+    const [a] = await query<{ message: string }>(`SELECT message FROM audit_logs WHERE entity = 'gstin_record' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [String(id)]);
+    return a!.message;
+  }
+
+  it('the 86-character NRI taxpayer type is saved, read back and exported whole', async () => {
+    const nriGstin = SAMPLES.sandbox['200 NRI GSTIN']!.body.data.data.gstin as string;
+    const nriType = SAMPLES.sandbox['200 NRI GSTIN']!.body.data.data.dty as string;
+    expect(nriType.length).toBeGreaterThan(80);
+    fake.replies.set(nriGstin, [{ body: sandboxAnswer('200 NRI GSTIN') }]);
+    const o = await lookupOf(nriGstin);
+    expect(o.kind).toBe('FOUND');
+    const save = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: nriGstin, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, taxpayerType: o.details.taxpayerType });
+    expect([200, 201]).toContain(save.status);
+    const again = await request(app).get(api(`/gstin/records/${save.body.data.id}`)).set(auth(adminToken));
+    expect(again.body.data.taxpayerType).toBe(nriType);
+    const csv = await request(app).get(api(`/gstin/export?format=csv&search=${nriGstin}`)).set(auth(adminToken));
+    expect(csv.text).toContain(nriType);
+  });
+
+  it("an unknown status word: the user's choice is saved and the audit says the user chose it", async () => {
+    const g = makeGstin('24', 30);
+    const body = sandboxAnswer('200 SEZ', g);
+    body.data.data.sts = 'Under Review';
+    fake.replies.set(g, [{ body }]);
+    const o = await lookupOf(g);
+    expect(o.details.status).toBeUndefined();
+    const save = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: 'SUSPENDED' });
+    expect(save.status).toBe(201);
+    expect(await lastAudit(save.body.data.id)).toMatch(/status chosen by the user: SUSPENDED \(the source said "Under Review"\)/);
+  });
+
+  it('an "NA" cancellation date clears a saved one when the GSTIN is active again', async () => {
+    const g = makeGstin('24', 31);
+    await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, legalName: 'RESTORED LTD', status: 'CANCELLED', cancellationDate: '2024-03-31' });
+    const body = sandboxAnswer('200 SEZ', g);
+    body.data.data.cxdt = 'NA';
+    fake.replies.set(g, [{ body }]);
+    const o = await lookupOf(g);
+    const save = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, cancellationDate: o.details.cancellationDate });
+    expect(save.body.data).toMatchObject({ status: 'ACTIVE', cancellationDate: null });
+  });
+
+  it('jurisdiction: parts typed by hand are kept; a different returned office replaces the old one whole', async () => {
+    const g = makeGstin('24', 32);
+    await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, legalName: 'JURIS LTD', status: 'ACTIVE', stateJurisdiction: { division: 'Typed division' } });
+    let o = await lookupOf(g);
+    let save = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, stateJurisdiction: o.details.stateJurisdiction });
+    expect(save.body.data.stateJurisdiction).toEqual({ division: 'Typed division', text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' });
+    const moved = sandboxAnswer('200 SEZ', g);
+    moved.data.data.stj = 'Ghatak 24 (Gan)';
+    moved.data.data.stjCd = 'GJ024';
+    fake.replies.set(g, [{ body: moved }]);
+    o = await lookupOf(g);
+    save = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, stateJurisdiction: o.details.stateJurisdiction });
+    expect(save.body.data.stateJurisdiction).toEqual({ text: 'Ghatak 24 (Gan)', code: 'GJ024' });
+  });
+
+  it('fields entered by hand before saving are named in the audit, and only those', async () => {
+    const g = makeGstin('24', 33);
+    const o = await lookupOf(g);
+    // What the review form sends: every fetched value, plus what the user typed.
+    const { statusText: _ignored, ...fetched } = o.details;
+    const save = await request(app).post(api('/gstin/records')).set(auth(adminToken)).send({
+      gstin: g, lookupId: o.lookupId, ...fetched,
+      coreBusinessActivity: 'Service Provider and Others', stateJurisdiction: { ...o.details.stateJurisdiction, division: 'Added by hand' },
+    });
+    const message = await lastAudit(save.body.data.id);
+    expect(message).toMatch(/; edited before saving: stateJurisdiction;/);
+    expect(message).toMatch(/changed by hand before saving: coreBusinessActivity\./);
+  });
+
+  it('a hand edit of a fetched record can keep its source and check time (no portal check is claimed)', async () => {
+    const g = makeGstin('24', 34);
+    const o = await lookupOf(g);
+    const first = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status });
+    const rec = first.body.data;
+    const edit = await request(app).post(api('/gstin/records')).set(auth(adminToken)).send({
+      gstin: g, legalName: rec.legalName, status: rec.status, goodsAndServices: ['9983 - Professional services'],
+      sourceProvider: 'UNCHANGED', replace: true, expectedUpdatedAt: rec.updatedAt,
+    });
+    expect(edit.status).toBe(200);
+    expect(edit.body.data).toMatchObject({ sourceProvider: 'SANDBOX', lookupTimestamp: rec.lookupTimestamp, sourceReference: rec.sourceReference });
+    expect(await lastAudit(rec.id)).toMatch(/edited by hand; source kept: SANDBOX/);
+    const fresh = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: makeGstin('24', 35), legalName: 'X', status: 'ACTIVE', sourceProvider: 'UNCHANGED' });
+    expect(fresh.status).toBe(422);
+  });
+
+  it('a record with 250 additional places can be saved', async () => {
+    const g = makeGstin('24', 36);
+    const places = Array.from({ length: 250 }, (_, i) => ({ street: `Plot ${i + 1}`, pincode: '382213' }));
+    const res = await request(app).post(api('/gstin/records')).set(auth(adminToken))
+      .send({ gstin: g, legalName: 'MANY PLACES LTD', status: 'ACTIVE', additionalAddresses: places });
+    expect(res.status).toBe(201);
+    expect(res.body.data.additionalAddresses).toHaveLength(250);
+  });
+});
+
+/* ── 6. Findings of the second adversarial review (2026-10-25), each pinned ─────────────────── */
+
+describe('second review: tokens and "Check connection"', () => {
+  it('ClearTax: after the secret is revoked, the check signs in for real and reports the refusal', async () => {
+    useClearTax();
+    expect((await runLookup(cleartaxProvider, makeGstin('29', 41))).kind).toBe('FOUND'); // a token is held
+    const realSecret = fake.clearSecret;
+    fake.clearSecret = 'rotated-in-clear'; // the API client's secret is rotated in ClearTax...
+    fake.clearToken = 'ended-with-it';     // ...which also ends the token held here
+    try {
+      expect(await runLookup(cleartaxProvider, makeGstin('29', 42))).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED' });
+      const before = fake.calls.clearToken;
+      const check = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+      expect(check.body.data).toMatchObject({ ok: false, code: 'AUTH_FAILED' });
+      expect(fake.calls.clearToken - before).toBe(1); // a real sign-in, not the token held from before
+    } finally {
+      fake.clearSecret = realSecret;
+    }
+    // Put right in ClearTax: the check signs in again, and the next search uses that new token.
+    const t0 = fake.calls.clearToken;
+    const ok = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+    expect(ok.body.data).toMatchObject({ ok: true, message: expect.stringMatching(/issued a new access token just now/) });
+    expect((await runLookup(cleartaxProvider, makeGstin('29', 43))).kind).toBe('FOUND');
+    expect(fake.calls.clearToken - t0).toBe(1);
+  });
+
+  it('Sandbox: after the key is revoked, the check signs in for real and reports the refusal', async () => {
+    useSandbox();
+    expect((await runLookup(sandboxProvider, makeGstin('24', 44))).kind).toBe('FOUND');
+    const realSecret = fake.sandboxSecret;
+    fake.sandboxSecret = 'rotated-in-sandbox';
+    fake.sandboxToken = 'ended-with-it';
+    try {
+      expect(await runLookup(sandboxProvider, makeGstin('24', 45))).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED' });
+      const before = fake.calls.sandboxAuth;
+      const check = await request(app).post(api('/gstin/provider/check')).set(auth(adminToken));
+      expect(check.body.data).toMatchObject({ ok: false, code: 'AUTH_FAILED' });
+      expect(fake.calls.sandboxAuth - before).toBe(1);
+    } finally {
+      fake.sandboxSecret = realSecret;
+    }
+  });
+
+  it('two searches refused with the same revoked token share one new token', async () => {
+    useClearTax();
+    expect((await runLookup(cleartaxProvider, makeGstin('29', 47))).kind).toBe('FOUND');
+    fake.clearToken = 'ct-after-revocation';
+    fake.tokenReply = { delayMs: 300, body: { access_token: 'ct-after-revocation', valid_till: null } };
+    let before = fake.calls.clearToken;
+    let [a, b] = await Promise.all([runLookup(cleartaxProvider, makeGstin('29', 48)), runLookup(cleartaxProvider, makeGstin('29', 49))]);
+    expect([a.kind, b.kind]).toEqual(['FOUND', 'FOUND']);
+    expect(fake.calls.clearToken - before).toBe(1);
+
+    useSandbox();
+    expect((await runLookup(sandboxProvider, makeGstin('24', 50))).kind).toBe('FOUND');
+    fake.sandboxToken = 'sbx-after-revocation';
+    fake.tokenReply = { delayMs: 300, body: { code: 200, data: { access_token: 'sbx-after-revocation' } } };
+    before = fake.calls.sandboxAuth;
+    [a, b] = await Promise.all([runLookup(sandboxProvider, makeGstin('24', 51)), runLookup(sandboxProvider, makeGstin('24', 52))]);
+    expect([a.kind, b.kind]).toEqual(['FOUND', 'FOUND']);
+    expect(fake.calls.sandboxAuth - before).toBe(1);
+  });
+
+  it('a sign-in still running for the old settings never answers for new ones', async () => {
+    useSandbox();
+    fake.sandboxToken = 'old-settings-token';
+    fake.tokenReply = { delayMs: 600, body: { code: 200, data: { access_token: 'old-settings-token' } } };
+    const slow = runLookup(sandboxProvider, makeGstin('24', 53)); // signs in with the current secret, slowly
+    await new Promise((r) => setTimeout(r, 100));
+    process.env.SANDBOX_API_SECRET = 'corrected-but-wrong';       // the administrator edits the settings meanwhile
+    const before = fake.calls.sandboxAuth;
+    expect(await checkProviderConnection(sandboxProvider)).toMatchObject({ ok: false, code: 'AUTH_FAILED' });
+    expect(fake.calls.sandboxAuth - before).toBe(1); // its own sign-in, with the new secret
+    expect((await slow).kind).toBe('FOUND');
+  });
+
+  it("a provider's error text never shows a secret, key or token this server sent", async () => {
+    useClearTax();
+    fake.tokenReply = { status: 401, body: { errors: [{ error_code: 'CLI-SEC-002', error_message: `Invalid client secret ${fake.clearSecret}` }] } };
+    const clear = await runLookup(cleartaxProvider, makeGstin('29', 54));
+    expect(clear).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED', message: expect.stringContaining('Invalid client secret [hidden]') });
+    expect(JSON.stringify(clear)).not.toContain(fake.clearSecret);
+
+    useSandbox();
+    const g = makeGstin('24', 55);
+    fake.replies.set(g, [{ status: 403, body: { code: 403, message: 'Forbidden for x-api-key key_live_fixture' } }]);
+    const sbx = await runLookup(sandboxProvider, g);
+    expect(sbx).toMatchObject({ kind: 'ERROR', code: 'AUTH_FAILED', message: expect.stringContaining('Forbidden for x-api-key [hidden]') });
+    expect(JSON.stringify(sbx)).not.toContain('key_live_fixture');
+  });
+
+  it('credentials go only to an https address (plain http only to this machine, for tests)', () => {
+    useSandbox();
+    process.env.SANDBOX_BASE_URL = 'http://api.sandbox.co.in';
+    expect(sandboxProvider.readiness()).toEqual({ ready: false, missing: ['SANDBOX_BASE_URL (must be an https:// address)'] });
+    expect(configuredProvider().provider).toBe(officialPortalProvider);
+    process.env.SANDBOX_BASE_URL = 'https://test-api.sandbox.co.in';
+    expect(sandboxProvider.readiness().ready).toBe(true);
+    useClearTax();
+    process.env.CLEARTAX_BASE_URL = 'http://api.clear.in';
+    expect(cleartaxProvider.readiness().missing).toEqual(['CLEARTAX_BASE_URL (must be an https:// address)']);
+    process.env.CLEARTAX_BASE_URL = 'https://api-sandbox.clear.in';
+    expect(cleartaxProvider.readiness().ready).toBe(true);
+    expect(cleartaxProvider.environment?.()).toBe('TEST');
+  });
+});
+
+describe('second review: settings', () => {
+  afterAll(() => resetProviderEnv());
+
+  it('tests never read backend/.env: without GST_PROVIDER_SETTINGS_FILE they use the environment', () => {
+    resetProviderEnv();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gstin-cwd-'));
+    fs.writeFileSync(path.join(dir, '.env'), 'GST_API_PROVIDER=CLEARTAX\nCLEARTAX_CLIENT_SECRET=from-the-checkout-file\n');
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(dir);
+    try {
+      delete process.env.GST_PROVIDER_SETTINGS_FILE;
+      process.env.GST_API_PROVIDER = 'SANDBOX';
+      expect(providerSettingsFile()).toBe(path.join(dir, '.env'));
+      expect(providerSetting('GST_API_PROVIDER')).toBe('SANDBOX');
+      expect(providerSetting('CLEARTAX_CLIENT_SECRET')).toBe('');
+      // Outside tests, that file is the source of truth.
+      process.env.NODE_ENV = 'production';
+      expect(providerSetting('GST_API_PROVIDER')).toBe('CLEARTAX');
+    } finally {
+      process.env.NODE_ENV = 'test';
+      cwd.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a settings file held by another program for a moment keeps the values last read, and is read again next time', () => {
+    resetProviderEnv();
+    const file = path.join(os.tmpdir(), `gstin-settings-busy-${RUN}.env`);
+    process.env.GST_PROVIDER_SETTINGS_FILE = file;
+    try {
+      fs.writeFileSync(file, 'GST_API_PROVIDER=SANDBOX\n');
+      expect(providerSetting('GST_API_PROVIDER')).toBe('SANDBOX');
+      fs.writeFileSync(file, 'GST_API_PROVIDER=CLEARTAX\n');
+      fs.utimesSync(file, new Date(), new Date(Date.now() + 5000)); // a new modification time
+      const busy = vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      });
+      expect(providerSetting('GST_API_PROVIDER')).toBe('SANDBOX'); // the values last read, not "nothing set"
+      busy.mockRestore();
+      expect(providerSetting('GST_API_PROVIDER')).toBe('CLEARTAX'); // read again: the failure was not kept
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it('a mistyped GST_API_PROVIDER line is never repeated back (it may hold a key)', async () => {
+    resetProviderEnv();
+    process.env.GST_API_PROVIDER = 'SANDBOX SANDBOX_API_KEY=key_live_9f3a1c SANDBOX_API_SECRET=secret_live_77ab01';
+    const s = providerStatus();
+    expect(s).toMatchObject({ connected: false, chosen: 'UNKNOWN', note: expect.stringMatching(/no connector for/) });
+    const status = await request(app).get(api('/gstin/provider')).set(auth(adminToken));
+    expect(status.body.data).toMatchObject({ connected: false, chosen: 'UNKNOWN' });
+    const look = await request(app).get(api(`/gstin/lookup/${makeGstin('24', 56)}`)).set(auth(adminToken));
+    expect(look.body.data.verification.outcome.kind).toBe('MANUAL_ONLY');
+    for (const text of [JSON.stringify(s), JSON.stringify(status.body), JSON.stringify(look.body)]) {
+      expect(text).not.toMatch(/9f3a1c|77ab01/i);
+    }
+  });
+});
+
+describe('second review: reading the record', () => {
+  const g = '27AAPFU0939F1ZV';
+  const read = (extra: Json) => {
+    const n = readGstnPayload(g, { gstin: g, lgnm: 'X', sts: 'Active', ...extra }, 'S');
+    if (!n.ok) throw new Error(n.message);
+    return n;
+  };
+
+  it('placeholders in a trade name, a list or a place say nothing (a saved value is kept); a literally empty value is "none"', () => {
+    expect(read({ tradeNam: 'NA' }).provided).not.toContain('tradeName');
+    expect(read({ tradeNam: '' }).provided).toContain('tradeName');
+    expect(read({ tradeNam: '' }).details.tradeName).toBe('');
+    for (const nba of ['NA', ['NA'], ['-', 'N/A']]) expect(read({ nba }).provided).not.toContain('natureOfBusiness');
+    expect(read({ nba: [] }).details.natureOfBusiness).toEqual([]);
+    expect(read({ nba: 'Manufacturer, NA' }).details.natureOfBusiness).toEqual(['Manufacturer']);
+    expect(read({ nba: ['Manufacturer', 'NA'] }).details.natureOfBusiness).toEqual(['Manufacturer']);
+    const blankPlaces = read({ adadr: [{ addr: { bno: 'NA', st: '-', pncd: 'NA' }, ntr: 'NA' }] });
+    expect(blankPlaces.provided).not.toContain('additionalAddresses');
+    expect(blankPlaces.notes.join(' ')).toMatch(/Additional place 1: the source gave no details for it/);
+    expect(read({ adadr: [] }).details.additionalAddresses).toEqual([]);
+    expect(read({ adadr: [{ addr: { st: 'Plot 2', pncd: '382213' }, ntr: ['Warehouse / Depot', 'NA'] }] }).details.additionalAddresses)
+      .toEqual([{ street: 'Plot 2', pincode: '382213', nature: 'Warehouse / Depot' }]);
+  });
+
+  it('an "NA" cancellation date on a cancelled answer is not stated; on an active one it means "not cancelled"', () => {
+    const cancelled = read({ sts: 'Cancelled suo-moto', cxdt: 'NA' });
+    expect(cancelled.details.status).toBe('CANCELLED');
+    expect(cancelled.provided).not.toContain('cancellationDate');
+    expect(cancelled.notes.join(' ')).toMatch(/cancelled but gives no cancellation date/);
+    expect(read({ cxdt: 'NA' }).details.cancellationDate).toBeNull();
+  });
+});
+
+describe('second review: saving', () => {
+  beforeEach(() => useSandbox());
+
+  async function lookupFull(g: string): Promise<Json> {
+    const res = await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken));
+    expect(res.status).toBe(200);
+    return res.body.data;
+  }
+  const post = (body: Json) => request(app).post(api('/gstin/records')).set(auth(adminToken)).send(body);
+  async function lastAudit(id: number): Promise<string> {
+    const [a] = await query<{ message: string }>(`SELECT message FROM audit_logs WHERE entity = 'gstin_record' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [String(id)]);
+    return a!.message;
+  }
+  /** What the edit form sends for a saved record: every field. */
+  const formOf = (r: Json) => ({
+    gstin: r.gstin, legalName: r.legalName, tradeName: r.tradeName, status: r.status, registrationDate: r.registrationDate,
+    constitutionOfBusiness: r.constitutionOfBusiness, taxpayerType: r.taxpayerType, cancellationDate: r.cancellationDate,
+    aadhaarAuthenticated: r.aadhaarAuthenticated, ekycVerified: r.ekycVerified, coreBusinessActivity: r.coreBusinessActivity,
+    natureOfBusiness: r.natureOfBusiness, goodsAndServices: r.goodsAndServices, additionalTradeNames: r.additionalTradeNames,
+    stateJurisdiction: r.stateJurisdiction, centralJurisdiction: r.centralJurisdiction, principalAddress: r.principalAddress,
+    additionalAddresses: r.additionalAddresses, loaLopFrom: r.loaLopFrom, loaLopTo: r.loaLopTo, einvoiceStatus: r.einvoiceStatus,
+    filingFrequency: r.filingFrequency, gstLastUpdated: r.gstLastUpdated,
+  });
+
+  it('an older fetch never replaces a newer check; the same fetch saved again is not older', async () => {
+    const g = makeGstin('24', 60);
+    const older = (await lookupFull(g)).verification.outcome;
+    await new Promise((r) => setTimeout(r, 20));
+    const newer = (await lookupFull(g)).verification.outcome;
+    const send = (o: Json) => post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status });
+    expect((await send(newer)).status).toBe(201);
+    const late = await send(older);
+    expect(late.status).toBe(409);
+    expect(late.body.error.message).toMatch(/has a newer check in the register \(Sandbox GST API \(automatic\), .* IST\) than these details, fetched .* IST/);
+    expect((await send(newer)).status).toBe(200);
+  });
+
+  it('a save made for a new record is refused when one was saved meanwhile (never merged into it unseen)', async () => {
+    const g = makeGstin('24', 61);
+    const look = await lookupFull(g);
+    expect(look.savedRecord).toBeNull();
+    const o = look.verification.outcome;
+    expect((await post({ gstin: g, legalName: 'SAVED MEANWHILE LTD', status: 'ACTIVE' })).status).toBe(201);
+    const late = await post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, expectNew: true });
+    expect(late.status).toBe(409);
+    expect(late.body.error.message).toMatch(/already in the register/);
+    const typed = await post({ gstin: g, legalName: 'TYPED LTD', status: 'ACTIVE', expectNew: true });
+    expect(typed.status).toBe(409);
+    const [row] = await query<Json>(`SELECT legal_name FROM gstin_lookup_records WHERE gstin = $1`, [g]);
+    expect(row!.legal_name).toBe('SAVED MEANWHILE LTD');
+  });
+
+  it('keeping an automatic source: changing what the provider returned is refused, and a save without a change is not a check', async () => {
+    const g = makeGstin('24', 62);
+    const o = (await lookupFull(g)).verification.outcome;
+    const { statusText: _s, ...fetched } = o.details;
+    const first = await post({ gstin: g, lookupId: o.lookupId, ...fetched });
+    expect(first.status).toBe(201);
+    const rec = first.body.data;
+    const keep = (extra: Json, at = rec.updatedAt) => post({ ...formOf(rec), sourceProvider: 'UNCHANGED', replace: true, expectedUpdatedAt: at, ...extra });
+
+    const refused = await keep({ status: 'CANCELLED', legalName: 'RETYPED NAME' });
+    expect(refused.status).toBe(422);
+    expect(refused.body.error.message).toMatch(/Legal Name of Business, GSTIN\/UIN Status came from Sandbox GST API \(automatic\), so a change to them cannot keep that source/);
+
+    const same = await keep({});
+    expect(same.status).toBe(200);
+    expect(same.body.data).toMatchObject({ outcome: 'UNCHANGED', rechecked: false, lookupTimestamp: rec.lookupTimestamp, sourceReference: rec.sourceReference });
+    expect(await lastAudit(rec.id)).toMatch(/^Saved with no field changed \(not a new check\); source kept: SANDBOX, last checked /);
+
+    // Read on the portal now: a new check by a person, so the provider's request id no longer applies.
+    const portal = await post({ ...formOf(rec), status: 'CANCELLED', sourceProvider: 'OFFICIAL_PORTAL', replace: true, expectedUpdatedAt: same.body.data.updatedAt });
+    expect(portal.status).toBe(200);
+    expect(portal.body.data).toMatchObject({ sourceProvider: 'OFFICIAL_PORTAL', status: 'CANCELLED', sourceReference: null, rechecked: true });
+    const [row] = await query<Json>(`SELECT raw_response IS NOT NULL AS kept FROM gstin_lookup_records WHERE gstin = $1`, [g]);
+    expect(row!.kept).toBe(true); // the earlier fetch's own record stays for audit
+  });
+
+  it('an "NA" cancellation date keeps the saved one when the answer says the GSTIN is cancelled', async () => {
+    const g = makeGstin('24', 63);
+    expect((await post({ gstin: g, legalName: 'STILL CANCELLED LTD', status: 'CANCELLED', cancellationDate: '2024-03-31' })).status).toBe(201);
+    const body = sandboxAnswer('200 SEZ', g);
+    body.data.data.sts = 'Cancelled suo-moto';
+    body.data.data.cxdt = 'NA';
+    fake.replies.set(g, [{ body }]);
+    const o = (await lookupFull(g)).verification.outcome;
+    expect(o.provided).not.toContain('cancellationDate');
+    // "Update Record with these details" sends the provided fields only.
+    const save = await post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status });
+    expect(save.body.data).toMatchObject({ status: 'CANCELLED', cancellationDate: '2024-03-31' });
+  });
+
+  it('saving the review form untouched records no edit, also with saved jurisdiction parts the source does not return', async () => {
+    const g = makeGstin('24', 64);
+    expect((await post({
+      gstin: g, legalName: 'CARRIED PARTS LTD', status: 'ACTIVE',
+      stateJurisdiction: { division: 'Typed division' }, centralJurisdiction: { commissionerate: 'Typed commissionerate' },
+    })).status).toBe(201);
+    const look = await lookupFull(g);
+    const o = look.verification.outcome;
+    const saved = look.savedRecord;
+    const { statusText: _s, ...fetched } = o.details;
+    // What the review form sends untouched for a saved record: the whole form (replace), with the
+    // saved parts under the returned ones (overlayFetched). The record has no other saved values.
+    const res = await post({
+      gstin: g, lookupId: o.lookupId, replace: true, expectedUpdatedAt: saved.updatedAt, ...fetched,
+      stateJurisdiction: { ...saved.stateJurisdiction, ...o.details.stateJurisdiction },
+      centralJurisdiction: { ...saved.centralJurisdiction, ...o.details.centralJurisdiction },
+    });
+    expect(res.status).toBe(200);
+    expect(await lastAudit(res.body.data.id)).not.toMatch(/edited before saving/);
+    expect(res.body.data.stateJurisdiction).toEqual({ division: 'Typed division', text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' });
+    expect(res.body.data.centralJurisdiction).toMatchObject({ commissionerate: 'Typed commissionerate' });
+  });
+
+  it('the same office returned with a code on one side only keeps the saved code and the typed parts', async () => {
+    const g = makeGstin('24', 65);
+    expect((await post({ gstin: g, legalName: 'SAME OFFICE LTD', status: 'ACTIVE', stateJurisdiction: { text: 'Ghatak 5 (Ahmedabad)', division: 'Div IV' } })).status).toBe(201);
+    let o = (await lookupFull(g)).verification.outcome; // the same text, now with its code
+    let save = await post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, stateJurisdiction: o.details.stateJurisdiction });
+    expect(save.body.data.stateJurisdiction).toEqual({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Div IV' });
+    const noCode = sandboxAnswer('200 SEZ', g);
+    noCode.data.data.stjCd = 'NA';
+    fake.replies.set(g, [{ body: noCode }]);
+    o = (await lookupFull(g)).verification.outcome;
+    save = await post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, stateJurisdiction: o.details.stateJurisdiction });
+    expect(save.body.data.stateJurisdiction).toEqual({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Div IV' });
+  });
+
+  it('a list too long for one spreadsheet cell stops there, saying how many more and where every one is', async () => {
+    const g = makeGstin('24', 66);
+    const places = Array.from({ length: 250 }, (_, i) => ({ street: `${'Long street name '.repeat(11)}${i + 1}`, pincode: '382213' }));
+    expect((await post({ gstin: g, legalName: 'LONG PLACES LTD', status: 'ACTIVE', additionalAddresses: places })).status).toBe(201);
+    const xlsx = await request(app).get(api(`/gstin/export?format=xlsx&search=${g}`)).set(auth(adminToken))
+      .buffer(true).parse((res, cb) => { const c: Buffer[] = []; res.on('data', (x: Buffer) => c.push(x)); res.on('end', () => cb(null, Buffer.concat(c))); });
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(xlsx.body as Buffer);
+    const sheet = wb.getWorksheet('Taxpayer Register')!;
+    const col = (sheet.getRow(1).values as unknown[]).indexOf('Additional Places of Business');
+    let cell = '';
+    sheet.eachRow((r, n) => { if (n > 1 && r.getCell(1).value === g) cell = String(r.getCell(col).value); });
+    expect(cell.length).toBeLessThanOrEqual(32_000);
+    expect(cell).toMatch(/\| … and \d+ more: every one is on the "Additional Business Places" sheet of the Excel export\.$/);
+    let rows = 0;
+    wb.getWorksheet('Additional Business Places')!.eachRow((r, n) => { if (n > 1 && r.getCell(1).value === g) rows += 1; });
+    expect(rows).toBe(250);
+  });
+});
+
+/* ── 7. Findings of the third adversarial review (2026-10-25), each pinned ──────────────────── */
+
+describe('third review: a check never takes searches down', () => {
+  it('a check whose sign-in fails (429, 503) keeps the token searches hold: they go on working', async () => {
+    for (const [use, provider, calls, reply] of [
+      [useClearTax, cleartaxProvider, () => fake.calls.clearToken, { status: 429, body: { errors: [{ error_code: 'RATE', error_message: 'Daily limit reached' }] } }],
+      [useClearTax, cleartaxProvider, () => fake.calls.clearToken, { status: 503, body: { message: 'Service Unavailable' } }],
+      [useSandbox, sandboxProvider, () => fake.calls.sandboxAuth, { status: 429, body: { code: 429, message: 'Too Many Requests' } }],
+      [useSandbox, sandboxProvider, () => fake.calls.sandboxAuth, { status: 503, body: { code: 503, message: 'Service Unavailable' } }],
+    ] as const) {
+      use();
+      expect((await runLookup(provider, makeGstin(provider === cleartaxProvider ? '29' : '24', 70))).kind).toBe('FOUND');
+      fake.tokenReply = reply as Reply;
+      const check = await checkProviderConnection(provider);
+      expect(check).toMatchObject({ ok: false, code: reply.status === 429 ? 'RATE_LIMITED' : 'SOURCE_UNAVAILABLE' });
+      const before = calls();
+      expect((await runLookup(provider, makeGstin(provider === cleartaxProvider ? '29' : '24', 71))).kind).toBe('FOUND');
+      expect(calls()).toBe(before); // the held token was used: no sign-in, nothing spent
+    }
+  });
+
+  it('a search holding a valid token does not wait for a slow check', async () => {
+    useClearTax();
+    expect((await runLookup(cleartaxProvider, makeGstin('29', 72))).kind).toBe('FOUND');
+    fake.tokenReply = { delayMs: 1500, body: { access_token: 'ct-from-the-check', valid_till: null } };
+    const check = checkProviderConnection(cleartaxProvider);
+    await new Promise((r) => setTimeout(r, 100));
+    const started = Date.now();
+    expect((await runLookup(cleartaxProvider, makeGstin('29', 73))).kind).toBe('FOUND');
+    expect(Date.now() - started).toBeLessThan(1000);
+    fake.clearToken = 'ct-from-the-check'; // issuing it revoked the held token, as ClearTax does
+    expect((await check).ok).toBe(true);
+    expect((await runLookup(cleartaxProvider, makeGstin('29', 74))).kind).toBe('FOUND'); // with the check's token
+  });
+
+  it('a forced re-issue that gets no answer does not leave the refused token in use', async () => {
+    for (const [use, provider, revoke] of [
+      [useClearTax, cleartaxProvider, () => { fake.clearToken = 'revoked-elsewhere'; }],
+      [useSandbox, sandboxProvider, () => { fake.sandboxToken = 'revoked-elsewhere'; }],
+    ] as const) {
+      use();
+      const state = provider === cleartaxProvider ? '29' : '24';
+      expect((await runLookup(provider, makeGstin(state, 75))).kind).toBe('FOUND');
+      revoke();
+      fake.tokenReply = { destroy: true }; // the forced sign-in's connection is reset
+      expect(await runLookup(provider, makeGstin(state, 76))).toMatchObject({ kind: 'ERROR', code: 'SOURCE_UNAVAILABLE' });
+      // The next search signs in afresh (the endpoint answers again) instead of reusing the refused token.
+      expect((await runLookup(provider, makeGstin(state, 77))).kind).toBe('FOUND');
+    }
+  });
+
+  it("a search waiting for another search's re-issue reports that re-issue's failure, not a settings problem", async () => {
+    for (const [use, provider, revoke] of [
+      [useClearTax, cleartaxProvider, () => { fake.clearToken = 'revoked-elsewhere'; }],
+      [useSandbox, sandboxProvider, () => { fake.sandboxToken = 'revoked-elsewhere'; }],
+    ] as const) {
+      use();
+      const state = provider === cleartaxProvider ? '29' : '24';
+      expect((await runLookup(provider, makeGstin(state, 78))).kind).toBe('FOUND');
+      revoke();
+      fake.tokenReply = { delayMs: 300, status: 503, body: { message: 'Service Unavailable' } };
+      const [a, b] = await Promise.all([runLookup(provider, makeGstin(state, 79)), runLookup(provider, makeGstin(state, 80))]);
+      expect([a, b].map((o) => (o.kind === 'ERROR' ? o.code : o.kind))).toEqual(['SOURCE_UNAVAILABLE', 'SOURCE_UNAVAILABLE']);
+      expect(JSON.stringify([a, b])).not.toMatch(/GST product|taxable entity id|quota/);
+    }
+  });
+
+  it('a credential with a character that cannot be sent (curly quote, zero-width space, en dash) is named, not "connected"', () => {
+    useClearTax();
+    process.env.CLEARTAX_CLIENT_SECRET = '“pasted-from-a-document”';
+    expect(cleartaxProvider.readiness().missing).toEqual([`CLEARTAX_CLIENT_SECRET (contains a character that cannot be sent: a line break, a curly quote, or another invisible or non-ASCII character)`]);
+    expect(providerStatus().connected).toBe(false);
+    process.env.CLEARTAX_CLIENT_SECRET = 'secret-with-an-invisible-space​';
+    expect(cleartaxProvider.readiness().ready).toBe(false);
+    useSandbox();
+    process.env.SANDBOX_API_KEY = 'key_live–fixture';
+    expect(sandboxProvider.readiness().missing).toEqual([expect.stringMatching(/^SANDBOX_API_KEY \(contains a character that cannot be sent/)]);
+  });
+});
+
+describe('third review: limits and lists', () => {
+  afterAll(() => resetProviderEnv());
+
+  it('a sign-in may take as long as a lookup may (GST_API_TIMEOUT_MS), never less than 15 s', async () => {
+    const { signInTimeoutMs } = await import('../modules/gstin/providers/http.js');
+    resetProviderEnv();
+    expect(signInTimeoutMs()).toBe(15_000);
+    process.env.GST_API_TIMEOUT_MS = '30000';
+    expect(signInTimeoutMs()).toBe(30_000);
+    process.env.GST_API_TIMEOUT_MS = '4000';
+    expect(signInTimeoutMs()).toBe(15_000);
+  });
+
+  it('a list of places with an entry the source gave no details for is not used: the saved places stay', () => {
+    const g = '27AAPFU0939F1ZV';
+    const n = readGstnPayload(g, { gstin: g, lgnm: 'X', sts: 'Active', adadr: [{ addr: { st: 'Unit 1', pncd: '396195' } }, { addr: { bno: 'NA', st: 'NA', pncd: 'NA' }, ntr: 'NA' }] }, 'S');
+    expect(n.ok && n.provided).not.toContain('additionalAddresses');
+    expect(n.ok && n.notes.join(' ')).toMatch(/list of additional places has 1 without details, so it was not used: saved places are kept/);
+  });
+});
+
+describe('third review: saving again, and keeping a source', () => {
+  beforeEach(() => useSandbox());
+  const post = (body: Json) => request(app).post(api('/gstin/records')).set(auth(adminToken)).send(body);
+  async function lastAudit(id: number): Promise<string> {
+    const [a] = await query<{ message: string }>(`SELECT message FROM audit_logs WHERE entity = 'gstin_record' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [String(id)]);
+    return a!.message;
+  }
+
+  it('the same fetch saved again is not a new check (and is not called one)', async () => {
+    const g = makeGstin('24', 82);
+    const o = (await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken))).body.data.verification.outcome;
+    const send = () => post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status });
+    expect((await send()).status).toBe(201);
+    const again = await send();
+    expect(again.body.data).toMatchObject({ outcome: 'UNCHANGED', rechecked: false, lookupTimestamp: o.fetchedAt });
+    expect(await lastAudit(again.body.data.id)).toMatch(/^Saved again with no field changed \(not a new check\); fetched from Sandbox GST API at /);
+  });
+
+  it('the same office worded differently (the portal\'s labelled text, a provider\'s short one) keeps its parts: the codes decide', async () => {
+    const g = makeGstin('24', 84);
+    expect((await post({
+      gstin: g, legalName: 'LONG TEXT LTD', status: 'ACTIVE',
+      stateJurisdiction: { text: 'State - Gujarat,Division - Ahmedabad South,Unit - Ghatak 5 (Ahmedabad)', code: 'GJ005', state: 'Gujarat', division: 'Ahmedabad South', unitGhatak: 'Ghatak 5 (Ahmedabad)' },
+    })).status).toBe(201);
+    const o = (await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken))).body.data.verification.outcome; // 'Ghatak 5 (Ahmedabad)', GJ005
+    const save = await post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, stateJurisdiction: o.details.stateJurisdiction });
+    expect(save.body.data.stateJurisdiction).toEqual({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', state: 'Gujarat', division: 'Ahmedabad South', unitGhatak: 'Ghatak 5 (Ahmedabad)' });
+  });
+
+  it('a fetch whose list of places has an entry without details leaves the saved places as they are', async () => {
+    const g = makeGstin('24', 85);
+    expect((await post({ gstin: g, legalName: 'TWO PLACES LTD', status: 'ACTIVE', additionalAddresses: [{ street: 'Unit 1', pincode: '396195' }, { street: 'Godown 2, GIDC Road', city: 'Vapi', pincode: '396195' }] })).status).toBe(201);
+    const body = sandboxAnswer('200 SEZ', g);
+    body.data.data.adadr = [{ addr: { st: 'Unit 1', pncd: '396195' } }, { addr: { bno: 'NA', st: 'NA', pncd: 'NA' }, ntr: 'NA' }];
+    fake.replies.set(g, [{ body }]);
+    const o = (await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken))).body.data.verification.outcome;
+    expect(o.provided).not.toContain('additionalAddresses');
+    expect(o.notes.join(' ')).toMatch(/Add the ones you need under "Review before saving": Unit 1, 396195\./);
+    const { statusText: _s, ...fetched } = o.details;
+    const save = await post({ gstin: g, lookupId: o.lookupId, ...fetched });
+    expect(save.body.data.additionalAddresses).toHaveLength(2);
+    expect(save.body.data.changedFields).not.toContain('additionalAddresses');
+  });
+
+  it('keeping the source, a jurisdiction part typed by hand can be corrected; a part the source returned cannot', async () => {
+    const g = makeGstin('24', 83);
+    expect((await post({ gstin: g, legalName: 'TYPED PARTS LTD', status: 'ACTIVE', stateJurisdiction: { division: 'Div IV (typed)', range: 'Range 2 (typed)' } })).status).toBe(201);
+    const o = (await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken))).body.data.verification.outcome;
+    const fetchedSave = await post({ gstin: g, lookupId: o.lookupId, legalName: o.details.legalName, status: o.details.status, stateJurisdiction: o.details.stateJurisdiction });
+    const rec = fetchedSave.body.data;
+    expect(rec.stateJurisdiction).toEqual({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Div IV (typed)', range: 'Range 2 (typed)' });
+    const keep = (stateJurisdiction: Json, at: string) => post({
+      gstin: g, legalName: rec.legalName, status: rec.status, stateJurisdiction, sourceProvider: 'UNCHANGED', replace: true, expectedUpdatedAt: at,
+    });
+    const typed = await keep({ ...rec.stateJurisdiction, range: 'Range 3 (typed)' }, rec.updatedAt);
+    expect(typed.status).toBe(200);
+    expect(typed.body.data).toMatchObject({ sourceProvider: 'SANDBOX', stateJurisdiction: { range: 'Range 3 (typed)', code: 'GJ005' } });
+    const returnedPart = await keep({ ...typed.body.data.stateJurisdiction, code: 'GJ099' }, typed.body.data.updatedAt);
+    expect(returnedPart.status).toBe(422);
+    expect(returnedPart.body.error.message).toMatch(/State Jurisdiction came from Sandbox GST API \(automatic\)/);
+  });
+});
+
+describe('third review: the review form saves what it shows', () => {
+  beforeEach(() => useSandbox());
+  const post = (body: Json) => request(app).post(api('/gstin/records')).set(auth(adminToken)).send(body);
+
+  it('for a saved record, a value cleared in the review form is cleared, and named in the audit', async () => {
+    const g = makeGstin('24', 81);
+    expect((await post({
+      gstin: g, legalName: 'CLEARED IN REVIEW LTD', status: 'ACTIVE', coreBusinessActivity: 'Trader', goodsAndServices: ['8536 - Electrical switches'],
+      aadhaarAuthenticated: 'YES', additionalTradeNames: ['OLD TRADE'], stateJurisdiction: { division: 'Typed division' },
+    })).status).toBe(201);
+    const look = (await request(app).get(api(`/gstin/lookup/${g}`)).set(auth(adminToken))).body.data;
+    const o = look.verification.outcome;
+    const saved = look.savedRecord;
+    const { statusText: _s, ...fetched } = o.details;
+    // The review form: every saved field with the answer laid over it (overlayFetched); the user
+    // clears four values and removes the typed division, then saves.
+    const shown = { ...saved, ...fetched };
+    const res = await post({
+      gstin: g, lookupId: o.lookupId, replace: true, expectedUpdatedAt: saved.updatedAt,
+      legalName: shown.legalName, tradeName: shown.tradeName, status: shown.status, registrationDate: shown.registrationDate,
+      constitutionOfBusiness: shown.constitutionOfBusiness, taxpayerType: shown.taxpayerType, cancellationDate: shown.cancellationDate,
+      ekycVerified: shown.ekycVerified, natureOfBusiness: shown.natureOfBusiness, centralJurisdiction: { ...saved.centralJurisdiction, ...o.details.centralJurisdiction },
+      principalAddress: shown.principalAddress, additionalAddresses: shown.additionalAddresses, loaLopFrom: shown.loaLopFrom, loaLopTo: shown.loaLopTo,
+      einvoiceStatus: shown.einvoiceStatus, filingFrequency: shown.filingFrequency, gstLastUpdated: shown.gstLastUpdated,
+      coreBusinessActivity: '', goodsAndServices: [], aadhaarAuthenticated: 'NOT_AVAILABLE', additionalTradeNames: [],
+      stateJurisdiction: { ...o.details.stateJurisdiction },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({
+      coreBusinessActivity: '', goodsAndServices: [], aadhaarAuthenticated: 'NOT_AVAILABLE', additionalTradeNames: [], sourceProvider: 'SANDBOX',
+    });
+    expect(res.body.data.stateJurisdiction).toEqual(o.details.stateJurisdiction); // the typed division is gone
+    const [a] = await query<{ message: string }>(`SELECT message FROM audit_logs WHERE entity = 'gstin_record' AND entity_id = $1 ORDER BY id DESC LIMIT 1`, [String(res.body.data.id)]);
+    for (const f of ['coreBusinessActivity', 'aadhaarAuthenticated', 'goodsAndServices', 'additionalTradeNames']) {
+      expect(a!.message).toMatch(new RegExp(`changed by hand before saving: [^;.]*${f}`));
+    }
+    expect(a!.message).toMatch(/edited before saving: stateJurisdiction/); // the typed division removed in the form
+  });
+});
+
+/* ── Backups (last: a restore replaces every backed-up table) ────────────────────────────────── */
+
+describe('second review: the GSTIN register is in every backup', () => {
+  it('every table is in the backup set or named as left out on purpose', async () => {
+    const { BACKUP_TABLES, NOT_BACKED_UP } = await import('../db/restore.js');
+    const tables = (await query<{ t: string }>(
+      `SELECT table_name AS t FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`,
+    )).map((r) => r.t).sort();
+    expect(tables).toEqual([...BACKUP_TABLES, ...Object.keys(NOT_BACKED_UP)].sort());
+  });
+
+  it('a backup and restore keep every register record and who saved it', async () => {
+    useSandbox();
+    const g = makeGstin('24', 67);
+    expect((await request(app).post(api('/gstin/records')).set(auth(adminToken)).send({ gstin: g, legalName: 'BACKED UP LTD', status: 'ACTIVE' })).status).toBe(201);
+    const pick = `SELECT gstin, legal_name, created_by, updated_by FROM gstin_lookup_records ORDER BY gstin`;
+    const before = await query<Json>(pick);
+    expect(before.find((r) => r.gstin === g)?.created_by).not.toBeNull();
+    const { collectBackupData, restoreFromPayload } = await import('../db/restore.js');
+    const { withTransaction } = await import('../db/index.js');
+    const { data, counts } = await collectBackupData((sql) => query(sql));
+    expect(counts.gstin_lookup_records).toBe(before.length);
+    const result = await withTransaction((tx) => restoreFromPayload(tx, { data }));
+    expect(result.notInBackup).toEqual([]);
+    expect(await query<Json>(pick)).toEqual(before);
+  });
+
+  it('a backup taken before the register was backed up leaves the register as it is (never emptied)', async () => {
+    const pick = `SELECT gstin, legal_name, created_by, updated_by FROM gstin_lookup_records ORDER BY gstin`;
+    const before = await query<Json>(pick);
+    expect(before.length).toBeGreaterThan(0);
+    const { collectBackupData, restoreFromPayload, keptNote } = await import('../db/restore.js');
+    const { withTransaction } = await import('../db/index.js');
+    const { data } = await collectBackupData((sql) => query(sql));
+    const older = { ...data };
+    delete older.gstin_lookup_records; // as in every backup taken before 2026-10-25
+    const result = await withTransaction((tx) => restoreFromPayload(tx, { data: older }));
+    expect(result.notInBackup).toEqual([]);
+    expect(result.keptAsTheyWere).toEqual([{ table: 'gstin_lookup_records', rows: before.length, usersCleared: 0 }]);
+    expect(result.restored.gstin_lookup_records).toBe(before.length);
+    expect(await query<Json>(pick)).toEqual(before);
+    expect(keptNote(result.keptAsTheyWere)).toBe(
+      ` This backup does not hold the GSTIN register (it was taken before that was backed up), so its ${before.length} records were kept as they were.`,
+    );
+    expect(keptNote([{ table: 'gstin_lookup_records', rows: 1, usersCleared: 1 }]))
+      .toMatch(/so its 1 record was kept as it was; 1 of them no longer names who saved or last changed it \(those users are not in this backup\)\.$/);
+  });
+
+  it('the same restore onto an EMPTY register (a fresh or rebuilt database) says the register is empty, not kept', async () => {
+    const { collectBackupData, restoreFromPayload } = await import('../db/restore.js');
+    const { withTransaction } = await import('../db/index.js');
+    const { data } = await collectBackupData((sql) => query(sql));
+    const older = { ...data };
+    delete older.gstin_lookup_records;
+    let result: Awaited<ReturnType<typeof restoreFromPayload>> | null = null;
+    // Inside a transaction that is rolled back: the shared test database keeps its register.
+    await withTransaction(async (tx) => {
+      await tx.query('DELETE FROM gstin_lookup_records');
+      result = await restoreFromPayload(tx, { data: older });
+      throw new Error('ROLL BACK THIS RESTORE');
+    }).catch((err: Error) => { if (err.message !== 'ROLL BACK THIS RESTORE') throw err; });
+    expect(result!.notInBackup).toEqual(['gstin_lookup_records']);
+    expect(result!.keptAsTheyWere).toEqual([]);
+    expect((await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM gstin_lookup_records`))[0]!.n).toBeGreaterThan(0);
   });
 });

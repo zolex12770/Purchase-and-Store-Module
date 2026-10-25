@@ -16,7 +16,7 @@ import { requirePermission } from '../../auth/middleware.js';
 import { auditIn, audit, actorFrom } from '../../core/audit.js';
 import { paths } from '../../config/env.js';
 import { logger } from '../../core/logger.js';
-import { restoreFromPayload, type BackupPayload } from '../../db/restore.js';
+import { restoreFromPayload, keptNote, type BackupPayload } from '../../db/restore.js';
 import { analyseDatabase } from '../../db/statistics.js';
 import { createBackup, applyRetention, isBackupRunning, backupPath, sha256 } from './backup-service.js';
 import { backupScheduleStatus } from './backup-scheduler.js';
@@ -245,6 +245,7 @@ router.post(
       restored: result.restored,
       totalRows: result.totalRows,
       notInBackup: result.notInBackup,
+      keptAsTheyWere: result.keptAsTheyWere,
       message:
         `Database restored from ${meta.filename}. All users have been signed out — ` +
         `sign in again to continue.` +
@@ -253,7 +254,8 @@ router.post(
             (result.notInBackup.some((t) => t.startsWith('inventory_'))
               ? ' — run the inventory sync to reload stock from the Google Sheets.'
               : '.')
-          : ''),
+          : '') +
+        keptNote(result.keptAsTheyWere),
     });
   }),
 );

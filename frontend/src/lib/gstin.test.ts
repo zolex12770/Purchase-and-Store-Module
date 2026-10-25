@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   gstinProblem, gstinCheckCharacter, normalizeGstin, readPortalDetails, toInputDate, formatAddress, statusTone,
-  overlayFetched, goodsLines, LOOKUP_ERROR_TITLES, NOT_PROVIDED,
+  overlayFetched, goodsLines, LOOKUP_ERROR_TITLES, NOT_PROVIDED, providerBadge, PROVIDER_SETUP_LINES, jurisdictionOfficeChanged, type ProviderInfo,
 } from './gstin';
 
 describe('GSTIN format check on the screen', () => {
@@ -46,9 +46,11 @@ describe('reading details copied from the GST portal', () => {
       principalAddress: { building: 'Plot 45, Acme House', street: 'MIDC Road', locality: 'Bhosari', district: 'Pune', state: 'Maharashtra', pincode: '411026' },
     });
     expect(fields.additionalAddresses).toHaveLength(1);
-    expect(fields.cancellationDate).toBeUndefined();
+    // A blank cancellation date on an active record: "not cancelled" (it clears the form's date).
+    expect(fields.cancellationDate).toBe('');
     // Not in the pasted data, so listed as missing and never filled with a guess.
-    expect(missing).toEqual(expect.arrayContaining(['Cancellation Date', 'Aadhaar Authenticated', 'e-KYC Verified']));
+    expect(missing).toEqual(expect.arrayContaining(['Aadhaar Authenticated', 'e-KYC Verified']));
+    expect(missing).not.toContain('Cancellation Date');
     expect(fields.aadhaarAuthenticated).toBeUndefined();
   });
 
@@ -108,9 +110,147 @@ describe("a provider's answer on the screen", () => {
   it('writes HSN/SAC rows as lines the server reads back, and names every failure', () => {
     expect(goodsLines([{ hsn: '8536', description: 'Electrical switches' }, { hsn: '', description: 'Repairs' }, { hsn: '9983', description: '' }]))
       .toBe('8536 - Electrical switches\nRepairs\n9983');
-    for (const code of ['TIMEOUT', 'RATE_LIMITED', 'SOURCE_UNAVAILABLE', 'INCOMPLETE_RESPONSE', 'AUTH_FAILED', 'MISMATCHED_RESPONSE', 'INVALID_REQUEST'] as const) {
+    for (const code of ['TIMEOUT', 'RATE_LIMITED', 'SOURCE_UNAVAILABLE', 'INCOMPLETE_RESPONSE', 'AUTH_FAILED', 'MISMATCHED_RESPONSE', 'INVALID_REQUEST', 'PROVIDER_MISCONFIGURED'] as const) {
       expect(LOOKUP_ERROR_TITLES[code]).toBeTruthy();
     }
     expect(NOT_PROVIDED).toBe('Not provided by source');
+  });
+});
+
+describe('connecting a GSTIN data provider', () => {
+  const base: ProviderInfo = {
+    connected: false, provider: 'OFFICIAL_PORTAL', providerName: 'Official GST portal (checked by a person)', chosen: null,
+    environment: null, missing: ['GST_API_PROVIDER'], note: null, isAdmin: false, settingsFile: null, restartNeeded: false,
+  };
+
+  it('says plainly whether automatic lookup is connected, and flags test keys', () => {
+    expect(providerBadge(undefined)).toEqual({ tone: 'neutral', label: 'Automatic lookup: checking…' });
+    expect(providerBadge({ ...base })).toEqual({ tone: 'neutral', label: 'Automatic lookup: not connected' });
+    expect(providerBadge({ ...base, connected: true, provider: 'SANDBOX', providerName: 'Sandbox GST API', environment: 'LIVE', missing: [] }))
+      .toEqual({ tone: 'success', label: 'Automatic lookup: Sandbox GST API' });
+    expect(providerBadge({ ...base, connected: true, providerName: 'Sandbox GST API', environment: 'TEST', missing: [] }).label).toMatch(/test keys — sample data/);
+  });
+
+  it('shows administrators the exact setting names with placeholders, never a value', () => {
+    expect(PROVIDER_SETUP_LINES.CLEARTAX.map((l) => l.split('=')[0])).toEqual(['GST_API_PROVIDER', 'CLEARTAX_TAXABLE_ENTITY_ID', 'CLEARTAX_CLIENT_SECRET']);
+    expect(PROVIDER_SETUP_LINES.SANDBOX.map((l) => l.split('=')[0])).toEqual(['GST_API_PROVIDER', 'SANDBOX_API_KEY', 'SANDBOX_API_SECRET']);
+    for (const line of [...PROVIDER_SETUP_LINES.CLEARTAX, ...PROVIDER_SETUP_LINES.SANDBOX].filter((l) => !l.startsWith('GST_API_PROVIDER'))) {
+      expect(line).toMatch(/=<[^>]+>$/); // a placeholder in angle brackets
+    }
+  });
+});
+
+describe('review fixes: the review form after a fetch', () => {
+  it('a status word the register does not know empties the status, so the old saved one is never kept by mistake', () => {
+    const merged = overlayFetched({ status: 'ACTIVE', cancellationDate: null as string | null },
+      { statusText: 'Under Review', cancellationDate: '2023-06-26' }, ['statusText', 'cancellationDate']);
+    expect(merged).toEqual({ status: '', cancellationDate: '2023-06-26' });
+    const known = overlayFetched({ status: 'ACTIVE' }, { statusText: 'Cancelled suo-moto', status: 'CANCELLED' }, ['statusText', 'status']);
+    expect(known).toEqual({ status: 'CANCELLED' });
+  });
+
+  it('a returned jurisdiction replaces a saved one only when it is known to be another office', () => {
+    expect(jurisdictionOfficeChanged({ division: 'Typed' }, { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' })).toBe(false); // typed by hand: kept
+    expect(jurisdictionOfficeChanged({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Typed' }, { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' })).toBe(false);
+    expect(jurisdictionOfficeChanged({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Typed' }, { text: 'Ghatak 24 (Gan)', code: 'GJ024' })).toBe(true);
+    const same = overlayFetched({ stateJurisdiction: { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Typed' } },
+      { stateJurisdiction: { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' } }, ['stateJurisdiction']);
+    expect(same.stateJurisdiction).toEqual({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Typed' });
+    const moved = overlayFetched({ stateJurisdiction: { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Typed' } },
+      { stateJurisdiction: { text: 'Ghatak 24 (Gan)', code: 'GJ024' } }, ['stateJurisdiction']);
+    expect(moved.stateJurisdiction).toEqual({ text: 'Ghatak 24 (Gan)', code: 'GJ024' });
+  });
+});
+
+describe('second review: the screen reads as the server does', () => {
+  it('a text or a code on one side only says nothing about the office', () => {
+    expect(jurisdictionOfficeChanged({ text: 'Ghatak 5 (Ahmedabad)', division: 'Div IV' }, { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' })).toBe(false);
+    expect(jurisdictionOfficeChanged({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Typed' }, { text: 'Ghatak 5 (Ahmedabad)' })).toBe(false);
+    expect(jurisdictionOfficeChanged({ code: 'GJ005' }, { code: 'GJ024' })).toBe(true);
+    expect(jurisdictionOfficeChanged({ text: 'Ghatak 5 (Ahmedabad)' }, { text: 'Ghatak 24 (Gan)' })).toBe(true);
+    // The same office worded differently (the portal's labelled text, a provider's short one): the codes decide.
+    expect(jurisdictionOfficeChanged({ text: 'State - Gujarat,Unit - Ghatak 5 (Ahmedabad)', code: 'GJ005', state: 'Gujarat' }, { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' })).toBe(false);
+    expect(jurisdictionOfficeChanged({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' }, { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ024' })).toBe(true);
+    const kept = overlayFetched({ stateJurisdiction: { text: 'Ghatak 5 (Ahmedabad)', division: 'Div IV' } },
+      { stateJurisdiction: { text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005' } }, ['stateJurisdiction']);
+    expect(kept.stateJurisdiction).toEqual({ text: 'Ghatak 5 (Ahmedabad)', code: 'GJ005', division: 'Div IV' });
+  });
+
+  it('pasted "NA" values are not stated, and a status is read by its first word', () => {
+    const { fields, missing, notes } = readPortalDetails(JSON.stringify({
+      lgnm: 'NRI LTD', tradeNam: 'NA', ctb: 'NA', sts: 'Cancelled suo-moto', nba: ['NA', 'Supplier of Services'],
+      pradr: { addr: { bno: 'NA', st: 'Main Road', pncd: '-' } },
+    }));
+    expect(fields).toMatchObject({ legalName: 'NRI LTD', status: 'CANCELLED', natureOfBusiness: ['Supplier of Services'] });
+    expect(fields.principalAddress).toEqual({ street: 'Main Road' });
+    expect(fields.tradeName).toBeUndefined();
+    expect(fields.constitutionOfBusiness).toBeUndefined();
+    expect(missing).toEqual(expect.arrayContaining(['Trade Name', 'Constitution']));
+    expect(missing).not.toContain('Status');
+    expect(notes).toEqual([]);
+    // A status the register does not know: named, not listed as missing, and to be chosen.
+    const unknown = readPortalDetails(JSON.stringify({ lgnm: 'X', sts: 'Under Review' }));
+    expect(unknown.unknownStatus).toBe('Under Review');
+    expect(unknown.missing).not.toContain('Status');
+    expect(unknown.notes.join(' ')).toMatch(/"Under Review" is not one the register knows: choose the status/);
+  });
+});
+
+describe('third review: the paste reader reads a record as the server does', () => {
+  it('says which GSTIN the pasted record is about (details about another GSTIN are never filled in)', () => {
+    expect(readPortalDetails(JSON.stringify({ gstin: '29aafcd5862r1zr', lgnm: 'DEFMACRO SOFTWARE PRIVATE LIMITED' })).gstin).toBe('29AAFCD5862R1ZR');
+    expect(readPortalDetails(JSON.stringify({ lgnm: 'NO GSTIN IN IT' })).gstin).toBeUndefined();
+    // A provider's whole answer is read through to its record.
+    expect(readPortalDetails(JSON.stringify({ data: { status_cd: '1', data: { gstin: '24AAACZ0629H1ZI', lgnm: 'ZYDUS' } } })).fields.legalName).toBe('ZYDUS');
+  });
+
+  it('an empty value says "none" and clears; a placeholder says nothing; a cancelled record keeps its date', () => {
+    const reinstated = readPortalDetails(JSON.stringify({ lgnm: 'REINSTATED LTD', sts: 'Active', cxdt: '', tradeNam: '', nba: [], adadr: [] }));
+    expect(reinstated.fields).toMatchObject({ cancellationDate: '', tradeName: '', natureOfBusiness: [], additionalAddresses: [] });
+    expect(reinstated.missing).not.toEqual(expect.arrayContaining(['Cancellation Date']));
+    expect(reinstated.missing).not.toContain('Trade Name');
+    expect(readPortalDetails(JSON.stringify({ lgnm: 'X', sts: 'Active', cxdt: 'NA' })).fields.cancellationDate).toBe('');
+    const cancelled = readPortalDetails(JSON.stringify({ lgnm: 'X', sts: 'Cancelled suo-moto', cxdt: 'NA', nba: ['NA'] }));
+    expect(cancelled.fields).not.toHaveProperty('cancellationDate');
+    expect(cancelled.fields).not.toHaveProperty('natureOfBusiness');
+    expect(cancelled.notes.join(' ')).toMatch(/cancelled but give no cancellation date/);
+    const bad = readPortalDetails(JSON.stringify({ lgnm: 'X', sts: 'Active', rgdt: '31/02/2019' }));
+    expect(bad.fields).not.toHaveProperty('registrationDate');
+    expect(bad.notes.join(' ')).toMatch(/registration date "31\/02\/2019" is not a date/);
+  });
+
+  it('keeps a jurisdiction\'s text and code, and splits it only before a label (as the server does)', () => {
+    const { fields } = readPortalDetails(JSON.stringify({
+      lgnm: 'X', sts: 'Active', stj: 'State - Karnataka,Division - DGSTO-4, Bengaluru,LOCAL GST Office - LGSTO 015 - Bengaluru', stjCd: 'KA004',
+      ctj: 'RANGE V', ctjCd: 'WT0405',
+    }));
+    expect(fields.stateJurisdiction).toEqual({
+      text: 'State - Karnataka,Division - DGSTO-4, Bengaluru,LOCAL GST Office - LGSTO 015 - Bengaluru', code: 'KA004',
+      state: 'Karnataka', division: 'DGSTO-4, Bengaluru',
+    });
+    expect(fields.centralJurisdiction).toEqual({ text: 'RANGE V', code: 'WT0405' });
+  });
+
+  it('reads every value the server reads: the nature, landmark and coordinates of a place, e-invoice, filing, last update, core activity', () => {
+    const { fields, missing } = readPortalDetails(JSON.stringify({
+      lgnm: 'X', sts: 'Active', einvoiceStatus: 'Yes', filingFreq: 'MONTHLY', lstupdt: '21/Sep/2020', ntcrbs: 'Manufacturer',
+      pradr: { addr: { bno: 'Plot 45', loc: 'Bhosari', locality: 'MIDC', landMark: 'Near the water tank', lt: '18.62', lg: '73.84', pncd: '411026' }, ntr: 'Factory / Manufacturing, Wholesale Business' },
+      adadr: [{ addr: { st: 'Plot 2', pncd: '382213' }, ntr: ['Warehouse / Depot', 'NA'] }],
+    }));
+    expect(fields).toMatchObject({
+      einvoiceStatus: 'YES', filingFrequency: 'MONTHLY', gstLastUpdated: '2020-09-21', coreBusinessActivity: 'Manufacturer',
+      principalAddress: { building: 'Plot 45', locality: 'Bhosari, MIDC', landmark: 'Near the water tank', latitude: '18.62', longitude: '73.84', pincode: '411026', nature: 'Factory / Manufacturing, Wholesale Business' },
+      additionalAddresses: [{ street: 'Plot 2', pincode: '382213', nature: 'Warehouse / Depot' }],
+    });
+    expect(missing).not.toContain('e-Invoice Enabled');
+    expect(toInputDate('21/Sep/2020')).toBe('2020-09-21');
+  });
+
+  it('a list of places with an entry that has no details is not used (the saved places stay), and says so', () => {
+    const { fields, notes } = readPortalDetails(JSON.stringify({
+      lgnm: 'X', sts: 'Active', adadr: [{ addr: { st: 'Unit 1', pncd: '396195' } }, { addr: { bno: 'NA', st: 'NA', pncd: 'NA' }, ntr: 'NA' }],
+    }));
+    expect(fields).not.toHaveProperty('additionalAddresses');
+    expect(notes.join(' ')).toMatch(/1 of the 2 pasted additional places had no details/);
   });
 });

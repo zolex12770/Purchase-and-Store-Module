@@ -19,6 +19,10 @@ export const BACKUP_TABLES = [
   'permissions', 'roles', 'role_permissions',
   'lookups', 'users', 'user_roles',
   'suppliers', 'items',
+  // The GSTIN register (migrations 041–043). It references only users (ON DELETE SET NULL): left
+  // out, backups lacked every saved taxpayer record, and a restore's DELETE FROM users blanked who
+  // saved each one.
+  'gstin_lookup_records',
   'purchase_indent_headers', 'purchase_indent_lines', 'indent_approvals', 'auto_indents',
   'purchase_order_headers', 'purchase_order_lines', 'po_indent_sources',
   'grn_headers', 'grn_lines', 'grn_line_mlns', 'qc_inspections', 'stock_ledger',
@@ -41,6 +45,32 @@ export const BACKUP_TABLES = [
 ] as const;
 
 export type BackupTable = (typeof BACKUP_TABLES)[number];
+
+/**
+ * Every other table, with why it is not in a backup. A test compares the database's tables with
+ * BACKUP_TABLES plus this list, so a new table cannot be left out of backups without anyone noticing.
+ */
+export const NOT_BACKED_UP: Readonly<Record<string, string>> = {
+  schema_migrations: 'the schema history of the database the backup is restored into',
+  user_sessions: 'sign-in sessions; a restore signs everyone in again',
+  idempotency_keys: 'short-lived request de-duplication keys',
+  google_db_health: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
+  google_db_imports: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
+  google_db_jobs: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
+  google_db_outbox: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
+  google_db_rows: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
+  google_db_state: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
+};
+
+/**
+ * Tables that a restore of a backup NOT holding them keeps as they are, instead of emptying them:
+ * every backup taken before they were backed up lacks them, so the live table is their only copy.
+ * The GSTIN register (migration 041) joined the backup set on 2026-10-25. It references only users
+ * (ON DELETE SET NULL): who saved a row is kept when that user is in the backup, blank otherwise.
+ */
+export const KEPT_WHEN_NOT_IN_BACKUP: Readonly<Record<string, { label: string; userColumns: readonly string[] }>> = {
+  gstin_lookup_records: { label: 'the GSTIN register', userColumns: ['created_by', 'updated_by'] },
+};
 
 export interface BackupPayload {
   meta?: {
@@ -118,6 +148,13 @@ export interface RestoreResult {
    * so the operator knows, e.g., to run the inventory sync again.
    */
   notInBackup: string[];
+  /**
+   * Tables the backup file does not contain whose rows were kept as they were
+   * (KEPT_WHEN_NOT_IN_BACKUP), with how many rows, and how many of those no longer
+   * name who saved them (users the backup does not hold). An empty table is not
+   * "kept": it is in `notInBackup`.
+   */
+  keptAsTheyWere: { table: string; rows: number; usersCleared: number }[];
 }
 
 /**
@@ -134,6 +171,18 @@ export async function restoreFromPayload(
 ): Promise<RestoreResult> {
   const jsonColumns = await loadJsonColumns(tx);
   const generatedColumns = await loadGeneratedColumns(tx);
+  const inPayload = (t: string) => Object.prototype.hasOwnProperty.call(payload.data, t);
+
+  // The rows of a table the backup lacks but that is kept as it is, read before anything is cleared.
+  // An empty table (a fresh or rebuilt database) has nothing to keep: it is reported as not in the backup.
+  const kept: Record<string, Record<string, unknown>[]> = {};
+  for (const table of Object.keys(KEPT_WHEN_NOT_IN_BACKUP)) {
+    if (inPayload(table)) continue;
+    const rows = await txQuery<Record<string, unknown>>(tx, `SELECT * FROM ${table}`);
+    if (rows.length) kept[table] = rows;
+  }
+  const restoredUsers = new Set((payload.data.users ?? []).map((u) => String(u.id)));
+  const usersCleared: Record<string, number> = {};
 
   // Clear in reverse dependency order.
   for (const table of [...BACKUP_TABLES].reverse()) {
@@ -144,7 +193,13 @@ export async function restoreFromPayload(
   const deferred: { table: string; id: unknown; column: string; value: unknown }[] = [];
 
   for (const table of BACKUP_TABLES) {
-    const rows = payload.data[table] ?? [];
+    const userColumns = KEPT_WHEN_NOT_IN_BACKUP[table]?.userColumns ?? [];
+    const gone = (r: Record<string, unknown>, c: string) => r[c] != null && !restoredUsers.has(String(r[c]));
+    if (kept[table]) usersCleared[table] = kept[table]!.filter((r) => userColumns.some((c) => gone(r, c))).length;
+    const rows = kept[table]
+      // A user the backup does not hold no longer exists: who saved such a row is left blank.
+      ? kept[table]!.map((r) => ({ ...r, ...Object.fromEntries(userColumns.map((c) => [c, gone(r, c) ? null : r[c]])) }))
+      : payload.data[table] ?? [];
     if (rows.length === 0) {
       restored[table] = 0;
       continue;
@@ -214,8 +269,21 @@ export async function restoreFromPayload(
   return {
     restored,
     totalRows: Object.values(restored).reduce((a, b) => a + b, 0),
-    notInBackup: BACKUP_TABLES.filter((t) => !Object.prototype.hasOwnProperty.call(payload.data, t)),
+    notInBackup: BACKUP_TABLES.filter((t) => !inPayload(t) && !kept[t]),
+    keptAsTheyWere: BACKUP_TABLES.filter((t) => Boolean(kept[t]))
+      .map((t) => ({ table: t, rows: kept[t]!.length, usersCleared: usersCleared[t] ?? 0 })),
   };
+}
+
+/** The restore message's sentences about tables kept as they were (empty when there are none). */
+export function keptNote(kept: RestoreResult['keptAsTheyWere']): string {
+  return kept.map(({ table, rows, usersCleared }) => {
+    const label = KEPT_WHEN_NOT_IN_BACKUP[table]?.label ?? table;
+    const keptWords = rows === 1 ? 'its 1 record was kept as it was' : `its ${rows} records were kept as they were`;
+    const clearedWords = !usersCleared ? '.'
+      : `; ${usersCleared === 1 ? '1 of them no longer names who saved or last changed it' : `${usersCleared} of them no longer name who saved or last changed them`} (those users are not in this backup).`;
+    return ` This backup does not hold ${label} (it was taken before that was backed up), so ${keptWords}${clearedWords}`;
+  }).join('');
 }
 
 /** Reads every backup table for a dump. Shared so dump and restore stay in step. */

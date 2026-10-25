@@ -5,8 +5,12 @@
  * Skipped unless all of these are set (it never runs by accident, and never in CI):
  *   GSTIN_LIVE_TEST=1
  *   GSTIN_LIVE_TEST_GSTIN=<a real, registered GSTIN to look up>
- *   GST_API_PROVIDER=CLEARTAX|SANDBOX and that provider's settings (see providers/*.ts)
- * It opens no database and saves nothing; the lookup itself may be billed by the provider.
+ *   GST_API_PROVIDER=CLEARTAX|SANDBOX and that provider's settings (see providers/*.ts), as
+ *   environment variables, or GST_PROVIDER_SETTINGS_FILE=<the file holding them, e.g. backend/.env>.
+ *   Under test, a settings file is read only when it is named this way (provider-settings.ts).
+ * It opens no database and saves nothing; the lookup itself may be billed by the provider. With
+ * ClearTax, the token this test is issued revokes the one the running backend holds (the backend
+ * is issued a new one on its next search).
  *   npx vitest run src/tests/gstin-live-provider.test.ts
  */
 import { describe, it, expect } from 'vitest';

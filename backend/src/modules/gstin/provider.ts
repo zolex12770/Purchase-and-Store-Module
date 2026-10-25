@@ -2,7 +2,8 @@
  * Where taxpayer details come from.
  *
  * Automatic lookup goes through a documented, authenticated API that the company subscribes to;
- * the key stays in backend/.env and is read on the server only:
+ * the key stays in backend/.env, is read on the server only, and is picked up when the file
+ * changes (provider-settings.ts), so adding it needs no restart:
  *   CLEARTAX  ClearTax (Clear) GST API, "Get Taxpayer Profile" (providers/cleartax.ts)
  *   SANDBOX   Sandbox.co.in GST Public API, "Search GSTIN", served via GST Suvidha Providers
  *             (providers/sandbox.ts)
@@ -16,9 +17,11 @@
  * provider that hangs or breaks never takes the application down.
  */
 import { logger } from '../../core/logger.js';
-import type { GstinProvider, LookupOutcome } from './taxpayer.js';
+import type { ConnectionCheck, GstinProvider, LookupOutcome, ProviderEnvironment } from './taxpayer.js';
+import { providerSetting } from './provider-settings.js';
 import { cleartaxProvider } from './providers/cleartax.js';
 import { sandboxProvider } from './providers/sandbox.js';
+import { lookupTimeoutMs } from './providers/http.js';
 
 export * from './taxpayer.js';
 
@@ -33,7 +36,7 @@ export const officialPortalProvider: GstinProvider = {
   async lookup() {
     return {
       kind: 'MANUAL_ONLY',
-      message: 'Automatic lookup is not set up on this server. Open the official GST portal, type this GSTIN and the CAPTCHA there, then enter the details you see into "Save Record".',
+      message: 'Automatic lookup is not connected on this server. Open the official GST portal, type this GSTIN and the CAPTCHA there, then choose "Enter details manually" and type the details you see.',
     };
   },
 };
@@ -44,34 +47,85 @@ const PROVIDERS: Record<string, GstinProvider> = {
   [sandboxProvider.code]: sandboxProvider,
 };
 
+/** Whether a saved record's source code is an automatic provider (its details are the provider's answer). */
+export const isAutomatedSource = (code: string): boolean => PROVIDERS[code]?.automated === true;
+
+/** Where automatic lookup stands: shown on the screen, and to administrators with what is missing. */
+export interface ProviderStatus {
+  /** A provider is configured and its settings are complete (searches fetch from it). */
+  connected: boolean;
+  provider: GstinProvider;
+  /**
+   * The provider GST_API_PROVIDER names (its code); 'UNKNOWN' when it names none of this build's, or
+   * null when it is not set. The value itself is never repeated back: it comes from a file edited by
+   * hand, and a mistyped line can put a key into it.
+   */
+  chosen: string | null;
+  environment: ProviderEnvironment | null;
+  /** Names of the settings still missing for the chosen provider (never values). */
+  missing: string[];
+  note: string | null;
+}
+
 /**
- * The configured provider (GST_API_PROVIDER in backend/.env). No provider, a name without a
- * connector, or a provider whose settings are incomplete falls back to the portal and says what is
- * missing, never to fake data. GST_API_PROVIDER=OFFICIAL_PORTAL chooses the manual way on purpose.
+ * The configured provider (GST_API_PROVIDER, read from backend/.env when it changes — see
+ * provider-settings.ts). No provider, a name without a connector, or a provider whose settings are
+ * incomplete falls back to the portal and says what is missing, never to fake data.
+ * GST_API_PROVIDER=OFFICIAL_PORTAL chooses the manual way on purpose.
  */
-export function configuredProvider(): { provider: GstinProvider; note: string | null } {
-  const wanted = (process.env.GST_API_PROVIDER ?? '').trim().toUpperCase();
+export function providerStatus(): ProviderStatus {
+  const wanted = providerSetting('GST_API_PROVIDER').toUpperCase();
+  const provider = wanted ? PROVIDERS[wanted] : undefined;
+  const manual = (note: string | null, missing: string[] = []): ProviderStatus => ({
+    connected: false, provider: officialPortalProvider, chosen: provider ? provider.code : wanted ? 'UNKNOWN' : null, environment: null, missing, note,
+  });
   if (!wanted) {
-    return {
-      provider: officialPortalProvider,
-      note: 'No GSTIN data provider account is connected to this server, so taxpayer details cannot be fetched automatically. An administrator must connect a ClearTax GST API or Sandbox GST API account (GST_API_PROVIDER and its keys in backend/.env).',
-    };
+    return manual('No GSTIN data provider account is connected to this server, so taxpayer details cannot be fetched automatically. An administrator must connect a ClearTax GST API or Sandbox GST API account (see "Connect automatic lookup" on this page).', ['GST_API_PROVIDER']);
   }
-  const provider = PROVIDERS[wanted];
   if (!provider) {
-    return {
-      provider: officialPortalProvider,
-      note: `GST_API_PROVIDER names "${wanted}", which this build has no connector for (it has ${Object.keys(PROVIDERS).join(', ')}); the official portal is used instead.`,
-    };
+    return manual(`GST_API_PROVIDER is set to a name this build has no connector for (it has ${Object.keys(PROVIDERS).join(', ')}), so the official portal is used instead. Check that line in the settings file.`, ['GST_API_PROVIDER (not a provider name this build knows)']);
   }
+  if (!provider.automated) return manual(null);
   const { ready, missing } = provider.readiness();
   if (!ready) {
-    return {
-      provider: officialPortalProvider,
-      note: `${provider.name} is chosen (GST_API_PROVIDER=${provider.code}) but ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not set in backend/.env, so automatic lookup is off and the official portal is used instead.`,
-    };
+    return manual(`${provider.name} is chosen (GST_API_PROVIDER=${provider.code}) but ${missing.join(', ')} ${missing.length === 1 ? 'is' : 'are'} not set, so automatic lookup is off and the official portal is used instead.`, missing);
   }
-  return { provider, note: null };
+  return { connected: true, provider, chosen: wanted, environment: provider.environment?.() ?? 'LIVE', missing: [], note: null };
+}
+
+export function configuredProvider(): { provider: GstinProvider; note: string | null } {
+  const { provider, note } = providerStatus();
+  return { provider, note };
+}
+
+/**
+ * An administrator's "Check connection": the provider's sign-in step only (no lookup is spent),
+ * within the lookup time limit; never throws, never logs a key or token.
+ */
+export async function checkProviderConnection(provider: GstinProvider): Promise<ConnectionCheck> {
+  if (!provider.checkConnection) {
+    return { ok: false, code: 'INVALID_REQUEST', message: 'No automated provider is configured, so there is no connection to check.' };
+  }
+  const timeoutMs = lookupTimeoutMs();
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<ConnectionCheck>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      resolve({ ok: false, code: 'TIMEOUT', message: `${provider.name} did not answer the sign-in step within ${Math.round(timeoutMs / 1000)} seconds.` });
+    }, timeoutMs);
+  });
+  let result: ConnectionCheck;
+  try {
+    result = await Promise.race([provider.checkConnection(controller.signal), timeout]);
+  } catch (err) {
+    logger.warn('GSTIN provider connection check failed', { provider: provider.code, error: err instanceof Error ? `${err.name}: ${err.message}` : 'unknown' });
+    result = { ok: false, code: 'SOURCE_UNAVAILABLE', message: `${provider.name} could not be reached.` };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  logger.info('GSTIN provider connection check', { provider: provider.code, ok: result.ok, ...(result.ok ? { environment: result.environment } : { code: result.code }) });
+  return result;
 }
 
 const inFlight = new Map<string, Promise<LookupOutcome>>();
@@ -98,10 +152,6 @@ export function runLookup(provider: GstinProvider, gstin: string, timeoutMs = lo
   return p;
 }
 
-function lookupTimeoutMs(): number {
-  const v = Number(process.env.GST_API_TIMEOUT_MS);
-  return Number.isFinite(v) && v >= 1000 && v <= 60_000 ? v : 15_000;
-}
 
 async function lookupOnce(provider: GstinProvider, gstin: string, timeoutMs: number): Promise<LookupOutcome> {
   const controller = new AbortController();
