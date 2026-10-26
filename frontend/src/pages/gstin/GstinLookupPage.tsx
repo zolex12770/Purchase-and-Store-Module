@@ -30,7 +30,7 @@ import { useAuth } from '../../lib/auth';
 import { useDownload } from '../../lib/useDownload';
 import { formatDate } from '../../lib/format';
 import {
-  gstinProblem, normalizeGstin, readPortalDetails, formatAddress, statusLabel, statusTone, goodsLines, overlayFetched, providerBadge,
+  gstinProblem, normalizeGstin, readPortalDetails, NOTHING_READABLE, formatAddress, statusLabel, statusTone, goodsLines, overlayFetched, providerBadge,
   jurisdictionOfficeChanged,
   GSTIN_STATUS_OPTIONS, YES_NO_OPTIONS, TAXPAYER_TYPES, ADDRESS_PARTS, NOT_PROVIDED, LOOKUP_ERROR_TITLES,
   type GstinAddress, type GoodsOrService, type Jurisdiction, type LookupOutcome, type FetchedKey,
@@ -43,6 +43,8 @@ export interface GstinRecord {
   gstin: string;
   kind: 'REGULAR' | 'SPECIAL' | null;
   gstinState: string | null;
+  /** From the GSTIN itself (characters 3-12 of a PAN-based one); null for a special registration. */
+  pan: string | null;
   legalName: string;
   tradeName: string;
   registrationDate: string | null;
@@ -104,7 +106,7 @@ interface FormState {
   fetched: { lookupId: string; providerName: string; fetchedAt: string } | null;
 }
 const emptyRecord = (gstin: string): GstinRecord => ({
-  id: 0, gstin, kind: null, gstinState: null, legalName: '', tradeName: '', registrationDate: null, constitutionOfBusiness: '',
+  id: 0, gstin, kind: null, gstinState: null, pan: null, legalName: '', tradeName: '', registrationDate: null, constitutionOfBusiness: '',
   status: '', taxpayerType: '', cancellationDate: null, aadhaarAuthenticated: 'NOT_AVAILABLE', ekycVerified: 'NOT_AVAILABLE',
   coreBusinessActivity: '', natureOfBusiness: [], goodsAndServices: [], additionalTradeNames: [], stateJurisdiction: {},
   centralJurisdiction: {}, principalAddress: {}, additionalAddresses: [], loaLopFrom: null, loaLopTo: null,
@@ -442,8 +444,10 @@ export default function GstinLookupPage() {
     let read: ReturnType<typeof readPortalDetails>;
     try {
       read = readPortalDetails(pasteText);
-    } catch {
-      setPasteNote('That is not portal data this screen can read. Type the details into the form instead.');
+    } catch (err) {
+      setPasteNote(err instanceof Error && err.message === NOTHING_READABLE
+        ? 'Nothing in the pasted text is a taxpayer detail this screen can read, so nothing was filled in and the source was not changed. Copy the details from the official GST portal, or type them into the form.'
+        : 'That is not portal data this screen can read. Type the details into the form instead.');
       return;
     }
     const { gstin, fields, missing, notes, unknownStatus } = read;
@@ -707,6 +711,7 @@ export default function GstinLookupPage() {
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 4 }}>
                 <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{shown.gstin}</span>
                 {shown.gstinState && ` · ${shown.gstinState}`}
+                {shown.pan && ` · PAN ${shown.pan}`}
                 {' · '}Source: {SOURCE_WORD[shown.sourceProvider] ?? shown.sourceProvider}
                 {shown.lookupTimestamp && ` · Last checked ${when(shown.lookupTimestamp)}`}
                 {/* Apart from the check: a hand edit that keeps the source moves this, not the check time. */}

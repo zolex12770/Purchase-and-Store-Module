@@ -349,6 +349,9 @@ const PASTE_LABELS: Record<keyof PortalFields, string> = {
   principalAddress: 'Principal Place of Business', additionalAddresses: 'Additional Places of Business',
 };
 
+/** readPortalDetails' error when the pasted JSON holds no detail it can use. */
+export const NOTHING_READABLE = 'no readable taxpayer details';
+
 /**
  * Reads details copied from the GST portal's taxpayer search (its JSON: gstin, lgnm, tradeNam, sts,
  * dty, rgdt, ctb, cxdt, nba, ntcrbs, einvoiceStatus, filingFreq, lstupdt, pradr, adadr, stj/stjCd,
@@ -357,7 +360,8 @@ const PASTE_LABELS: Record<keyof PortalFields, string> = {
  * says "none" (the form's value is cleared), a status is read by its first word ("Cancelled suo-moto"
  * is Cancelled), a blank cancellation date means "not cancelled" unless the status is cancelled.
  * Returns the GSTIN the record is about (when it names one), the fields, the labels of those not in
- * it, and notes on what was in it but could not be used.
+ * it, and notes on what was in it but could not be used. Throws for text that is not JSON, and
+ * NOTHING_READABLE for JSON without one usable detail.
  */
 export function readPortalDetails(text: string): { gstin?: string; fields: PortalFields; missing: string[]; notes: string[]; unknownStatus?: string } {
   let p = JSON.parse(text) as Record<string, unknown>;
@@ -380,7 +384,10 @@ export function readPortalDetails(text: string): { gstin?: string; fields: Porta
   const gstin = normalizeGstin(String(first('gstin', 'gstinUin') ?? ''));
   text1('legalName', 'lgnm', 'legalName');
   if (has('tradeNam', 'tradeName') && !isPlaceholder(first('tradeNam', 'tradeName'))) fields.tradeName = stated(first('tradeNam', 'tradeName'));
-  const statusText = stated(first('sts', 'status'));
+  // The portal's `sts`; a camelCase `status` only in the register's own record (it always has legalName).
+  // Another JSON's "status" ("error", "success", 500) is not a registration status.
+  const rawStatus = 'sts' in p ? p.sts : 'legalName' in p ? p.status : undefined;
+  const statusText = typeof rawStatus === 'string' ? stated(rawStatus) : '';
   const status = statusFromText(statusText);
   if (status) fields.status = status;
   const unknownStatus = statusText && !status ? statusText : undefined;
@@ -422,6 +429,10 @@ export function readPortalDetails(text: string): { gstin?: string; fields: Porta
     else notes.push(`${ad.length - read.length} of the ${ad.length} pasted additional places had no details, so the places were left as they are; add them by hand.`);
   }
 
+  // Not one detail with a value (another shape, such as a website's own wrapper or an error body;
+  // placeholders, "none" values or an unknown status only): never read as a check on the portal.
+  const statesSomething = Object.values(fields).some((v) => (Array.isArray(v) ? v.length > 0 : typeof v === 'string' ? v !== '' : v != null));
+  if (!statesSomething) throw new Error(NOTHING_READABLE);
   const missing = (Object.keys(PASTE_LABELS) as (keyof PortalFields)[])
     .filter((k) => !(k in fields) && !(k === 'status' && unknownStatus)).map((k) => PASTE_LABELS[k]);
   return { ...(gstin ? { gstin } : {}), fields, missing, notes, ...(unknownStatus ? { unknownStatus } : {}) };

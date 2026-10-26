@@ -127,6 +127,9 @@ export function validateGstin(input: unknown): GstinCheck {
   return { valid: true, gstin, kind: GSTIN_REGEX.test(gstin) ? 'REGULAR' : 'SPECIAL', stateCode, stateName };
 }
 
+/** The PAN in a PAN-based GSTIN (characters 3-12). Null for a number classed SPECIAL, as parseGstinStructure: no PAN is decoded from it. */
+export const panOf = (check: GstinCheck): string | null => (check.valid && check.kind === 'REGULAR' ? check.gstin.slice(2, 12) : null);
+
 /** What the number itself says (no registration data). */
 export function parseGstinStructure(input: string) {
   const check = validateGstin(input);
@@ -139,7 +142,7 @@ export function parseGstinStructure(input: string) {
       entityNumber: null, checksumChar: gstin[14]!,
     };
   }
-  const pan = gstin.slice(2, 12);
+  const pan = panOf(check)!;
   return {
     valid: true as const, gstin, kind, stateCode, stateName,
     pan,

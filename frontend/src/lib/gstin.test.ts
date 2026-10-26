@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  gstinProblem, gstinCheckCharacter, normalizeGstin, readPortalDetails, toInputDate, formatAddress, statusTone,
+  gstinProblem, gstinCheckCharacter, normalizeGstin, readPortalDetails, NOTHING_READABLE, toInputDate, formatAddress, statusTone,
   overlayFetched, goodsLines, LOOKUP_ERROR_TITLES, NOT_PROVIDED, providerBadge, PROVIDER_SETUP_LINES, jurisdictionOfficeChanged, type ProviderInfo,
 } from './gstin';
 
@@ -63,6 +63,28 @@ describe('reading details copied from the GST portal', () => {
 
   it('refuses text that is not JSON', () => {
     expect(() => readPortalDetails('Legal Name: ACME')).toThrow();
+  });
+
+  it('refuses JSON with no usable detail, so a paste never stands for a portal check that read nothing', () => {
+    // A website's own wrapper (ClearTax's search page answers { taxpayerInfo: {...} }) is not read.
+    expect(() => readPortalDetails(JSON.stringify({ taxpayerInfo: { gstin: '29AAFCD5862R1ZR', lgnm: 'DEFMACRO SOFTWARE PRIVATE LIMITED' } }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ gstin: '29AAFCD5862R1ZR' }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ lgnm: 'NA', tradeNam: 'NA', ctb: '-', nba: ['NA'] }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ data: { error: { error_cd: 'FO8000', message: 'No records found' } } }))).toThrow(NOTHING_READABLE);
+    // One detail with a value is enough; "none" values, placeholders or an unknown status alone are not.
+    expect(readPortalDetails(JSON.stringify({ lgnm: 'X' })).fields.legalName).toBe('X');
+    expect(() => readPortalDetails(JSON.stringify({ sts: 'Under review' }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ tradeNam: '', cxdt: 'NA', adadr: [] }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ lgnm: 'NA', sts: 'NA', cxdt: 'NA', canclDt: '-' }))).toThrow(NOTHING_READABLE);
+    // Another JSON's "status" is not a registration status.
+    expect(() => readPortalDetails(JSON.stringify({ status: 'error', message: 'Invalid GSTIN' }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ status: 'active', message: 'ok' }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ timestamp: 1, status: 500, error: 'Internal Server Error' }))).toThrow(NOTHING_READABLE);
+    expect(() => readPortalDetails(JSON.stringify({ data: { status: 'failed' } }))).toThrow(NOTHING_READABLE);
+    // The register's own record keeps its camelCase status, and an empty value beside a real one still says "none".
+    expect(readPortalDetails(JSON.stringify({ legalName: 'X', status: 'SUSPENDED' })).fields.status).toBe('SUSPENDED');
+    expect(readPortalDetails(JSON.stringify({ lgnm: 'X', tradeNam: '' })).fields.tradeName).toBe('');
+    expect(readPortalDetails(JSON.stringify({ lgnm: 'X', sts: 'Under review' })).unknownStatus).toBe('Under review');
   });
 });
 

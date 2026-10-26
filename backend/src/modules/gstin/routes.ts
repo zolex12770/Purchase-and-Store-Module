@@ -26,7 +26,7 @@ import { NotFoundError, ValidationError, AuthorizationError, ConflictError } fro
 import { requireAnyPermission, requirePermission } from '../../auth/middleware.js';
 import { auditIn, audit, actorFrom } from '../../core/audit.js';
 import {
-  validateGstin, parseGstinStructure, toIsoDate, GSTIN_STATUSES, YES_NO_UNKNOWN, GST_STATE_CODES,
+  validateGstin, parseGstinStructure, panOf, toIsoDate, GSTIN_STATUSES, YES_NO_UNKNOWN, GST_STATE_CODES,
 } from './gstin.js';
 import {
   configuredProvider, providerStatus, checkProviderConnection, runLookup, isAutomatedSource, OFFICIAL_PORTAL_URL, DETAIL_LABELS,
@@ -191,6 +191,8 @@ export function formatRecordRow(r: Json) {
     gstin,
     kind: check.valid ? check.kind : null,
     gstinState: check.valid ? check.stateName : null,
+    // From the number, not the source: no provider returns a PAN.
+    pan: panOf(check),
     legalName: String(r.legal_name ?? ''),
     tradeName: String(r.trade_name ?? ''),
     registrationDate: day(r.registration_date),
@@ -227,7 +229,7 @@ export function formatRecordRow(r: Json) {
 type RecordView = ReturnType<typeof formatRecordRow>;
 
 /** The fields a save writes, in the record's own (camelCase) shape. */
-type Fields = Omit<RecordView, 'id' | 'gstin' | 'kind' | 'gstinState' | 'sourceReference' | 'lookupTimestamp' | 'createdAt' | 'createdByName' | 'updatedAt' | 'updatedByName'>;
+type Fields = Omit<RecordView, 'id' | 'gstin' | 'kind' | 'gstinState' | 'pan' | 'sourceReference' | 'lookupTimestamp' | 'createdAt' | 'createdByName' | 'updatedAt' | 'updatedByName'>;
 
 function fieldsFromBody(b: SaveBody, sourceProvider: string): Fields {
   const clean = (o: Record<string, string | undefined>) =>
@@ -726,6 +728,7 @@ const COLUMNS: Col[] = [
   { header: 'GSTIN/UIN', width: 18, get: (r) => r.gstin },
   { header: 'Registration Kind', width: 14, get: (r) => (r.kind === 'SPECIAL' ? 'Special (not PAN-based)' : r.kind === 'REGULAR' ? 'PAN-based' : '') },
   { header: 'State (from GSTIN)', width: 18, get: (r) => r.gstinState },
+  { header: 'PAN (from GSTIN)', width: 13, get: (r) => r.pan ?? '' },
   { header: 'Legal Name of Business', width: 34, get: (r) => r.legalName },
   { header: 'Trade Name', width: 28, get: (r) => r.tradeName },
   { header: 'Additional Trade Names', width: 28, get: (r) => r.additionalTradeNames.join('; ') },

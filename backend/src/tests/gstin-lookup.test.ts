@@ -29,7 +29,7 @@ delete process.env.GST_API_PROVIDER;
 process.env.GST_PROVIDER_SETTINGS_FILE = path.join(os.tmpdir(), `gstin-no-settings-lookup-${process.pid}.env`);
 
 import {
-  gstinCheckCharacter, validateGstin, parseGstinStructure, toIsoDate, normalizeGstin, GSTIN_REGEX,
+  gstinCheckCharacter, validateGstin, parseGstinStructure, panOf, toIsoDate, normalizeGstin, GSTIN_REGEX,
 } from '../modules/gstin/gstin.js';
 import { runLookup, configuredProvider, officialPortalProvider, type GstinProvider } from '../modules/gstin/provider.js';
 
@@ -189,6 +189,11 @@ describe('GSTIN format rules', () => {
     expect(s.valid && s.pan).toBeNull();
     const regular = parseGstinStructure('27AAPFU0939F1ZV');
     expect(regular.valid && regular.pan).toBe('AAPFU0939F');
+    // The register and its exports use the same rule: characters 3-12 only of a PAN-based number.
+    expect(panOf(validateGstin('27AAPFU0939F1ZV'))).toBe('AAPFU0939F');
+    expect(panOf(c)).toBeNull();
+    expect(panOf(validateGstin('9917SGP29002OSR'))).toBeNull(); // OIDAR: '17SGP29002' is not a PAN
+    expect(panOf(validateGstin('27AAPFU0939F1ZW'))).toBeNull(); // mistyped
     expect(regular.valid && regular.panEntityType).toBe('Partnership Firm / LLP');
     expect(regular.valid && regular.stateName).toBe('Maharashtra');
   });
@@ -443,6 +448,8 @@ describe('GET /gstin/records', () => {
       expect(res.status).toBe(200);
       expect(res.body.data.map((r: { gstin: string }) => r.gstin), term).toEqual([G_GJ]);
     }
+    const one = await request(app).get(api(`/gstin/records?search=${G_GJ}`)).set(auth(adminToken));
+    expect(one.body.data[0].pan).toBe(G_GJ.slice(2, 12));
   });
 
   it('filters by status, and by state from the GSTIN even when no address state was saved', async () => {
@@ -490,7 +497,7 @@ describe('GET /gstin/export', () => {
     expect(res.text.charCodeAt(0)).toBe(0xfeff);
     const rows = parseCsv(res.text).filter((r) => r.length > 1);
     const [header, ...data] = rows;
-    expect(header!.slice(0, 4)).toEqual(['GSTIN/UIN', 'Registration Kind', 'State (from GSTIN)', 'Legal Name of Business']);
+    expect(header!.slice(0, 5)).toEqual(['GSTIN/UIN', 'Registration Kind', 'State (from GSTIN)', 'PAN (from GSTIN)', 'Legal Name of Business']);
     expect(header).toContain('Additional Places of Business');
     expect(header).toContain('Last Updated (IST)');
     expect(new Set(data.map((r) => r[0])).size).toBe(data.length); // no duplicate GSTIN rows
@@ -499,6 +506,7 @@ describe('GET /gstin/export', () => {
     const col = (name: string) => header!.indexOf(name);
     const row = data.find((r) => r[0] === G_EXPORT)!;
     expect(row[col('Legal Name of Business')]).toBe(`'=HYPERLINK("x") "QUOTED", TRADERS ${RUN}`);
+    expect(row[col('PAN (from GSTIN)')]).toBe(G_EXPORT.slice(2, 12));
     expect(row[col('Trade Name')]).toBe('Line one\nline two');
     expect(row[col('Additional Trade Names')]).toBe("'+FORMULA; @ALSO");
     expect(row[col('Additional Places of Business (count)')]).toBe('3');
@@ -526,6 +534,7 @@ describe('GET /gstin/export', () => {
     const dateCell = exportRow.getCell(headers.indexOf('Effective Date of Registration') + 1).value;
     expect(dateCell instanceof Date && (dateCell as Date).toISOString().slice(0, 10)).toBe('2017-07-01');
     expect(String(exportRow.getCell(headers.indexOf('Legal Name of Business') + 1).value)).toMatch(/^'=HYPERLINK/);
+    expect(exportRow.getCell(headers.indexOf('PAN (from GSTIN)') + 1).value).toBe(G_EXPORT.slice(2, 12));
     const places = wb.getWorksheet('Additional Business Places')!;
     expect(places.rowCount - 1).toBe(saved.reduce((n, s) => n + Number(s.places), 0));
     const about = wb.getWorksheet('About this export')!;
