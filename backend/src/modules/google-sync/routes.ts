@@ -4,7 +4,7 @@
  * Backs the header toggle, the manual "Sync now" action, sync history, and the
  * conflict log an administrator resolves.
  */
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { query, queryOne } from '../../db/index.js';
 import {
@@ -12,7 +12,7 @@ import {
   listQuerySchema, offsetOf, idParam,
 } from '../../core/http.js';
 import { NotFoundError } from '../../core/errors.js';
-import { requirePermission } from '../../auth/middleware.js';
+import { requirePermission, hasPermission } from '../../auth/middleware.js';
 import { actorFrom, audit } from '../../core/audit.js';
 import {
   isSyncEnabled, setSyncEnabled, syncConfig, runSync, isSyncRunning,
@@ -21,12 +21,19 @@ import { verifyLiveParity, reconcileMasterData } from './verify.js';
 
 const router = Router();
 
+/**
+ * The spreadsheet id is for the administrators who manage the connection. It used to
+ * reach every user who may view the sync status; the others now receive null.
+ */
+const maySeeSheetId = (req: Request): boolean =>
+  hasPermission(req, 'sync.admin') || hasPermission(req, 'system.admin');
+
 /* ── GET /google-sync/status — drives the header toggle ─────────────────────── */
 
 router.get(
   '/status',
   requirePermission('sync.view'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const cfg = syncConfig();
     const enabled = await isSyncEnabled();
 
@@ -56,7 +63,7 @@ router.get(
       running: isSyncRunning(),
       configured: cfg.configured,
       mode: cfg.mode,
-      sheetId: cfg.sheetId,
+      sheetId: maySeeSheetId(req) ? cfg.sheetId : null,
       // Shown verbatim in the UI when credentials are missing, so the state is
       // explained rather than mysterious.
       notConfiguredReason: cfg.reason ?? null,
@@ -77,9 +84,9 @@ router.get(
 router.get(
   '/verify',
   requirePermission('sync.view'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const report = await verifyLiveParity();
-    sendOk(res, report);
+    sendOk(res, maySeeSheetId(req) ? report : { ...report, sourceSheetId: null, referenceSheetId: null });
   }),
 );
 
@@ -173,8 +180,9 @@ router.get(
   requirePermission('sync.view'),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
-    const job = await queryOne('SELECT * FROM google_sync_jobs WHERE id = $1', [id]);
+    const job = await queryOne<Record<string, unknown>>('SELECT * FROM google_sync_jobs WHERE id = $1', [id]);
     if (!job) throw NotFoundError('Sync job');
+    if (!maySeeSheetId(req)) job.sheet_id = null;
     const errors = await query(
       `SELECT id, sheet_name, row_number, column_name, business_key, severity,
               error_code, error_message, raw_value, existing_value, incoming_value,

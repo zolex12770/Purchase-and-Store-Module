@@ -38,6 +38,7 @@ import qcRoutes from './modules/qc/routes.js';
 import inventoryRoutes from './modules/inventory/routes.js';
 import dataManagementRoutes from './modules/admin/data-management.routes.js';
 import gstinRoutes from './modules/gstin/routes.js';
+import systemHealthRoutes from './modules/system-health/routes.js';
 import { getDatabase } from './db/index.js';
 
 /** Routes that parse their own JSON body (both mounts of data-management; Express matches paths case-insensitively). */
@@ -225,6 +226,7 @@ export function createApp(): Express {
   guarded.use('/admin/data-management', dataManagementRoutes);
   guarded.use('/data-management', dataManagementRoutes);
   guarded.use('/gstin', gstinRoutes);
+  guarded.use('/system-health', systemHealthRoutes);
 
   api.use(guarded);
   app.use('/api/v1', api);
