@@ -9,7 +9,7 @@
  * therefore read from the catalogue rather than guessed from the JavaScript type.
  */
 import type { Queryable } from './driver.js';
-import { txQuery } from './index.js';
+import { txQuery, withSnapshot } from './index.js';
 
 /**
  * Dump/restore order. Restoring walks it forwards and truncating walks it
@@ -38,6 +38,10 @@ export const BACKUP_TABLES = [
   // backup silently lacks every inventory movement.
   'stock_adjustments', 'inventory_items', 'inventory_transactions',
   'inventory_sync_checkpoints', 'inventory_quarantine',
+  // Stock movement decisions and their history (migration 044), after items and users, which they
+  // reference. A decision references its item with ON DELETE RESTRICT: left out, backups lacked
+  // every decision, and once one existed every restore failed at DELETE FROM items.
+  'inventory_stock_decisions', 'inventory_stock_decision_audits',
   'document_sequences', 'app_settings', 'google_sheet_mappings',
   'google_sync_jobs', 'google_sync_errors',
   'import_jobs', 'import_rows',
@@ -62,14 +66,61 @@ export const NOT_BACKED_UP: Readonly<Record<string, string>> = {
   google_db_state: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
 };
 
+/** How a restore keeps a table that the backup does not hold (KEPT_WHEN_NOT_IN_BACKUP). */
+export interface KeptTable {
+  /** What the table holds, as the restore message names it. */
+  label: string;
+  /** Columns naming a user. A user the backup does not hold no longer exists: the column is left blank. */
+  userColumns: readonly string[];
+  /** What the message says of a row left blank in a user column: for one row, then for several. */
+  usersWords: readonly [string, string];
+  /**
+   * A row is kept only while the row it belongs to (its `column` holds that row's id in `table`, which
+   * comes earlier in BACKUP_TABLES) is there after the restore. The others are removed and counted;
+   * `words` (one row, then several) says why.
+   */
+  belongsTo?: { column: string; table: string; words: readonly [string, string] };
+}
+
 /**
  * Tables that a restore of a backup NOT holding them keeps as they are, instead of emptying them:
  * every backup taken before they were backed up lacks them, so the live table is their only copy.
  * The GSTIN register (migration 041) joined the backup set on 2026-10-25. It references only users
  * (ON DELETE SET NULL): who saved a row is kept when that user is in the backup, blank otherwise.
+ * The stock movement decisions and their history (migration 044) joined it on 2026-11-22. A decision
+ * also names its item, so it is kept only while the restored item list still has that item, and a
+ * history row only while its decision was kept. The names written on them are kept either way.
  */
-export const KEPT_WHEN_NOT_IN_BACKUP: Readonly<Record<string, { label: string; userColumns: readonly string[] }>> = {
-  gstin_lookup_records: { label: 'the GSTIN register', userColumns: ['created_by', 'updated_by'] },
+export const KEPT_WHEN_NOT_IN_BACKUP: Readonly<Record<string, KeptTable>> = {
+  gstin_lookup_records: {
+    label: 'the GSTIN register',
+    userColumns: ['created_by', 'updated_by'],
+    usersWords: ['no longer names who saved or last changed it', 'no longer name who saved or last changed them'],
+  },
+  inventory_stock_decisions: {
+    label: 'the list of stock movement decisions',
+    userColumns: ['decision_owner_id', 'approved_by', 'created_by', 'updated_by'],
+    usersWords: [
+      'keeps the names shown on it but is no longer linked to the user account of its owner, approver or editor',
+      'keep the names shown on them but are no longer linked to the user accounts of their owners, approvers or editors',
+    ],
+    belongsTo: {
+      column: 'item_id', table: 'items',
+      words: ['the item it was for is not in this backup', 'the items they were for are not in this backup'],
+    },
+  },
+  inventory_stock_decision_audits: {
+    label: 'the history of stock movement decisions',
+    userColumns: ['changed_by'],
+    usersWords: [
+      'keeps the name shown on it but is no longer linked to the user account of who made the change',
+      'keep the names shown on them but are no longer linked to the user accounts of who made the changes',
+    ],
+    belongsTo: {
+      column: 'decision_id', table: 'inventory_stock_decisions',
+      words: ['the decision it belongs to was not kept', 'the decisions they belong to were not kept'],
+    },
+  },
 };
 
 export interface BackupPayload {
@@ -152,9 +203,12 @@ export interface RestoreResult {
    * Tables the backup file does not contain whose rows were kept as they were
    * (KEPT_WHEN_NOT_IN_BACKUP), with how many rows, and how many of those no longer
    * name who saved them (users the backup does not hold). An empty table is not
-   * "kept": it is in `notInBackup`.
+   * "kept": it is in `notInBackup`. For a table whose rows belong to another's
+   * (KeptTable.belongsTo), `dropped` counts the rows removed because what they
+   * belong to is not there after the restore; `rows` is then what remains, 0 when
+   * none could be kept.
    */
-  keptAsTheyWere: { table: string; rows: number; usersCleared: number }[];
+  keptAsTheyWere: { table: string; rows: number; usersCleared: number; dropped?: number }[];
 }
 
 /**
@@ -183,6 +237,10 @@ export async function restoreFromPayload(
   }
   const restoredUsers = new Set((payload.data.users ?? []).map((u) => String(u.id)));
   const usersCleared: Record<string, number> = {};
+  const dropped: Record<string, number> = {};
+  // The ids a kept row may belong to (KeptTable.belongsTo), as the restore leaves each such table.
+  const parentTables = new Set(Object.values(KEPT_WHEN_NOT_IN_BACKUP).flatMap((k) => (k.belongsTo ? [k.belongsTo.table] : [])));
+  const idsAfter: Record<string, Set<string>> = {};
 
   // Clear in reverse dependency order.
   for (const table of [...BACKUP_TABLES].reverse()) {
@@ -193,13 +251,21 @@ export async function restoreFromPayload(
   const deferred: { table: string; id: unknown; column: string; value: unknown }[] = [];
 
   for (const table of BACKUP_TABLES) {
-    const userColumns = KEPT_WHEN_NOT_IN_BACKUP[table]?.userColumns ?? [];
-    const gone = (r: Record<string, unknown>, c: string) => r[c] != null && !restoredUsers.has(String(r[c]));
-    if (kept[table]) usersCleared[table] = kept[table]!.filter((r) => userColumns.some((c) => gone(r, c))).length;
-    const rows = kept[table]
+    let rows = payload.data[table] ?? [];
+    const rule = KEPT_WHEN_NOT_IN_BACKUP[table];
+    if (kept[table] && rule) {
+      const parent = rule.belongsTo;
+      const parentIds = parent ? idsAfter[parent.table] : undefined;
+      if (parent && !parentIds) throw new Error(`${parent.table} must come before ${table} in BACKUP_TABLES.`);
+      // A row whose item (or decision) the restore did not leave in place cannot be kept: it is removed.
+      const keep = parent ? kept[table]!.filter((r) => parentIds!.has(String(r[parent.column]))) : kept[table]!;
+      dropped[table] = kept[table]!.length - keep.length;
+      const gone = (r: Record<string, unknown>, c: string) => r[c] != null && !restoredUsers.has(String(r[c]));
+      usersCleared[table] = keep.filter((r) => rule.userColumns.some((c) => gone(r, c))).length;
       // A user the backup does not hold no longer exists: who saved such a row is left blank.
-      ? kept[table]!.map((r) => ({ ...r, ...Object.fromEntries(userColumns.map((c) => [c, gone(r, c) ? null : r[c]])) }))
-      : payload.data[table] ?? [];
+      rows = keep.map((r) => ({ ...r, ...Object.fromEntries(rule.userColumns.map((c) => [c, gone(r, c) ? null : r[c]])) }));
+    }
+    if (parentTables.has(table)) idsAfter[table] = new Set(rows.map((r) => String(r.id)));
     if (rows.length === 0) {
       restored[table] = 0;
       continue;
@@ -236,10 +302,15 @@ export async function restoreFromPayload(
     restored[table] = rows.length;
 
     // Re-align identity sequences so new inserts cannot collide with restored ids.
+    // Only ever forward, as for the MLN sequence below: a sequence value is not rolled
+    // back with a restore that fails part-way, and one moved back would then hand out
+    // ids that the rows still there already have.
     if (columns.includes('id')) {
       await tx.query(
         `SELECT setval(pg_get_serial_sequence('${table}', 'id'),
-                       GREATEST((SELECT COALESCE(MAX(id), 0) FROM ${table}), 1))`,
+                       GREATEST((SELECT COALESCE(MAX(id), 0) FROM ${table}),
+                                COALESCE(pg_sequence_last_value(pg_get_serial_sequence('${table}', 'id')::regclass), 0),
+                                1))`,
       );
     }
   }
@@ -270,20 +341,43 @@ export async function restoreFromPayload(
     restored,
     totalRows: Object.values(restored).reduce((a, b) => a + b, 0),
     notInBackup: BACKUP_TABLES.filter((t) => !inPayload(t) && !kept[t]),
-    keptAsTheyWere: BACKUP_TABLES.filter((t) => Boolean(kept[t]))
-      .map((t) => ({ table: t, rows: kept[t]!.length, usersCleared: usersCleared[t] ?? 0 })),
+    keptAsTheyWere: BACKUP_TABLES.filter((t) => Boolean(kept[t])).map((t) => ({
+      table: t, rows: restored[t] ?? 0, usersCleared: usersCleared[t] ?? 0,
+      ...(KEPT_WHEN_NOT_IN_BACKUP[t]?.belongsTo ? { dropped: dropped[t] ?? 0 } : {}),
+    })),
   };
 }
 
 /** The restore message's sentences about tables kept as they were (empty when there are none). */
 export function keptNote(kept: RestoreResult['keptAsTheyWere']): string {
-  return kept.map(({ table, rows, usersCleared }) => {
-    const label = KEPT_WHEN_NOT_IN_BACKUP[table]?.label ?? table;
+  return kept.map(({ table, rows, usersCleared, dropped = 0 }) => {
+    const rule = KEPT_WHEN_NOT_IN_BACKUP[table];
+    const said = ` This backup does not hold ${rule?.label ?? table} (it was taken before that was backed up)`;
+    const why = (n: number) => (rule?.belongsTo?.words ?? ['what it belongs to is gone', 'what they belong to is gone'])[n === 1 ? 0 : 1];
+    if (rows === 0) {
+      return `${said}, and ${dropped === 1 ? 'its 1 record could not be kept' : `none of its ${dropped} records could be kept`}: ${why(dropped)}.`;
+    }
     const keptWords = rows === 1 ? 'its 1 record was kept as it was' : `its ${rows} records were kept as they were`;
+    const users = rule?.usersWords ?? ['no longer names who saved it', 'no longer name who saved them'];
     const clearedWords = !usersCleared ? '.'
-      : `; ${usersCleared === 1 ? '1 of them no longer names who saved or last changed it' : `${usersCleared} of them no longer name who saved or last changed them`} (those users are not in this backup).`;
-    return ` This backup does not hold ${label} (it was taken before that was backed up), so ${keptWords}${clearedWords}`;
+      : `; ${usersCleared === 1 ? `1 of them ${users[0]}` : `${usersCleared} of them ${users[1]}`} (those users are not in this backup).`;
+    const droppedWords = !dropped ? ''
+      : ` ${dropped === 1 ? '1 other record was' : `${dropped} other records were`} removed: ${why(dropped)}.`;
+    return `${said}, so ${keptWords}${clearedWords}${droppedWords}`;
   }).join('');
+}
+
+/**
+ * Reads every backup table for a dump, from the live database, inside ONE snapshot
+ * (db/index.ts withSnapshot). Read table by table, a backup taken while people work
+ * could hold a GRN line whose GRN, or a decision whose item, was saved between two
+ * of the reads, and such a file fails to restore. On a PostgreSQL server the snapshot
+ * is REPEATABLE READ; PGlite runs one statement at a time anyway, and there the other
+ * requests wait for the whole read instead of slipping in between two tables. Never
+ * call it inside a transaction: on PGlite it would wait for that transaction forever.
+ */
+export function collectBackupSnapshot(): ReturnType<typeof collectBackupData> {
+  return withSnapshot((tx) => collectBackupData((sql) => txQuery(tx, sql)));
 }
 
 /** Reads every backup table for a dump. Shared so dump and restore stay in step. */

@@ -20,7 +20,7 @@ import { query, queryOne, withTransaction, txQuery } from '../../db/index.js';
 import { paths } from '../../config/env.js';
 import { logger } from '../../core/logger.js';
 import { audit, auditIn, SYSTEM_ACTOR, type AuditActor } from '../../core/audit.js';
-import { BACKUP_TABLES, collectBackupData, type BackupPayload } from '../../db/restore.js';
+import { BACKUP_TABLES, collectBackupSnapshot, type BackupPayload } from '../../db/restore.js';
 
 export type BackupKind = 'MANUAL' | 'SCHEDULED';
 
@@ -90,7 +90,8 @@ export async function createBackup(opts: {
     const schemaRow = await queryOne<{ version: string }>(
       'SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1',
     );
-    const { data, counts } = await collectBackupData((sql) => query(sql));
+    // Every table read in one snapshot: the file is of one moment even while people keep working.
+    const { data, counts } = await collectBackupSnapshot();
     const payload: BackupPayload = {
       meta: {
         product: 'ZOLEX Purchase-to-Store ERP',
