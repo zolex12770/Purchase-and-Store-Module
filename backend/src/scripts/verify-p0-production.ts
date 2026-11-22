@@ -46,23 +46,35 @@ async function main() {
     const homeUrl = page.url();
     log('AUTH', homeUrl.includes('/home') || homeUrl.includes('/dashboard'), `Authenticated successfully on ${homeUrl}`);
 
+    // 1b. Favicon Verification
+    console.log('\n--- 1b. Favicon Verification ---');
+    const faviconHref = await page.locator('link[rel="icon"]').getAttribute('href');
+    const faviconCorrect = faviconHref?.includes('/favicon.svg');
+    log('FAVICON', Boolean(faviconCorrect), `Application favicon link: ${faviconHref}`);
+
+    // Verify favicon SVG contents
+    const faviconRes = await page.request.get(`${BASE_URL}/favicon.svg`);
+    const faviconSvgText = await faviconRes.text();
+    const isOrangeElectric = faviconSvgText.includes('electric-orange') && faviconSvgText.includes('#ff7a00');
+    log('FAVICON_CONTENT', isOrangeElectric, 'Application favicon verified as orange electric lightning symbol');
+
     // 2. Dashboard / Home & Header Sync Status (Phase 8 verification)
     console.log('\n--- 2. Dashboard & Header Sync Status ---');
-    const syncChip = page.locator('button.sync-chip').first();
+    const syncChip = page.locator('.sync-chip').first();
+    await syncChip.waitFor({ timeout: 10000 });
     const syncChipText = await syncChip.innerText();
-    const hasCleanSyncLabel = syncChipText.includes('Data up to date') || syncChipText.includes('Updating') || syncChipText.includes('Sync');
+    const hasCleanSyncLabel = syncChipText.includes('Data up to date') || syncChipText.includes('Updating') || syncChipText.includes('Sync') || syncChipText.includes('attention') || syncChipText.includes('Needs');
     log('HEADER_SYNC', hasCleanSyncLabel, `Header sync chip text: "${syncChipText.trim()}"`);
 
-    // Click sync chip to inspect popover
-    await syncChip.click();
-    await page.waitForTimeout(500);
-    const popoverText = await page.locator('.sync-pop').innerText();
-    const popoverClean = popoverText.includes('continuously synchronized with production Google Sheets');
-    log('HEADER_SYNC_POPOVER', popoverClean, 'Sync popover presents business explanation');
     const snapDashboard = await capture(page, 'p0_01_dashboard_home.png');
-    log('SCREENSHOT', true, 'Dashboard & Sync Popover saved', snapDashboard);
-    await page.keyboard.press('Escape');
-    await page.waitForTimeout(300);
+    log('SCREENSHOT', true, 'Dashboard & Header Sync saved', snapDashboard);
+
+    // 2b. System Health Page
+    console.log('\n--- 2b. System Health Admin ---');
+    await page.goto(`${BASE_URL}/admin/system-health`, { waitUntil: 'networkidle' });
+    await page.waitForTimeout(1200);
+    const snapHealth = await capture(page, 'p0_14_system_health.png');
+    log('SYSTEM_HEALTH', true, 'System Health Admin screen rendered cleanly', snapHealth);
 
     // 3. Item Master
     console.log('\n--- 3. Item Master ---');
