@@ -7,20 +7,27 @@
  * because the store's receipts were imported before their POs existed. The owner asked
  * to tell genuinely pending orders apart from those whose receipts are not yet reliably
  * linked; these components only show that evidence, they never link anything.
+ *
+ * An administrator (sync.admin or system.admin) sees the sheet rows, the sync run and
+ * the repair named; every other PO user reads the same facts in business words
+ * (lib/receiptEvidence.ts EvidenceAudience).
  */
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Link2Off, FileSpreadsheet } from 'lucide-react';
 import { Badge, Banner, Tooltip } from './ui';
 import { FilterTiles } from './KpiCard';
+import { useIsDataAdmin } from './health/useDataStatus';
 import { count, formatDate, formatDateTime, money, qty } from '../lib/format';
 import {
-  RECEIPT_EVIDENCE_OPTIONS, NEXT_ACTION_POSTED_IN_ERP, NEXT_ACTION_SHEET_ONLY,
-  awaitingBadgeTip, awaitingBannerCopy, closedOrderWords, evidenceAsOf, isPendingOrder, sheetReceiptNeedsPosting,
-  type ReceiptEvidence, type ReceiptEvidenceSummary, type StoreReceiptAwaitingLink, type StoreSheetReceipt,
+  awaitingBadgeTip, awaitingBannerCopy, closedOrderWords, evidenceAsOf, isPendingOrder, nextActionPostedInErp,
+  nextActionSheetOnly, receiptEvidenceOptions, sheetReceiptNeedsPosting,
+  type EvidenceAudience, type ReceiptEvidence, type ReceiptEvidenceSummary, type StoreReceiptAwaitingLink, type StoreSheetReceipt,
 } from '../lib/receiptEvidence';
 
 const plural = (n: number, one: string, many: string) => `${count(n)} ${n === 1 ? one : many}`;
+
+const useAudience = (): EvidenceAudience => (useIsDataAdmin() ? 'admin' : 'business');
 
 /** A badge with its explanation in a tooltip; focusable, so keyboard users get it too. */
 function EvidenceBadge({ label, tip, icon }: { label: string; tip: string; icon: ReactNode }) {
@@ -35,6 +42,7 @@ function EvidenceBadge({ label, tip, icon }: { label: string; tip: string; icon:
 
 /** The evidence badges of one PO: receipt lines awaiting link, and lines on the store sheet only. */
 export function ReceiptEvidenceBadges({ awaiting, sheet, status }: { awaiting: number; sheet: number; status: string }) {
+  const audience = useAudience();
   if (!(awaiting > 0) && !(sheet > 0)) return null;
   return (
     <span className="evidence-badges">
@@ -42,17 +50,24 @@ export function ReceiptEvidenceBadges({ awaiting, sheet, status }: { awaiting: n
         <EvidenceBadge
           label="Receipt awaiting link"
           icon={<Link2Off size={12} strokeWidth={2.25} />}
-          tip={awaitingBadgeTip(status, awaiting)}
+          tip={awaitingBadgeTip(status, awaiting, audience)}
         />
       )}
-      {sheet > 0 && (
+      {sheet > 0 && (audience === 'admin' ? (
         <EvidenceBadge
           label="Receipt on store sheet only"
           icon={<FileSpreadsheet size={12} strokeWidth={2.25} />}
           tip={`The store's GRN sheet records ${plural(sheet, 'receipt line', 'receipt lines')} for this PO `
             + 'that no GRN in the ERP holds. Open the PO to see them.'}
         />
-      )}
+      ) : (
+        <EvidenceBadge
+          label="Received in store register only"
+          icon={<FileSpreadsheet size={12} strokeWidth={2.25} />}
+          tip={`The store register records ${plural(sheet, 'receipt line', 'receipt lines')} for this PO `
+            + `that ${sheet === 1 ? 'has' : 'have'} not yet been entered in the ERP. Open the PO to see them.`}
+        />
+      ))}
     </span>
   );
 }
@@ -71,16 +86,18 @@ export function ReceiptEvidenceTiles({
   value: ReceiptEvidence | null;
   onChange: (value: ReceiptEvidence | null) => void;
 }) {
+  const audience = useAudience();
+  const options = receiptEvidenceOptions(audience);
   const part = (v: ReceiptEvidence) => (!summary ? null
     : v === 'awaiting_link' ? summary.awaitingLink : v === 'sheet_only' ? summary.sheetOnly : summary.noneRecorded);
-  const asOf = evidenceAsOf(summary);
+  const asOf = evidenceAsOf(summary, audience);
   return (
     <div className="evidence-tiles">
       <FilterTiles
         ariaLabel="Receipt evidence"
         value={value}
         onChange={(v) => onChange(v as ReceiptEvidence | null)}
-        options={RECEIPT_EVIDENCE_OPTIONS.map((o) => {
+        options={options.map((o) => {
           const p = part(o.value);
           return {
             value: o.value,
@@ -94,7 +111,7 @@ export function ReceiptEvidenceTiles({
         })}
       />
       <p className="evidence-note">
-        {RECEIPT_EVIDENCE_OPTIONS.map((o) => <span key={o.value}><strong>{o.label}:</strong> {o.hint} </span>)}
+        {options.map((o) => <span key={o.value}><strong>{o.label}:</strong> {o.hint} </span>)}
         {asOf.length > 0 && <span>Counted from {asOf.join(', and ')}.</span>}
       </p>
     </div>
@@ -113,10 +130,13 @@ export function StoreReceiptBanners({
   /** "Receive material" for a user who may post a GRN against this PO. */
   receiveAction?: ReactNode;
 }) {
+  const audience = useAudience();
+  const admin = audience === 'admin';
   const pending = isPendingOrder(poStatus);
-  const awaitingCopy = awaitingBannerCopy(poStatus, awaiting.length);
+  const awaitingCopy = awaitingBannerCopy(poStatus, awaiting.length, audience);
   // Posting again what the ERP has already received would receive it twice.
   const offerReceive = pending && sheetReceiptNeedsPosting(sheet) ? receiveAction : undefined;
+  const one = (n: number, single: string, many: string) => (n === 1 ? single : many);
   return (
     <>
       {awaiting.length > 0 && (
@@ -150,9 +170,13 @@ export function StoreReceiptBanners({
       {sheet.length > 0 && (
         <Banner tone="attention" action={offerReceive}>
           <div className="banner-title">
-            {sheet.length === 1
-              ? "A receipt on the store's GRN sheet names this purchase order, but no GRN in the ERP holds it"
-              : `${count(sheet.length)} receipts on the store's GRN sheet name this purchase order, but no GRN in the ERP holds them`}
+            {admin
+              ? one(sheet.length,
+                "A receipt on the store's GRN sheet names this purchase order, but no GRN in the ERP holds it",
+                `${count(sheet.length)} receipts on the store's GRN sheet name this purchase order, but no GRN in the ERP holds them`)
+              : one(sheet.length,
+                'A receipt in the store register names this purchase order, but it has not yet been entered in the ERP',
+                `${count(sheet.length)} receipts in the store register name this purchase order, but they have not yet been entered in the ERP`)}
           </div>
           {!pending && (
             <div className="banner-text">
@@ -164,8 +188,8 @@ export function StoreReceiptBanners({
             <table className="table table-compact">
               <thead>
                 <tr>
-                  <th>GRN No (sheet)</th><th>Item</th><th className="right">Qty</th><th className="right">Received in ERP (PO line)</th>
-                  <th className="right">Sheet row</th><th>First reported by the sheet sync</th>
+                  <th>{admin ? 'GRN No (sheet)' : 'GRN No (store register)'}</th><th>Item</th><th className="right">Qty</th><th className="right">Received in ERP (PO line)</th>
+                  {admin ? <><th className="right">Sheet row</th><th>First reported by the sheet sync</th></> : <th>Noticed on</th>}
                 </tr>
               </thead>
               <tbody>
@@ -182,32 +206,48 @@ export function StoreReceiptBanners({
                         </div>
                       )}
                     </td>
-                    <td className="right num">{r.sheetRow ?? '—'}</td>
+                    {admin && <td className="right num">{r.sheetRow ?? '—'}</td>}
                     <td>{formatDateTime(r.reportedAt)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <div className="banner-next"><strong>Next:</strong> {NEXT_ACTION_SHEET_ONLY}</div>
+          <div className="banner-next"><strong>Next:</strong> {nextActionSheetOnly(audience)}</div>
         </Banner>
       )}
       {postedInErp.length > 0 && (
         <Banner tone="info" block>
           <div className="banner-title">
-            {postedInErp.length === 1
-              ? "A receipt on the store's GRN sheet was posted in the ERP under another number"
-              : `${count(postedInErp.length)} receipts on the store's GRN sheet were posted in the ERP under another number`}
+            {admin
+              ? one(postedInErp.length,
+                "A receipt on the store's GRN sheet was posted in the ERP under another number",
+                `${count(postedInErp.length)} receipts on the store's GRN sheet were posted in the ERP under another number`)
+              : one(postedInErp.length,
+                'A receipt in the store register was posted in the ERP under another number',
+                `${count(postedInErp.length)} receipts in the store register were posted in the ERP under another number`)}
           </div>
           <div className="banner-text">
-            An ERP receipt posted after the sheet sync reported {postedInErp.length === 1 ? 'it covers it' : 'them covers them'}, so this order counts
-            {postedInErp.length === 1 ? ' it' : ' them'} as received; the sync still reports {postedInErp.length === 1 ? 'it' : 'them'} because it looks
-            for the sheet's GRN number.
+            {admin ? (
+              <>
+                An ERP receipt posted after the sheet sync reported {postedInErp.length === 1 ? 'it covers it' : 'them covers them'}, so this order counts
+                {postedInErp.length === 1 ? ' it' : ' them'} as received; the sync still reports {postedInErp.length === 1 ? 'it' : 'them'} because it looks
+                for the sheet's GRN number.
+              </>
+            ) : (
+              <>
+                An ERP receipt covers {one(postedInErp.length, 'it', 'them')}, so this order counts {one(postedInErp.length, 'it', 'them')} as received.
+                {' '}{one(postedInErp.length, 'It is', 'They are')} still listed because the store register shows a different GRN number.
+              </>
+            )}
           </div>
           <div className="banner-table">
             <table className="table table-compact">
               <thead>
-                <tr><th>GRN No (sheet)</th><th>Item</th><th className="right">Qty</th><th>Posted in the ERP as</th><th className="right">Sheet row</th></tr>
+                <tr>
+                  <th>{admin ? 'GRN No (sheet)' : 'GRN No (store register)'}</th><th>Item</th><th className="right">Qty</th><th>Posted in the ERP as</th>
+                  {admin && <th className="right">Sheet row</th>}
+                </tr>
               </thead>
               <tbody>
                 {postedInErp.map((r) => (
@@ -216,13 +256,13 @@ export function StoreReceiptBanners({
                     <td className="cell-code">{r.itemCode}</td>
                     <td className="right num">{qty(r.grnQty)}</td>
                     <td className="cell-code">{r.postedAs}</td>
-                    <td className="right num">{r.sheetRow ?? '—'}</td>
+                    {admin && <td className="right num">{r.sheetRow ?? '—'}</td>}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
-          <div className="banner-next"><strong>Next:</strong> {NEXT_ACTION_POSTED_IN_ERP}</div>
+          <div className="banner-next"><strong>Next:</strong> {nextActionPostedInErp(audience)}</div>
         </Banner>
       )}
     </>

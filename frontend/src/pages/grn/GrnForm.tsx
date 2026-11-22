@@ -1434,7 +1434,7 @@ function GrnFormView() {
                   grnTypeManualRef.current = true;
                   setGrnTypeId(v === null ? null : Number(v));
                 }}
-                options={grnTypeChoices} placeholder="Select GRN type…" emptyText="No GRN types found. Ask the administrator to run the Google Sheets sync."
+                options={grnTypeChoices} placeholder="Select GRN type…" emptyText="No GRN types found. Ask your administrator to set up the GRN types."
               />
             </Field>
 

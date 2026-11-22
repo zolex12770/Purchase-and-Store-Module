@@ -13,6 +13,14 @@ import { formatDateTime, count } from './format';
 
 export type ReceiptEvidence = 'awaiting_link' | 'sheet_only' | 'none_recorded';
 
+/**
+ * Who reads the evidence. An administrator (sync.admin or system.admin) gets the sheet,
+ * sync and repair detail they act on; everyone else the same facts in business words:
+ * the store's GRN sheet is "the store register", and the repair and sync steps are the
+ * administrator's, who sees them on System Health.
+ */
+export type EvidenceAudience = 'admin' | 'business';
+
 /** The filter's options, in the backend's order of precedence, in the list's words. */
 export const RECEIPT_EVIDENCE_OPTIONS: Array<{ value: ReceiptEvidence; label: string; hint: string }> = [
   {
@@ -31,6 +39,28 @@ export const RECEIPT_EVIDENCE_OPTIONS: Array<{ value: ReceiptEvidence; label: st
     hint: 'Nothing the store recorded names the PO: it is genuinely pending.',
   },
 ];
+
+/** The same options for a user who is not an administrator. */
+export const RECEIPT_EVIDENCE_OPTIONS_BUSINESS: typeof RECEIPT_EVIDENCE_OPTIONS = [
+  {
+    value: 'awaiting_link',
+    label: 'Store receipt awaiting link',
+    hint: 'A receipt the store recorded names the PO but is not linked to it, so the PO does not count it yet.',
+  },
+  {
+    value: 'sheet_only',
+    label: 'Received in store register only',
+    hint: 'Received in the store register; not yet entered in the ERP.',
+  },
+  {
+    value: 'none_recorded',
+    label: 'No receipt recorded',
+    hint: 'Nothing the store recorded names the PO: it is genuinely pending.',
+  },
+];
+
+export const receiptEvidenceOptions = (audience: EvidenceAudience) =>
+  (audience === 'admin' ? RECEIPT_EVIDENCE_OPTIONS : RECEIPT_EVIDENCE_OPTIONS_BUSINESS);
 
 export const isReceiptEvidence = (v: unknown): v is ReceiptEvidence =>
   RECEIPT_EVIDENCE_OPTIONS.some((o) => o.value === v);
@@ -135,30 +165,50 @@ export const NEXT_ACTION_SHEET_ONLY = 'The store has recorded this receipt on th
 export const NEXT_ACTION_POSTED_IN_ERP = 'Nothing is left to receive for these lines. Resolve their sync issues in Admin > Google Sheets sync '
   + '(Conflicts & errors), or correct the GRN number on the sheet to the ERP\'s, so the sync stops reporting them.';
 
+/** The same next actions for a user who is not an administrator: the repair and sync steps are the administrator's. */
+export const NEXT_ACTION_AWAITING_LINK_BUSINESS = 'Purchase confirms which PO line each receipt belongs to (or corrects the store register or the PO register); '
+  + 'your administrator then links the receipts.';
+export const NEXT_ACTION_AWAITING_CLOSED_BUSINESS = 'Purchase checks which order each receipt belongs to and corrects the store register or the PO register. '
+  + 'This order expects no more goods, so these receipts will not be linked to it.';
+export const NEXT_ACTION_SHEET_ONLY_BUSINESS = 'The store has recorded this receipt in the store register but not in the ERP. '
+  + 'Post it through Goods Receipt (GRN) in the ERP; it is not created automatically. '
+  + 'If it is already posted under another GRN number, there is nothing more to do: your administrator has been notified through System Health.';
+export const NEXT_ACTION_POSTED_IN_ERP_BUSINESS = 'Nothing is left to receive for these lines. Your administrator has been notified through System Health.';
+
+export const nextActionSheetOnly = (audience: EvidenceAudience) =>
+  (audience === 'admin' ? NEXT_ACTION_SHEET_ONLY : NEXT_ACTION_SHEET_ONLY_BUSINESS);
+export const nextActionPostedInErp = (audience: EvidenceAudience) =>
+  (audience === 'admin' ? NEXT_ACTION_POSTED_IN_ERP : NEXT_ACTION_POSTED_IN_ERP_BUSINESS);
+
 /** The PO screen's words for its store receipts awaiting link, by the order's status. */
-export function awaitingBannerCopy(status: string, n: number): { title: string; text: string; next: string } {
+export function awaitingBannerCopy(status: string, n: number, audience: EvidenceAudience = 'admin'): { title: string; text: string; next: string } {
   const receipts = n === 1 ? 'A store receipt names' : `${count(n)} store receipts name`;
   if (isPendingOrder(status)) {
     return {
       title: `${receipts} this purchase order but ${n === 1 ? 'is' : 'are'} not linked to it yet`,
       text: 'The goods may already have come: until a receipt is linked, this order counts its quantity as still to be received.',
-      next: NEXT_ACTION_AWAITING_LINK,
+      next: audience === 'admin' ? NEXT_ACTION_AWAITING_LINK : NEXT_ACTION_AWAITING_LINK_BUSINESS,
     };
   }
+  const heldBack = audience === 'admin'
+    ? `Link store GRNs held ${n === 1 ? 'it' : 'them'} back.`
+    : `${n === 1 ? 'It is' : 'They are'} not linked to it.`;
   return {
     title: `${receipts} this purchase order, which is ${closedOrderWords(status)}`,
-    text: `Link store GRNs held ${n === 1 ? 'it' : 'them'} back. The order expects no more goods, so nothing on it is counted as still to come; `
+    text: `${heldBack} The order expects no more goods, so nothing on it is counted as still to come; `
       + `${n === 1 ? 'the receipt is' : 'the receipts are'} listed so purchase can see which order ${n === 1 ? 'it belongs' : 'they belong'} to.`,
-    next: NEXT_ACTION_AWAITING_CLOSED,
+    next: audience === 'admin' ? NEXT_ACTION_AWAITING_CLOSED : NEXT_ACTION_AWAITING_CLOSED_BUSINESS,
   };
 }
 
 /** The tooltip of a list row's "Receipt awaiting link" badge, by the order's status. */
-export function awaitingBadgeTip(status: string, n: number): string {
+export function awaitingBadgeTip(status: string, n: number, audience: EvidenceAudience = 'admin'): string {
   const lines = n === 1 ? '1 store receipt line names' : `${count(n)} store receipt lines name`;
-  return isPendingOrder(status)
-    ? `${lines} this PO but ${n === 1 ? 'is' : 'are'} not linked to it yet, so its goods may have come. Open the PO to see why.`
-    : `${lines} this PO, held back by Link store GRNs; the order is ${closedOrderWords(status)}, so nothing on it is counted as still to come.`;
+  if (isPendingOrder(status)) {
+    return `${lines} this PO but ${n === 1 ? 'is' : 'are'} not linked to it yet, so its goods may have come. Open the PO to see why.`;
+  }
+  const heldBack = audience === 'admin' ? 'held back by Link store GRNs' : 'not linked to it';
+  return `${lines} this PO, ${heldBack}; the order is ${closedOrderWords(status)}, so nothing on it is counted as still to come.`;
 }
 
 /**
@@ -169,11 +219,21 @@ export function awaitingBadgeTip(status: string, n: number): string {
 export const sheetReceiptNeedsPosting = (lines: StoreSheetReceipt[]) => lines.some((l) => !l.erpReceiptCoversIt);
 
 /** "as of" wording of the Pending PO list's receipt evidence tiles. */
-export function evidenceAsOf(summary: ReceiptEvidenceSummary | undefined): string[] {
+export function evidenceAsOf(summary: ReceiptEvidenceSummary | undefined, audience: EvidenceAudience = 'admin'): string[] {
   if (!summary) return [];
   const parts: string[] = [];
-  if (summary.asOf) parts.push(`receipts awaiting link as the last Link store GRNs run recorded them (${formatDateTime(summary.asOf)})`);
   const s = summary.sheetOnly;
+  if (audience === 'business') {
+    if (summary.asOf) parts.push(`receipts awaiting link as last checked (${formatDateTime(summary.asOf)})`);
+    if (s.jobId) {
+      parts.push(`the store register as last read (${formatDateTime(s.asOf)})`
+        + (s.laterRuns > 0 ? '; it has not been read in full since, so receipts posted since may still be listed' : ''));
+    } else if (s.laterRuns > 0) {
+      parts.push('the store register has not been read in full yet, so no receipt is counted as in the store register only');
+    }
+    return parts;
+  }
+  if (summary.asOf) parts.push(`receipts awaiting link as the last Link store GRNs run recorded them (${formatDateTime(summary.asOf)})`);
   if (s.jobId) {
     parts.push(`the store's GRN sheet as sheet sync #${s.jobId} last read it through (${formatDateTime(s.asOf)})`
       + (s.laterRuns > 0 ? `; ${count(s.laterRuns)} later sync run${s.laterRuns === 1 ? '' : 's'} did not read it, so receipts posted since may still be listed` : ''));

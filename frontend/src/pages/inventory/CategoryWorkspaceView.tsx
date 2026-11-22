@@ -18,6 +18,8 @@ import { qty, formatDate, formatDateTime, count, money, moneyCompact, toShortUom
 import { describeSync, type SyncResult } from '../../lib/describeSync';
 import { rowById, rateAfterItemChoice } from '../../lib/inventoryForms';
 import { useSubmitOnce } from '../../lib/submission';
+import { StockAsOf } from '../../components/health/DataStatusBadge';
+import { useIsDataAdmin } from '../../components/health/useDataStatus';
 
 export type InventoryCategoryKey = 'RM' | 'FG' | 'WIP' | 'TRADING' | 'GENERAL';
 
@@ -195,6 +197,7 @@ function CategoryItemSelect({ category, value, onChange, invalid }: {
 }) {
   const [term, setTerm] = useState('');
   const settled = useDebounced(term.trim(), 250);
+  const dataAdmin = useIsDataAdmin();
   // Read afresh each time the form opens (gcTime 0: no rows kept from an earlier form), and under the
   // workspace list's key, so a movement, reversal or sync refreshes it: the option's stock is what an
   // issue is checked against, and a cached one went stale after the first receipt.
@@ -225,7 +228,9 @@ function CategoryItemSelect({ category, value, onChange, invalid }: {
       invalid={invalid}
       emptyText={
         sheetOnly > 0
-          ? `${sheetOnly} match${sheetOnly === 1 ? '' : 'es'} only in the Google Sheet: record ${sheetOnly === 1 ? 'its' : 'their'} movements in the sheet.`
+          ? (dataAdmin
+            ? `${sheetOnly} match${sheetOnly === 1 ? '' : 'es'} only in the Google Sheet: record ${sheetOnly === 1 ? 'its' : 'their'} movements in the sheet.`
+            : `${sheetOnly} match${sheetOnly === 1 ? '' : 'es'} only in the store register: record ${sheetOnly === 1 ? 'its' : 'their'} movements in the store register.`)
           : term.trim() ? `No ${category} item matches. Check the item code or name.` : `Type the ${category} item code or name.`
       }
       onChange={(v) => {
@@ -308,6 +313,10 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
   const qc = useQueryClient();
   const toast = useToast();
   const { can } = useAuth();
+  // The sheet-sync details (sync button and status, sheet checks and row numbers, rows
+  // not counted) are for the administrator; everyone else sees when the stock was last
+  // brought up to date, and the same figures, lists and actions.
+  const dataAdmin = useIsDataAdmin();
   const config = CATEGORY_CONFIG[category];
 
   // Active Sub-Tab (Defaults to first sub-tab, which is always live stock)
@@ -657,12 +666,12 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
           );
         },
       },
-      {
+      ...(dataAdmin ? [{
         key: 'origin',
         header: 'Sheet check',
-        align: 'center',
+        align: 'center' as const,
         width: '130px',
-        render: (r) => {
+        render: (r: CategoryItemRow) => {
           // Opening + inward − outward + adjustments, from the sheet's own rows, against its live stock.
           // A matching row can still carry a note: above all that its figure is not in the Purchase
           // stock because this sheet counts another unit (it showed a plain 'Matches sheet' before).
@@ -684,7 +693,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
           if (r.recon_status === 'ERP_ONLY' || !r.source_spreadsheet_id) return <Badge tone="neutral" plain>ERP only</Badge>;
           return <Badge tone="neutral" plain>Not checked yet</Badge>;
         },
-      },
+      }] : []),
       {
         key: 'status',
         header: 'Status',
@@ -708,9 +717,13 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
           const itemId = r.item_id;
           // A code only the Google Sheet knows (not in the Purchase item master) is moved in the sheet.
           if (itemId === null) {
-            return (
+            return dataAdmin ? (
               <span className="cell-muted" style={{ fontSize: '11px' }} title="This item is not in the Purchase item master. Record its movements in the Google Sheet.">
                 Use the sheet
+              </span>
+            ) : (
+              <span className="cell-muted" style={{ fontSize: '11px' }} title="This item is not in the Purchase item master. Record its movements in the store register.">
+                Use the store register
               </span>
             );
           }
@@ -775,7 +788,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
     );
 
     return cols;
-  }, [category, can, onOpenAdjustment]);
+  }, [category, can, onOpenAdjustment, dataAdmin]);
 
   // Transaction Columns (Inward / Outward tabs)
   const txnColumns = useMemo<Column<CategoryTxnRow>[]>(() => {
@@ -830,9 +843,10 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
             <Badge tone={r.direction === 'IN' ? 'success' : 'neutral'} plain>
               {r.txn_type.replace(/_/g, ' ')}
             </Badge>
-            <span style={{ marginLeft: 6 }} title={r.origin === 'SHEET' && r.source_row_index ? `Google Sheet row ${r.source_row_index}` : undefined}>
+            <span style={{ marginLeft: 6 }} title={dataAdmin && r.origin === 'SHEET' && r.source_row_index ? `Google Sheet row ${r.source_row_index}` : undefined}>
               <Badge tone={r.origin === 'SHEET' ? 'info' : 'warning'} plain>
-                {r.origin === 'SHEET' ? `Sheet${r.source_row_index ? ` row ${r.source_row_index}` : ''}` : 'Entered in ERP'}
+                {r.origin !== 'SHEET' ? 'Entered in ERP'
+                  : dataAdmin ? `Sheet${r.source_row_index ? ` row ${r.source_row_index}` : ''}` : 'Store register'}
               </Badge>
             </span>
             {r.department && (
@@ -918,7 +932,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         ),
     });
     return cols;
-  }, [currentSubTabDef.type, can]);
+  }, [currentSubTabDef.type, can, dataAdmin]);
 
   const stats = summaryData?.stats;
   const lastSync = summaryData?.lastSync;
@@ -934,13 +948,13 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
               <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--text)' }}>
                 {config.title}
               </span>
-              {lastSync && (
+              {dataAdmin ? lastSync && (
                 <span style={{ fontSize: '11px', color: 'var(--text-faint)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                   <Database size={12} /> Last synced: {formatDateTime(lastSync.created_at)}
                   {lastSync.status !== 'SUCCESS' && ` — ${lastSync.status === 'PARTIAL' ? 'partly applied' : 'failed'}`}
                   {lastSync.sync_duration_ms > 0 && ` (${(lastSync.sync_duration_ms / 1000).toFixed(1)}s)`}
                 </span>
-              )}
+              ) : <StockAsOf style={{ fontSize: '11px' }} />}
             </div>
 
             <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
@@ -960,16 +974,18 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
 
               {can('inventory.adjust') && (
                 <>
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    icon={<RefreshCw size={13} className={syncMutation.isPending ? 'spin' : ''} />}
-                    loading={syncMutation.isPending}
-                    onClick={() => syncMutation.mutate()}
-                    title={`Fetch and reconcile live data from Google Sheet "${currentSubTabDef.sheetTabName}"`}
-                  >
-                    Sync with Sheet
-                  </Button>
+                  {dataAdmin && (
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon={<RefreshCw size={13} className={syncMutation.isPending ? 'spin' : ''} />}
+                      loading={syncMutation.isPending}
+                      onClick={() => syncMutation.mutate()}
+                      title={`Fetch and reconcile live data from Google Sheet "${currentSubTabDef.sheetTabName}"`}
+                    >
+                      Sync with Sheet
+                    </Button>
+                  )}
 
                   {currentSubTabDef.type === 'stock' && (
                     <Button
@@ -1021,7 +1037,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         <StatTile
           label="Total Items"
           value={count(stats?.totalItems ?? itemsData?.meta?.total ?? 0)}
-          sub={`${count(stats?.sheetItemsCount ?? 0)} in the sheet • ${count(stats?.unsyncedItemsCount ?? 0)} ERP only`}
+          sub={`${count(stats?.sheetItemsCount ?? 0)} ${dataAdmin ? 'in the sheet' : 'in the store register'} • ${count(stats?.unsyncedItemsCount ?? 0)} ERP only`}
           tone="default"
           onClick={() => {
             setStockStatus('ALL');
@@ -1034,21 +1050,23 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
           }}
         />
 
-        <StatTile
-          label="Matches Google Sheet"
-          value={`${count(stats?.reconMatchedCount ?? 0)} / ${count(stats?.sheetItemsCount ?? 0)}`}
-          sub={stats?.reconMismatchCount
-            ? `${count(stats.reconMismatchCount)} item(s) to check — click`
-            : 'Opening + in − out + adjustments = sheet'}
-          tone={stats?.reconMismatchCount ? 'warning' : 'success'}
-          onClick={() => {
-            setStockRecon(stats?.reconMismatchCount ? 'MISMATCH' : 'MATCHED');
-            setStockStatus('ALL');
-            setStockSource('ALL');
-            setStockPage(1);
-            setActiveSubTab(config.subTabs[0].key);
-          }}
-        />
+        {dataAdmin && (
+          <StatTile
+            label="Matches Google Sheet"
+            value={`${count(stats?.reconMatchedCount ?? 0)} / ${count(stats?.sheetItemsCount ?? 0)}`}
+            sub={stats?.reconMismatchCount
+              ? `${count(stats.reconMismatchCount)} item(s) to check — click`
+              : 'Opening + in − out + adjustments = sheet'}
+            tone={stats?.reconMismatchCount ? 'warning' : 'success'}
+            onClick={() => {
+              setStockRecon(stats?.reconMismatchCount ? 'MISMATCH' : 'MATCHED');
+              setStockStatus('ALL');
+              setStockSource('ALL');
+              setStockPage(1);
+              setActiveSubTab(config.subTabs[0].key);
+            }}
+          />
+        )}
 
         <StatTile
           label={category === 'RM' || category === 'FG' || category === 'WIP' ? 'Live Weight' : 'Live Stock'}
@@ -1120,7 +1138,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         <StatTile
           label="Inward Entries"
           value={count(stats?.inwardTxnCount ?? 0)}
-          sub={`${count(stats?.sheetInwardTxnCount ?? 0)} from sheet • ${count(stats?.erpInwardTxnCount ?? 0)} entered in ERP`}
+          sub={`${count(stats?.sheetInwardTxnCount ?? 0)} ${dataAdmin ? 'from sheet' : 'from the store register'} • ${count(stats?.erpInwardTxnCount ?? 0)} entered in ERP`}
           tone="success"
           onClick={() => {
             const inTab = config.subTabs.find((t) => t.type === 'inward');
@@ -1131,7 +1149,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         <StatTile
           label="Outward Entries"
           value={count(stats?.outwardTxnCount ?? 0)}
-          sub={`${count(stats?.sheetOutwardTxnCount ?? 0)} from sheet • ${count(stats?.erpOutwardTxnCount ?? 0)} entered in ERP`}
+          sub={`${count(stats?.sheetOutwardTxnCount ?? 0)} ${dataAdmin ? 'from sheet' : 'from the store register'} • ${count(stats?.erpOutwardTxnCount ?? 0)} entered in ERP`}
           tone="warning"
           onClick={() => {
             const outTab = config.subTabs.find((t) => t.type === 'outward');
@@ -1139,16 +1157,18 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
           }}
         />
 
-        <StatTile
-          label="Rows Not Counted"
-          value={count(stats?.quarantinedCount ?? 0)}
-          sub={stats?.quarantinedCount ? 'Sheet rows to fix — click to see why' : 'Every sheet row is counted'}
-          tone={stats?.quarantinedCount ? 'danger' : 'default'}
-          onClick={() => {
-            setQuarantineReason('');
-            setIsQuarantineModalOpen(true);
-          }}
-        />
+        {dataAdmin && (
+          <StatTile
+            label="Rows Not Counted"
+            value={count(stats?.quarantinedCount ?? 0)}
+            sub={stats?.quarantinedCount ? 'Sheet rows to fix — click to see why' : 'Every sheet row is counted'}
+            tone={stats?.quarantinedCount ? 'danger' : 'default'}
+            onClick={() => {
+              setQuarantineReason('');
+              setIsQuarantineModalOpen(true);
+            }}
+          />
+        )}
       </div>
 
       {/* ── 3. Source-Sheet Sub-Tabs (Clean Spreadsheet Style) ──────────── */}
@@ -1240,7 +1260,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                   }}
                 >
                   <option value="ALL">All Sources</option>
-                  <option value="LIVE_SHEET">Google Sheet Synced</option>
+                  {dataAdmin && <option value="LIVE_SHEET">Google Sheet Synced</option>}
                   <option value="ERP_ONLY">ERP Catalog Only</option>
                 </Select>
               </div>
@@ -1264,21 +1284,24 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                 </div>
               )}
 
-              <div style={{ width: '170px' }}>
-                <Select
-                  value={stockRecon}
-                  onChange={(e) => {
-                    setStockRecon(e.target.value as '' | ReconStatus);
-                    setStockPage(1);
-                  }}
-                >
-                  <option value="">Any sheet check</option>
-                  <option value="MATCHED">Matches the sheet</option>
-                  <option value="MISMATCH">Differs from the sheet</option>
-                  <option value="NOT_IN_SHEET">No longer in the sheet</option>
-                  <option value="ERP_ONLY">ERP only</option>
-                </Select>
-              </div>
+              {/* The Sheet check column's own filter: with the column, for the administrator. */}
+              {dataAdmin && (
+                <div style={{ width: '170px' }}>
+                  <Select
+                    value={stockRecon}
+                    onChange={(e) => {
+                      setStockRecon(e.target.value as '' | ReconStatus);
+                      setStockPage(1);
+                    }}
+                  >
+                    <option value="">Any sheet check</option>
+                    <option value="MATCHED">Matches the sheet</option>
+                    <option value="MISMATCH">Differs from the sheet</option>
+                    <option value="NOT_IN_SHEET">No longer in the sheet</option>
+                    <option value="ERP_ONLY">ERP only</option>
+                  </Select>
+                </div>
+              )}
 
               {(stockSearch || stockStatus !== 'ALL' || stockSource !== 'ALL' || stockMainGroup || stockRecon) && (
                 <Button
@@ -1565,8 +1588,17 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                 color: 'var(--text-muted)',
               }}
             >
-              The Google Sheet is the stock record. Write this movement in the sheet too — at the next sync the
-              ERP stock follows the sheet again, and anything not in the sheet is shown under “Entered in ERP”.
+              {dataAdmin ? (
+                <>
+                  The Google Sheet is the stock record. Write this movement in the sheet too — at the next sync the
+                  ERP stock follows the sheet again, and anything not in the sheet is shown under “Entered in ERP”.
+                </>
+              ) : (
+                <>
+                  The store register is the stock record. Write this movement in the store register too — at the next
+                  update the ERP stock follows the register again, and anything not in the register is shown under “Entered in ERP”.
+                </>
+              )}
             </div>
 
             <div className="row" style={{ justifyContent: 'flex-end', gap: 'var(--sp-2)', marginTop: 'var(--sp-2)' }}>
@@ -1585,8 +1617,8 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         </Modal>
       )}
 
-      {/* ── 5. Quarantined Records Modal ───────────────────────────────── */}
-      {isQuarantineModalOpen && (
+      {/* ── 5. Quarantined Records Modal (administrator) ───────────────── */}
+      {dataAdmin && isQuarantineModalOpen && (
         <Modal
           title={`${category}: sheet rows not counted`}
           subtitle="Rows the Google Sheet's own stock formula does not count, or that need fixing in the sheet. Fix the row in the sheet, then Sync."

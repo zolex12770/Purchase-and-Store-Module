@@ -2,38 +2,40 @@
  * Application shell (SRS §4, §15, §29; redesign spec §3.1–§3.2).
  *
  * Ink sidebar · glass top bar · content area. The top bar carries global
- * search, a read-only data-sync status chip, notifications and the user menu
- * (profile, password, theme, sign out).
+ * search, the data status badge, notifications and the user menu (profile,
+ * password, theme, sign out).
  *
  * Product decisions (16 Oct 2026): every sidebar route and URL stays; the
  * sidebar may be relabelled and regrouped. The Live Sync on/off switch left
  * the top bar — a global switch one click from the theme toggle on every page
  * was too easy to hit — and lives behind a confirmation in Admin › Google
- * Sheets sync; the top bar only reports the sync state.
+ * Sheets sync. The top bar only says, in plain words and to every signed-in
+ * user, whether the data is up to date (components/health/DataStatusBadge);
+ * the counts and the live-data check are on Admin › System Health.
  */
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useId, type CSSProperties, type ReactNode } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Search, Bell, ChevronDown, ChevronRight, LogOut, User as UserIcon, KeyRound,
-  PanelLeftClose, PanelLeft, RefreshCw, Zap, X, ShieldCheck, Sun, Moon, Monitor,
+  PanelLeftClose, PanelLeft, Zap, X, Sun, Moon, Monitor,
 } from 'lucide-react';
 import { useAuth } from '../lib/auth';
 import { useTheme, type ThemePreference } from '../lib/theme';
 import { api } from '../lib/api';
 import { useSettings } from '../lib/masters';
 import {
-  Button, IconButton, MenuList, Popover, Segmented, StatusBadge, Tooltip, menuKeyNav, useMenuAutofocus,
+  IconButton, MenuList, Popover, Segmented, Tooltip, menuKeyNav, useMenuAutofocus,
   type MenuAction,
 } from '../components/ui';
-import { initials, relativeTime } from '../lib/format';
-import { LiveDataVerifyModal } from '../components/LiveDataVerifyModal';
+import { initials } from '../lib/format';
+import { DataStatusBadge } from '../components/health/DataStatusBadge';
 import { NAV, findActive, isGroup, navAllowed, type NavGroup, type NavItem } from './navModel';
 
 export { PageHeader } from './PageHeader';
 export type { PageAction, Crumb } from './PageHeader';
 
-/** Below this width the top bar folds search, the sync chip and the user name away. */
+/** Below this width the top bar folds search, the data status badge and the user name away. */
 const COMPACT_TOPBAR = '(max-width: 640px)';
 
 /** Subscribes to a CSS media query so layout can respond to the viewport. */
@@ -322,12 +324,11 @@ function SidebarGroup({
 
 /**
  * On a phone (≤ 640 px) the bar folds: search becomes an icon that opens the
- * field across the whole bar, the sync chip shows its dot, the account
+ * field across the whole bar, the data status badge shows its dot, the account
  * trigger its avatar. Unfolded, the bar was 345 px wider than a 390 px screen
  * and body overflow-x: hidden left Sign out out of reach (review 2026-10-16).
  */
 function TopBar({ section, onSignOut }: { section: string | null; onSignOut: () => void }) {
-  const { can } = useAuth();
   const compact = useMediaQuery(COMPACT_TOPBAR);
   const [searching, setSearching] = useState(false);
   useEffect(() => { if (!compact) setSearching(false); }, [compact]);
@@ -336,7 +337,7 @@ function TopBar({ section, onSignOut }: { section: string | null; onSignOut: () 
       {section && <span className="topbar-section">{section}</span>}
       <GlobalSearch compact={compact} expanded={searching} onExpandedChange={setSearching} />
       <div className="spacer" />
-      {can('sync.view') && <SyncStatusChip />}
+      <DataStatusBadge />
       <NotificationBell />
       <div className="divider-v topbar-divider" style={{ height: 24, alignSelf: 'center' }} />
       <UserMenu onSignOut={onSignOut} />
@@ -619,108 +620,6 @@ function GlobalSearch({
         </div>
       </Popover>
     </div>
-  );
-}
-
-/* ── Data-sync status chip (read-only) ───────────────────────────────────── */
-
-interface SyncStatus {
-  enabled: boolean;
-  running: boolean;
-  configured: boolean;
-  mode: string;
-  notConfiguredReason: string | null;
-  lastJob: { status: string; finished_at: string | null; rows_inserted: number; rows_updated: number; rows_rejected: number; conflicts: number } | null;
-  unresolvedIssues: number;
-  unresolvedConflicts: number;
-}
-
-type SyncTone = 'success' | 'attention' | 'danger' | 'neutral';
-
-function syncState(data: SyncStatus | undefined, failed: boolean): { tone: SyncTone; label: string } {
-  if (failed) return { tone: 'danger', label: 'Sync status unavailable' };
-  if (!data) return { tone: 'neutral', label: 'Sync' };
-  if (!data.configured) return { tone: 'attention', label: 'Sync not configured' };
-  if (!data.enabled) return { tone: 'neutral', label: 'Sync off' };
-  const last = data.lastJob?.status?.toUpperCase();
-  if (last === 'FAILED' || last === 'ERROR') return { tone: 'danger', label: 'Sync failed' };
-  if (data.running) return { tone: 'success', label: 'Syncing…' };
-  if (data.unresolvedConflicts > 0) return { tone: 'attention', label: `Sync · ${data.unresolvedConflicts} conflict${data.unresolvedConflicts === 1 ? '' : 's'}` };
-  return { tone: 'success', label: 'Sync on' };
-}
-
-function SyncStatusChip() {
-  const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
-  const [verifyOpen, setVerifyOpen] = useState(false);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  const { data, isError } = useQuery({
-    queryKey: ['sync', 'status'],
-    queryFn: () => api.get<SyncStatus>('/google-sync/status'),
-    refetchInterval: 60_000,
-  });
-  const state = syncState(data, isError);
-  const last = data?.lastJob ?? null;
-
-  return (
-    <>
-      <button
-        ref={triggerRef}
-        type="button"
-        className="sync-chip"
-        onClick={() => setOpen((v) => !v)}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        // Named in full: on a phone the chip folds to its dot (TopBar).
-        aria-label={`Google Sheets sync: ${state.label}`}
-      >
-        <span className={`sync-dot is-${state.tone}`} aria-hidden />
-        <RefreshCw size={13} aria-hidden style={{ color: 'var(--text-3)', animation: data?.running ? 'zx-spin 1.2s linear infinite' : undefined }} />
-        <span>{state.label}</span>
-        <ChevronDown size={13} aria-hidden style={{ color: 'var(--text-3)' }} />
-      </button>
-
-      <Popover anchorRef={triggerRef} open={open} onClose={() => setOpen(false)} align="end" minWidth={320} role="dialog" label="Google Sheets sync status">
-        <div className="sync-pop">
-          <div className="row" style={{ gap: 8 }}>
-            <span className={`sync-dot is-${state.tone}`} aria-hidden />
-            <span style={{ fontSize: 'var(--fs-14)', fontWeight: 600, color: 'var(--text-1)' }}>Google Sheets sync</span>
-          </div>
-          <dl className="sync-facts">
-            <dt>Live sync</dt>
-            <dd>{data ? (data.enabled ? 'On' : 'Off') : '—'}</dd>
-            <dt>Connection</dt>
-            <dd>{data ? (data.configured ? `Configured${data.mode ? ` (${data.mode.toLowerCase()})` : ''}` : (data.notConfiguredReason ?? 'Not configured')) : '—'}</dd>
-            <dt>Last run</dt>
-            <dd>
-              {last ? (
-                <span className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                  <StatusBadge status={last.status} />
-                  <span>{last.finished_at ? relativeTime(last.finished_at) : 'running'}</span>
-                </span>
-              ) : 'No run yet'}
-            </dd>
-            {last && (
-              <>
-                <dt>Rows</dt>
-                <dd className="num">{last.rows_inserted} added · {last.rows_updated} updated · {last.rows_rejected} rejected</dd>
-              </>
-            )}
-            <dt>Open items</dt>
-            <dd className="num">{data ? `${data.unresolvedConflicts} conflicts · ${data.unresolvedIssues} issues` : '—'}</dd>
-          </dl>
-          <div className="row" style={{ gap: 8, justifyContent: 'flex-end' }}>
-            <Button variant="ghost" size="sm" onClick={() => { setOpen(false); navigate('/admin/sync'); }}>Open sync admin</Button>
-            <Button variant="secondary" size="sm" icon={<ShieldCheck size={14} />} onClick={() => { setOpen(false); setVerifyOpen(true); }}>Verify now</Button>
-          </div>
-          <div style={{ fontSize: 'var(--fs-12)', color: 'var(--text-3)' }}>
-            The on/off switch is in Admin › Google Sheets sync.
-          </div>
-        </div>
-      </Popover>
-      <LiveDataVerifyModal open={verifyOpen} onClose={() => setVerifyOpen(false)} />
-    </>
   );
 }
 
