@@ -48,6 +48,9 @@ export interface SheetOutcome {
   message?: string;
 }
 
+/** A read sheet's message in a dry run; the system-health checks tell a dry run's job from a real one by it. */
+export const DRY_RUN_MESSAGE = 'Dry run — nothing was written.';
+
 export interface SyncResult {
   jobId: number | null;
   status: 'SUCCESS' | 'PARTIAL' | 'FAILED';
@@ -275,16 +278,22 @@ async function onlyNewIssues(tx: Queryable, sheet: string, errors: ErrorRecord[]
  * sheet row or the ERP record has changed since. Without this an issue stayed open for
  * good — on 2026-10-16, 18,800 of 19,483 open issues described indent, PO and GRN rows
  * that had been imported two days earlier. Only called after the sheet's transaction
- * has evaluated every row; an issue that comes back is simply recorded again.
+ * has evaluated every row; an issue that comes back is simply recorded again. A row that
+ * failed this run (`failedRows`) was not evaluated, so its open issues stay open.
  */
-async function resolveVanishedIssues(tx: Queryable, sheet: string, current: ErrorRecord[], jobId: number): Promise<number> {
+async function resolveVanishedIssues(
+  tx: Queryable, sheet: string, current: ErrorRecord[], jobId: number, failedRows: ReadonlySet<number> = new Set(),
+): Promise<number> {
   const still = new Set(current.map((e) => issueKey(e.code, e.row, e.businessKey)));
   const open = await txQuery<{ id: number; error_code: string; row_number: number | null; business_key: string | null }>(
     tx,
     'SELECT id, error_code, row_number, business_key FROM google_sync_errors WHERE sheet_name = $1 AND resolved_at IS NULL',
     [sheet],
   );
-  const gone = open.filter((o) => !still.has(issueKey(o.error_code, o.row_number, o.business_key))).map((o) => Number(o.id));
+  const gone = open
+    .filter((o) => !still.has(issueKey(o.error_code, o.row_number, o.business_key)))
+    .filter((o) => o.row_number === null || !failedRows.has(Number(o.row_number)))
+    .map((o) => Number(o.id));
   if (gone.length > 0) {
     await tx.query(
       'UPDATE google_sync_errors SET resolved_at = now(), resolution = $2 WHERE id = ANY($1::bigint[])',
@@ -325,6 +334,16 @@ async function loadLookupIndex(tx: Queryable): Promise<LookupIndex> {
     idx.set(`${r.category}:${r.code.toLowerCase().trim()}`, Number(r.id));
   }
   return idx;
+}
+
+/**
+ * Refills the run's lookup index in place after a row's savepoint was rolled back: a
+ * value the failed row created no longer exists, and a later row must not be given its id.
+ */
+async function reloadLookupIndex(tx: Queryable, idx: LookupIndex): Promise<void> {
+  const fresh = await loadLookupIndex(tx);
+  idx.clear();
+  for (const [key, id] of fresh) idx.set(key, id);
 }
 
 /** The code a sheet value is stored under — one definition, so "is it already here?" and "create it" agree. */
@@ -395,6 +414,8 @@ interface RowContext {
   replaced: Map<string, Array<{ id: number; item_code: string; qty: string }>>;
   /** GRN and Requisition tabs: the quantity per document number + item code, summed over the sheet's rows. */
   sheetTotals: Map<string, number>;
+  /** Undoes this row's changes to the run's tallies when its savepoint is rolled back (runSyncLocked). */
+  undo: Array<() => void>;
 }
 
 /**
@@ -462,9 +483,17 @@ function matchSheetLine(
   signature: string,
   stored: string[],
 ): 'PRESENT' | 'NEW' | 'CHANGED' {
-  const state = ctx.tally.get(key) ?? { newThisRun: stored.length === 0, seen: new Map<string, number>() };
+  const prior = ctx.tally.get(key);
+  const state = prior ?? { newThisRun: stored.length === 0, seen: new Map<string, number>() };
   ctx.tally.set(key, state);
-  const seenSame = (state.seen.get(signature) ?? 0) + 1;
+  const seenBefore = state.seen.get(signature);
+  // A row that fails is rolled back, so it must not count as seen for the rows after it.
+  ctx.undo.push(() => {
+    if (!prior) ctx.tally.delete(key);
+    else if (seenBefore === undefined) state.seen.delete(signature);
+    else state.seen.set(signature, seenBefore);
+  });
+  const seenSame = (seenBefore ?? 0) + 1;
   state.seen.set(signature, seenSame);
   if (!state.newThisRun) return stored.includes(signature) ? 'PRESENT' : 'CHANGED';
   const seenAll = [...state.seen.values()].reduce((a, b) => a + b, 0);
@@ -1936,16 +1965,18 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
 
       if (options.dryRun) {
         outcome.skipped = dataRows.length;
-        outcome.message = 'Dry run — nothing was written.';
+        outcome.message = DRY_RUN_MESSAGE;
         outcomes.push(outcome);
         continue;
       }
 
-      // One transaction per sheet: a sheet either applies fully or not at all,
-      // and a failure on sheet 5 cannot corrupt what sheets 1–4 established.
+      // One transaction per sheet, so a failure on sheet 5 cannot corrupt what sheets 1–4
+      // established; inside it each row has its own savepoint (below).
       await withTransaction(async (tx) => {
         const lookups = await loadLookupIndex(tx);
         const sheetErrors: ErrorRecord[] = [];
+        /** Sheet row numbers whose processing failed and was rolled back. */
+        const failedRows = new Set<number>();
         const seenKeys = new Set<string>();
         const typeIds = new Map<string, Set<number>>();
         const tally: RowContext['tally'] = new Map();
@@ -1996,8 +2027,23 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
           const ctx: RowContext = {
             tx, jobId, sheet: mapping.sheet_name, rowNumber: i + 2,
             values, lookups, errors: sheetErrors, outcome, seenKeys, typeIds, tally, docRows, replaced, sheetTotals,
+            undo: [],
           };
 
+          // Each row runs under a savepoint. A database error in one row used to abort the
+          // whole sheet transaction: every later row then failed as "rejected", the tab
+          // rolled back, and the counts reported for it described work that was undone.
+          // Now only the failing row is undone — its writes, its counts, its issues and what
+          // it added to the run's lookup index and tallies — and it is recorded as ROW_FAILED.
+          // Its key stays in seenKeys and its type ids in typeIds: the row is still in the
+          // sheet, so the reconcile steps below must not switch off or remove what it names.
+          const countsBefore = {
+            inserted: outcome.inserted, updated: outcome.updated, skipped: outcome.skipped,
+            rejected: outcome.rejected, conflicts: outcome.conflicts,
+          };
+          const issuesBefore = sheetErrors.length;
+          const lookupsBefore = lookups.size;
+          await tx.query('SAVEPOINT sync_row');
           try {
             const target = mapping.target_entity;
             if (target === 'document_types') {
@@ -2021,7 +2067,18 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
             } else {
               outcome.skipped += 1;
             }
+            await tx.query('RELEASE SAVEPOINT sync_row');
           } catch (rowErr) {
+            // A refused rollback leaves the transaction unusable: it fails the sheet (below).
+            await tx.query('ROLLBACK TO SAVEPOINT sync_row');
+            await tx.query('RELEASE SAVEPOINT sync_row');
+            Object.assign(outcome, countsBefore);
+            sheetErrors.length = issuesBefore;
+            for (const undo of ctx.undo.reverse()) undo();
+            // A row that created a lookup value also added it to the index (ensureLookup,
+            // syncMachineSheet), so an index of unchanged size holds nothing rolled back.
+            if (lookups.size !== lookupsBefore) await reloadLookupIndex(tx, lookups);
+            failedRows.add(i + 2);
             outcome.rejected += 1;
             sheetErrors.push({
               sheet: mapping.sheet_name, row: i + 2, column: null, businessKey: null,
@@ -2042,13 +2099,19 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
         }
 
         await recordErrors(tx, jobId, await onlyNewIssues(tx, mapping.sheet_name, sheetErrors));
-        outcome.issuesResolved = await resolveVanishedIssues(tx, mapping.sheet_name, sheetErrors, jobId);
+        outcome.issuesResolved = await resolveVanishedIssues(tx, mapping.sheet_name, sheetErrors, jobId, failedRows);
         allErrors.push(...sheetErrors);
       });
     } catch (sheetErr) {
       failed += 1;
       const message = sheetErr instanceof Error ? sheetErr.message : String(sheetErr);
       outcome.message = message;
+      // The sheet's transaction was rolled back, so nothing its rows counted was saved. Its
+      // counts used to stand in the job's totals anyway; now, as for a tab refused for a
+      // missing column, every row read is reported as not applied.
+      Object.assign(outcome, {
+        inserted: 0, updated: 0, skipped: 0, conflicts: 0, rejected: outcome.rowsRead, issuesResolved: undefined,
+      });
       const record: ErrorRecord = {
         sheet: mapping.sheet_name, row: null, column: null, businessKey: null,
         severity: 'ERROR', code: 'SHEET_FAILED', message,
