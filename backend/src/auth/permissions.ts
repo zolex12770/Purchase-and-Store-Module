@@ -224,6 +224,7 @@ export const ROLES: RoleDef[] = [
     permissions: [
       'dashboard.view', 'dashboard.analyze', 'dashboard.export',
       ...viewAll(['item', 'supplier', 'lookup', 'audit', 'sync']),
+      'sync.admin', 'backup.view', 'backup.create',
       'indent.view', 'indent.create', 'indent.edit', 'indent.approve', 'indent.reject',
       'indent.export', 'indent.print', 'indent.analyze',
       'po.view', 'po.create', 'po.edit', 'po.approve', 'po.export', 'po.print', 'po.analyze',

@@ -142,6 +142,16 @@
 
   --white: #ffffff;
 
+  /* Champagne Gold — sophisticated metallic palette */
+  --gold-50:  #faf6ed; --gold-100: #f3ebd6; --gold-200: #e7d7ad; --gold-300: #d9c180;
+  --gold-400: #d4af37; --gold-500: #c5a059; --gold-600: #a7843d; --gold-700: #87692e;
+  --gold-800: #6b5224; --gold-900: #4f3c1a;
+
+  /* Soft Rose / Blush — refined highlights */
+  --rose-50:  #fff5f5; --rose-100: #fae6e7; --rose-200: #fad2d4; --rose-300: #f4a8ac;
+  --rose-400: #ec7a81; --rose-500: #d9535c; --rose-600: #b93b44; --rose-700: #962c34;
+  --rose-800: #742127; --rose-900: #53171c;
+
   /* Module identity hints. They tint the sidebar icon tile and the Home work
      card rail — never text (gold work-card counts measured 1.93:1). */
   --module-dashboard:   var(--iris-500);
@@ -307,6 +317,16 @@
   --tone-void-border: var(--if-light, #ded8ce) var(--if-dark, #3a352f);
   --tone-void-solid:  var(--if-light, var(--stone-400)) var(--if-dark, #6f675d);
 
+  --tone-gold-fg:     var(--if-light, #87692e) var(--if-dark, #e7d7ad);
+  --tone-gold-bg:     var(--if-light, #faf6ed) var(--if-dark, #2b2314);
+  --tone-gold-border: var(--if-light, #e7d7ad) var(--if-dark, #5c4a1e);
+  --tone-gold-solid:  var(--if-light, #c5a059) var(--if-dark, #d4af37);
+
+  --tone-rose-fg:     var(--if-light, #962c34) var(--if-dark, #fad2d4);
+  --tone-rose-bg:     var(--if-light, #fff5f5) var(--if-dark, #301719);
+  --tone-rose-border: var(--if-light, #fae6e7) var(--if-dark, #5e2429);
+  --tone-rose-solid:  var(--if-light, #d9535c) var(--if-dark, #ec7a81);
+
   /* ══════════════ 5. GLASS · GRADIENTS · ELEVATION · FOCUS · CHARTS ══════════════ */
 
   /* Glass is for chrome and overlays only: top bar, popovers, menus, modals,
@@ -322,19 +342,18 @@
     0 1px 2px var(--if-light, rgb(28 26 23 / .06)) var(--if-dark, rgb(0 0 0 / .30)),
     0 12px 32px -16px var(--if-light, rgb(28 26 23 / .24)) var(--if-dark, rgb(0 0 0 / .70));
 
-  /* Canvas mesh: three faint radials (iris, teal, amber) so the paper has
-     depth without a background image. */
+  /* Canvas mesh: ambient champagne gold and rose highlights for executive warmth */
   --bg-canvas-mesh:
-    radial-gradient(1200px 640px at 0% -12%, var(--if-light, rgb(110 95 219 / .10)) var(--if-dark, rgb(110 95 219 / .12)), transparent 60%),
-    radial-gradient(1000px 560px at 100% -8%, var(--if-light, rgb(15 157 149 / .08)) var(--if-dark, rgb(15 157 149 / .07)), transparent 58%),
-    radial-gradient(900px 520px at 60% 112%, var(--if-light, rgb(227 155 27 / .08)) var(--if-dark, rgb(227 155 27 / .05)), transparent 60%);
+    radial-gradient(1200px 640px at 0% -12%, var(--if-light, rgb(197 160 89 / .08)) var(--if-dark, rgb(197 160 89 / .10)), transparent 60%),
+    radial-gradient(1000px 560px at 100% -8%, var(--if-light, rgb(217 83 92 / .05)) var(--if-dark, rgb(217 83 92 / .07)), transparent 58%),
+    radial-gradient(900px 520px at 60% 112%, var(--if-light, rgb(110 95 219 / .05)) var(--if-dark, rgb(110 95 219 / .07)), transparent 60%);
 
-  /* Balanced gradients. The two multi-hue ones are re-declared in OKLCH under
-     @supports at the end of this file, so violet → teal never turns muddy;
-     a custom property is not validated when parsed, so a second plain
-     declaration could not act as the fallback. */
+  /* Balanced gradients with champagne gold and soft rose additions */
   --grad-iris: linear-gradient(135deg, #5145c8 0%, #6e5fdb 55%, #8a5bd6 100%);
   --grad-aurora: linear-gradient(110deg, #6e5fdb 0%, #0f9d95 52%, #e39b1b 100%);
+  --grad-gold: linear-gradient(135deg, #c5a059 0%, #d4af37 50%, #b89047 100%);
+  --grad-gold-soft: linear-gradient(135deg, #fbf7ee 0%, #f3ebd6 100%);
+  --grad-rose: linear-gradient(135deg, #fff5f5 0%, #fae6e7 50%, #fad2d4 100%);
   --grad-positive: linear-gradient(90deg, #12a06e, #0f9d95);
   --grad-pending:  linear-gradient(90deg, #e39b1b, #e8742c);
   --grad-negative: linear-gradient(90deg, #e5533d, #c2412d);
