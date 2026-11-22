@@ -30,7 +30,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
-import type { CategorySheetConfig, Row } from '../modules/inventory/sheet-model.js';
+import { expectedHeaders, type CategorySheetConfig, type Row } from '../modules/inventory/sheet-model.js';
 import type { CategoryRead } from '../modules/inventory/sync-engine.js';
 
 process.env.NODE_ENV = 'test';
@@ -75,15 +75,18 @@ class Sheet {
   grn: Row[] = [];
   issues: Row[] = [];
   adjustments: Row[] = [];
+  // Every header row reads as the live sheet's does (the sync blocks a tab whose layout changed).
   reader = async (cfg: CategorySheetConfig): Promise<CategoryRead> => ({
     stockMain: [
-      ['Sr.No', 'Item Code', 'Item Name', 'Main Group', 'Unit', 'Rack Line ID', 'Rack ID', 'Live Stock (Qty)', 'Amount'],
+      ['Sr.No', 'Item Code', 'Item Name', 'Main Group', 'Unit', 'Rack Line ID', 'Rack ID', 'Live Stock (Qty)', 'Live Stock Amount (Rs)'],
       ...this.stock.map((s, i) => [i + 1, s.code, `${s.code} name`, 'Test Group', s.uom ?? 'Nos', '', 'R-1', s.live, ''] as Row),
     ],
     stockOpening: [['Opening Stock(Qty)'], ...this.stock.map((s) => [s.opening] as Row)],
     stockAdjustment: [['Stock Adjustment'], ...this.stock.map((s) => [s.adj ?? 0] as Row)],
     movements: [this.grn, this.issues],
     adjustments: this.adjustments,
+    movementHeaders: expectedHeaders(cfg).movements,
+    adjustmentHeader: expectedHeaders(cfg).adjustments,
     ranges: rangesFor(cfg),
   });
 }
