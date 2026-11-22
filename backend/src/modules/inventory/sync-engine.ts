@@ -26,6 +26,9 @@
  * Safety valve: a tab whose new reading would reverse an unusually large share of
  * its movements (a cleared or re-sorted sheet, a partial read) is BLOCKED — left
  * exactly as it was — until an administrator re-runs with `applyLargeChanges`.
+ * Layout check: a tab whose header row no longer reads as sheet-model.ts expects (a
+ * column inserted or moved) is BLOCKED the same way, and no option overrides that;
+ * when it is the live-stock tab, nothing is changed for the category.
  * `dryRun` performs the whole run and rolls it back, returning the report.
  */
 import crypto from 'node:crypto';
@@ -36,8 +39,9 @@ import { INVENTORY_CATEGORIES, type InventoryCategory } from '../../domain/inven
 import {
   INVENTORY_SHEETS, ADJUSTMENT_TAB, financialYearMonths, colIndex, rangesFor,
   parseStockTab, parseMovementTab, parseAdjustmentTab, reconcileItems,
+  stockHeaderMismatches, movementHeaderMismatches, adjustmentHeaderMismatches, describeHeaderMismatches,
   REPORT_ONLY,
-  type CategorySheetConfig, type ExclusionCode, type MovementParse, type MovementRecord,
+  type CategorySheetConfig, type ExclusionCode, type HeaderMismatch, type MovementParse, type MovementRecord,
   type QuarantineCandidate, type Row, type StockParse,
 } from './sheet-model.js';
 import { countsTowardsStock, toShortUom } from '../../domain/uom.js';
@@ -67,6 +71,8 @@ export interface TabSyncReport {
   lastRecord: string | null;
   status: 'SUCCESS' | 'BLOCKED';
   message?: string;
+  /** The columns whose header no longer reads as configured (the tab is then BLOCKED). */
+  headerMismatches?: HeaderMismatch[];
 }
 
 export interface ItemMismatch {
@@ -110,9 +116,15 @@ export interface CategorySyncResult {
 
 export interface SyncOptions {
   dryRun?: boolean;
+  /** Ignored on a SCHEDULED run: what the safety valve holds back waits for an administrator. */
   applyLargeChanges?: boolean;
   userId?: number | null;
   runId?: string;
+  /**
+   * SCHEDULED for the automatic runs (scheduler.ts), recorded as the checkpoints' sync
+   * mode; such a run vacuums only when it changed something. MANUAL when omitted.
+   */
+  trigger?: 'MANUAL' | 'SCHEDULED';
   /** Replaces the Google read — tests supply sheet contents directly. */
   reader?: (cfg: CategorySheetConfig) => Promise<CategoryRead>;
 }
@@ -138,6 +150,10 @@ export interface CategoryRead {
   stockAdjustment: Row[];
   movements: Row[][];
   adjustments: Row[];
+  /** The header row of each movement tab, in `movements` order (the row above its data). */
+  movementHeaders: Row[];
+  /** The header row of 'Stock Adjustment'. */
+  adjustmentHeader: Row;
   ranges: string[];
 }
 
@@ -166,6 +182,8 @@ async function readCategory(cfg: CategorySheetConfig): Promise<CategoryRead> {
         stockMain: rows(0), stockOpening: rows(1), stockAdjustment: rows(2),
         movements: cfg.movements.map((_, i) => rows(3 + i)),
         adjustments: rows(3 + n),
+        movementHeaders: cfg.movements.map((_, i) => rows(4 + n + i)[0] ?? []),
+        adjustmentHeader: rows(4 + 2 * n)[0] ?? [],
         ranges,
       };
     } catch (err) {
@@ -874,11 +892,14 @@ async function writeCheckpoints(
     tx,
     `INSERT INTO inventory_sync_checkpoints (category, spreadsheet_id, tab_name, total_rows_read, valid_records_imported,
         quarantined_records, status, error_message, sync_mode, sync_duration_ms, run_id, triggered_by, report)
-     SELECT $2, $3, v.tab, v.read, v.valid, v.quarantined, v.status, v.error, 'MANUAL', $4, $5, $6, v.report
+     SELECT $2, $3, v.tab, v.read, v.valid, v.quarantined, v.status, v.error, $7, $4, $5, $6, v.report
        FROM jsonb_to_recordset($1::jsonb) AS v(tab text, read int, valid int, quarantined int, status text, error text, report jsonb)`,
-    rows, [cfg.category, cfg.spreadsheetId, Date.now() - Date.parse(result.startedAt), result.runId, opts.userId ?? null],
+    rows, [cfg.category, cfg.spreadsheetId, Date.now() - Date.parse(result.startedAt), result.runId, opts.userId ?? null, syncMode(opts)],
   );
 }
+
+/** The checkpoints' sync_mode: SCHEDULED for an automatic run, MANUAL otherwise. */
+const syncMode = (opts: SyncOptions) => (opts.trigger === 'SCHEDULED' ? 'SCHEDULED' : 'MANUAL');
 
 /* ── Public entry points ────────────────────────────────────────────────────── */
 
@@ -900,6 +921,21 @@ function tabReport(kind: TabSyncReport['kind'], tab: string, range: string, firs
   };
 }
 
+/**
+ * BLOCKS a tab whose header row no longer reads as configured. Its figures were read
+ * from columns that may have moved, so the report keeps only how many rows were read.
+ * Unlike the safety valve, "apply large changes" does not override this.
+ */
+function blockChangedLayout(report: TabSyncReport, mismatches: HeaderMismatch[], scope: string): void {
+  if (mismatches.length === 0) return;
+  Object.assign(report, {
+    status: 'BLOCKED', blankRows: 0, validRows: 0, excluded: {}, warnings: undefined, quarantined: 0,
+    duplicateRows: undefined, duplicateCodes: undefined, firstRecord: null, lastRecord: null,
+    headerMismatches: mismatches,
+    message: `${describeHeaderMismatches(mismatches)}: the sheet layout changed, so nothing was imported ${scope}.`,
+  });
+}
+
 async function runCategory(category: InventoryCategory, opts: SyncOptions): Promise<CategorySyncResult> {
   const cfg = INVENTORY_SHEETS[category];
   const result = emptyResult(cfg, opts.runId ?? newRunId(), !!opts.dryRun);
@@ -917,8 +953,8 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
       await query(
         `INSERT INTO inventory_sync_checkpoints (category, spreadsheet_id, tab_name, status, error_message, sync_mode,
                                                  sync_duration_ms, run_id, triggered_by)
-         VALUES ($1, $2, '(all tabs)', 'FAILED', $3, 'MANUAL', $4, $5, $6)`,
-        [category, cfg.spreadsheetId, result.errorMessage, result.durationMs, result.runId, opts.userId ?? null],
+         VALUES ($1, $2, '(all tabs)', 'FAILED', $3, $7, $4, $5, $6)`,
+        [category, cfg.spreadsheetId, result.errorMessage, result.durationMs, result.runId, opts.userId ?? null, syncMode(opts)],
       ).catch(() => undefined);
     }
     return result;
@@ -930,7 +966,13 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
   const countedMonths = new Set(financialYearMonths());
   const movementParses = cfg.movements.map((m, i) => parseMovementTab(m, read.movements[i], { countedMonths, stockCodes }));
   const adjustmentParse = parseAdjustmentTab(read.adjustments, { stockCodes });
-  const allCandidates = [...stock.quarantine, ...movementParses.flatMap((p) => p.quarantine), ...adjustmentParse.quarantine];
+  // Every tab's header row must still read as configured: with a column inserted, the
+  // 'Inward FG ' rows were read with their item code as the quantity (found 2026-11-22).
+  const layout = {
+    stock: stockHeaderMismatches(cfg.stock, read.stockMain, read.stockOpening, read.stockAdjustment),
+    movements: cfg.movements.map((m, i) => movementHeaderMismatches(m, read.movementHeaders?.[i] ?? [])),
+    adjustment: adjustmentHeaderMismatches(cfg.adjustmentHeaders, read.adjustmentHeader ?? []),
+  };
 
   const stockReport = tabReport('STOCK', cfg.stock.tab, read.ranges[0], cfg.stock.headerRow + 1);
   Object.assign(stockReport, {
@@ -951,14 +993,22 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
     });
     return r;
   });
-  const adjustmentReport = tabReport('ADJUSTMENT', ADJUSTMENT_TAB.tab, read.ranges[read.ranges.length - 1], ADJUSTMENT_TAB.firstRow);
+  const adjustmentReport = tabReport('ADJUSTMENT', ADJUSTMENT_TAB.tab, read.ranges[3 + cfg.movements.length], ADJUSTMENT_TAB.firstRow);
   Object.assign(adjustmentReport, {
     sourceRows: adjustmentParse.sourceRows, blankRows: adjustmentParse.blankRows, validRows: adjustmentParse.records.length,
     excluded: adjustmentParse.excluded, quarantined: adjustmentParse.quarantine.length,
     firstRecord: describe(adjustmentParse.records[0]), lastRecord: describe(adjustmentParse.records[adjustmentParse.records.length - 1]),
   });
+  blockChangedLayout(stockReport, layout.stock, 'from this tab or the other tabs of this sheet');
+  movementReports.forEach((r, i) => blockChangedLayout(r, layout.movements[i], 'from this tab'));
+  blockChangedLayout(adjustmentReport, layout.adjustment, 'from this tab');
   result.tabs = [stockReport, ...movementReports, adjustmentReport];
   result.totalRowsRead = result.tabs.reduce((a, t) => a + t.sourceRows, 0);
+  // Only layout blocks exist before the apply (the safety valve blocks during it). What was
+  // read from such a tab came from the wrong columns: none of it is a row problem either.
+  const layoutChanged = new Set(result.tabs.filter((t) => t.status === 'BLOCKED').map((t) => t.tab));
+  const allCandidates = [...stock.quarantine, ...movementParses.flatMap((p) => p.quarantine), ...adjustmentParse.quarantine]
+    .filter((c) => !layoutChanged.has(c.tab));
 
   const apply = async (tx: Queryable) => {
     const itemIdByCode = new Map<string, number>();
@@ -966,17 +1016,24 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
       tx, `SELECT id, upper(item_code) AS code FROM items WHERE deleted_at IS NULL`,
     )) itemIdByCode.set(r.code, Number(r.id));
 
-    const stockApplied = await applyStock(tx, cfg, stock, itemIdByCode, result, stockReport, opts);
+    // A tab whose layout changed keeps exactly what it had; without the live-stock tab,
+    // whose item codes every other tab is counted against, nothing is changed at all.
+    const stockApplied = !layoutChanged.has(cfg.stock.tab) &&
+      await applyStock(tx, cfg, stock, itemIdByCode, result, stockReport, opts);
     if (stockApplied) {
       for (let i = 0; i < cfg.movements.length; i += 1) {
         const m = cfg.movements[i];
+        if (layoutChanged.has(m.tab)) continue;
         await applyMovements(tx, cfg, { tab: m.tab, slug: m.slug, txnType: m.txnType, kind: 'MOVEMENT' },
           movementParses[i], itemIdByCode, movementReports[i], result, opts);
       }
-      await applyMovements(tx, cfg, { tab: ADJUSTMENT_TAB.tab, slug: ADJUSTMENT_TAB.slug, txnType: ADJUSTMENT_TAB.txnType, kind: 'ADJUSTMENT' },
-        adjustmentParse, itemIdByCode, adjustmentReport, result, opts);
+      if (!layoutChanged.has(ADJUSTMENT_TAB.tab)) {
+        await applyMovements(tx, cfg, { tab: ADJUSTMENT_TAB.tab, slug: ADJUSTMENT_TAB.slug, txnType: ADJUSTMENT_TAB.txnType, kind: 'ADJUSTMENT' },
+          adjustmentParse, itemIdByCode, adjustmentReport, result, opts);
+      }
+      // Its open quarantine entries stay open too: they are not "no longer in the sheet".
       result.quarantinedRecords = await applyQuarantine(
-        tx, category, result.tabs.map((t) => t.tab), allCandidates, result.runId,
+        tx, category, result.tabs.map((t) => t.tab).filter((t) => !layoutChanged.has(t)), allCandidates, result.runId,
       );
       await reconcileCategory(tx, cfg, stock, allCandidates, result);
       await alignPurchaseStock(tx, cfg, stock, result, opts);
@@ -1001,8 +1058,8 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
     await query(
       `INSERT INTO inventory_sync_checkpoints (category, spreadsheet_id, tab_name, status, error_message, sync_mode,
                                                sync_duration_ms, run_id, triggered_by)
-       VALUES ($1, $2, '(all tabs)', 'FAILED', $3, 'MANUAL', $4, $5, $6)`,
-      [category, cfg.spreadsheetId, result.errorMessage, Date.now() - started, result.runId, opts.userId ?? null],
+       VALUES ($1, $2, '(all tabs)', 'FAILED', $3, $7, $4, $5, $6)`,
+      [category, cfg.spreadsheetId, result.errorMessage, Date.now() - started, result.runId, opts.userId ?? null, syncMode(opts)],
     ).catch(() => undefined);
   }
   result.durationMs = Date.now() - started;
@@ -1030,7 +1087,21 @@ async function vacuumAfterSync(): Promise<void> {
   }
 }
 
-async function exclusive<T>(scope: string, runId: string, fn: () => Promise<T>, dryRun = false): Promise<T> {
+/**
+ * Whether a run vacuums afterwards: a manual run after every applied run, as before; an
+ * automatic one only when it changed something (a movement or item inserted, updated or
+ * reversed, an item no longer listed, the Purchase stock), so that a sheet read that
+ * found nothing new does not VACUUM six tables every interval.
+ */
+function vacuumAfter(opts: SyncOptions, results: CategorySyncResult[]): boolean {
+  if (opts.dryRun) return false;
+  if (opts.trigger !== 'SCHEDULED') return true;
+  return results.some((r) =>
+    r.tabs.some((t) => t.inserted + t.updated + t.reversed > 0) ||
+    r.items.noLongerInSheet + r.purchaseStock.aligned + r.purchaseStock.categoryChanged > 0);
+}
+
+async function exclusive<T>(scope: string, runId: string, fn: () => Promise<T>, vacuum: (result: T) => boolean): Promise<T> {
   if (activeRun) {
     const err = new Error(`An inventory sync is already running (${activeRun.scope}, started ${activeRun.startedAt}).`);
     (err as Error & { code?: string }).code = 'SYNC_RUNNING';
@@ -1039,11 +1110,20 @@ async function exclusive<T>(scope: string, runId: string, fn: () => Promise<T>, 
   activeRun = { runId, startedAt: new Date().toISOString(), scope };
   try {
     const result = await fn();
-    if (!dryRun) await vacuumAfterSync();
+    if (vacuum(result)) await vacuumAfterSync();
     return result;
   } finally {
     activeRun = null;
   }
+}
+
+/** One run id for every category of a run; an automatic run never applies large changes. */
+function runOptions(opts: SyncOptions): SyncOptions & { runId: string } {
+  return {
+    ...opts,
+    runId: opts.runId ?? newRunId(),
+    applyLargeChanges: opts.trigger === 'SCHEDULED' ? false : opts.applyLargeChanges,
+  };
 }
 
 /**
@@ -1057,22 +1137,22 @@ function assertSheetsConfigured(opts: SyncOptions): void {
 }
 
 export async function syncCategoryFromSheet(category: InventoryCategory, opts: SyncOptions = {}): Promise<CategorySyncResult> {
-  const runId = opts.runId ?? newRunId();
-  return exclusive(category, runId, async () => {
-    assertSheetsConfigured(opts);
-    return runCategory(category, { ...opts, runId });
-  }, !!opts.dryRun);
+  const run = runOptions(opts);
+  return exclusive(category, run.runId, async () => {
+    assertSheetsConfigured(run);
+    return runCategory(category, run);
+  }, (result) => vacuumAfter(run, [result]));
 }
 
 /** All five categories, one after another, under one run id. */
 export async function syncAllInventoryCategories(opts: SyncOptions = {}): Promise<CategorySyncResult[]> {
-  const runId = opts.runId ?? newRunId();
-  return exclusive('all categories', runId, async () => {
-    assertSheetsConfigured(opts);
+  const run = runOptions(opts);
+  return exclusive('all categories', run.runId, async () => {
+    assertSheetsConfigured(run);
     const out: CategorySyncResult[] = [];
-    for (const category of INVENTORY_CATEGORIES) out.push(await runCategory(category, { ...opts, runId }));
+    for (const category of INVENTORY_CATEGORIES) out.push(await runCategory(category, run));
     return out;
-  }, !!opts.dryRun);
+  }, (results) => vacuumAfter(run, results));
 }
 
 /** Column index of a stock tab's opening column — exported for tests and reports. */

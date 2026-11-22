@@ -12,7 +12,8 @@
  * from the sheets on 2026-10-16; see docs/INVENTORY_SHEETS.md.) This module reproduces
  * exactly that rule, so that the ERP's figure for every item can be proven equal to the
  * sheet's — and every row the sheet itself does not count is reported with the reason,
- * never silently dropped.
+ * never silently dropped. Each tab's header row is compared with the headers configured
+ * below, so a column inserted or moved on a sheet is noticed before any figure is read.
  */
 import crypto from 'node:crypto';
 import type { InventoryCategory } from '../../domain/inventory.js';
@@ -21,6 +22,22 @@ export type Cell = string | number | boolean | null | undefined;
 export type Row = Cell[];
 
 /* ── Configuration ──────────────────────────────────────────────────────────── */
+
+/**
+ * What a column's header cell reads on the live sheet: the text, a list of accepted
+ * texts, or null where the sheet has no header over that column (not checked).
+ */
+export type HeaderText = string | readonly string[] | null;
+
+/** The column settings of a tab (codeCol, qtyCol …), not `lastCol`. */
+type ColumnKey<T> = Exclude<{ [K in keyof T]-?: K extends `${string}Col` ? K : never }[keyof T], 'lastCol'>;
+
+/**
+ * The header each column setting expects, as read on the live sheets on 2026-11-22.
+ * A tab whose header row no longer reads so is not imported (sync-engine.ts): a column
+ * inserted or moved would otherwise be read as another figure.
+ */
+export type HeaderMap<T> = { readonly [K in ColumnKey<T>]?: HeaderText };
 
 export interface StockTabConfig {
   /** Exact tab name — several have double or trailing spaces. */
@@ -44,12 +61,13 @@ export interface StockTabConfig {
   mainGroupCol?: number;
   weight1000pcCol?: number;
   defaultUom: string;
+  headers: HeaderMap<StockTabConfig>;
 }
 
 export interface MovementTabConfig {
   tab: string;
   slug: string;
-  /** Sheet row number of the first data row. */
+  /** Sheet row number of the first data row; the header row is the row above it. */
   firstRow: number;
   direction: 'IN' | 'OUT';
   txnType: string;
@@ -79,6 +97,7 @@ export interface MovementTabConfig {
   fromLocationCol?: number;
   toLocationCol?: number;
   fallbackUom: string;
+  headers: HeaderMap<MovementTabConfig>;
 }
 
 export interface CategorySheetConfig {
@@ -86,6 +105,8 @@ export interface CategorySheetConfig {
   spreadsheetId: string;
   stock: StockTabConfig;
   movements: MovementTabConfig[];
+  /** The 'Stock Adjustment' headers: ADJUSTMENT_TAB's columns, three of them naming the sheet's unit. */
+  adjustmentHeaders: HeaderMap<typeof ADJUSTMENT_TAB>;
 }
 
 /** The 'Stock Adjustment' tab has the same layout in all five spreadsheets. */
@@ -97,6 +118,15 @@ export const ADJUSTMENT_TAB = {
   dateCol: 1, findingsCol: 2, codeCol: 3, nameCol: 4, liveCol: 5, actualCol: 6,
   qtyCol: 7, approvalCol: 8, reasonCol: 9, remarksCol: 10,
 } as const;
+
+/** 'Stock Adjustment' headers; the live, actual and adjustment columns name the unit. */
+function adjustmentHeaders(live: string, actual: string, adjustment: string): HeaderMap<typeof ADJUSTMENT_TAB> {
+  return {
+    dateCol: 'Date', findingsCol: 'Findings', codeCol: 'Item Code', nameCol: 'Item Name',
+    liveCol: live, actualCol: actual, qtyCol: adjustment,
+    approvalCol: 'HOD Approval', reasonCol: 'Reason for Adjustment', remarksCol: 'Remarks',
+  };
+}
 
 /** The financial year every stock tab is built around (twelve monthly columns). */
 export const FY_START = { year: 2026, month: 4 };
@@ -115,18 +145,25 @@ export function financialYearMonths(start = FY_START): string[] {
 const quoteTab = (tab: string) => `'${tab.replace(/'/g, "''")}'`;
 
 /**
- * The ranges one category is read with, in the order the parsers expect: stock tab,
- * its opening and adjustment columns, each movement tab, then 'Stock Adjustment'.
- * Shared by the sync and scripts/compute-stock-alignment.mjs, so both read the same cells.
+ * The ranges one category is read with, in the order the parsers expect: stock tab
+ * (from its header row), its opening and adjustment columns, each movement tab,
+ * 'Stock Adjustment', then the header row of each movement tab and of 'Stock
+ * Adjustment' (the row above their first data row). Shared by the sync and
+ * scripts/compute-stock-alignment.mjs, so both read the same cells; the header rows
+ * come last, so every range before them keeps its place.
  */
 export function rangesFor(cfg: CategorySheetConfig): string[] {
   const s = cfg.stock;
+  const headerRow = (tab: string, firstRow: number, lastCol: string) =>
+    `${quoteTab(tab)}!A${firstRow - 1}:${lastCol}${firstRow - 1}`;
   return [
     `${quoteTab(s.tab)}!A${s.headerRow}:${s.lastCol}`,
     `${quoteTab(s.tab)}!${s.openingCol}${s.headerRow}:${s.openingCol}`,
     `${quoteTab(s.tab)}!${s.adjustmentCol}${s.headerRow}:${s.adjustmentCol}`,
     ...cfg.movements.map((m) => `${quoteTab(m.tab)}!A${m.firstRow}:Z`),
     `${quoteTab(ADJUSTMENT_TAB.tab)}!A${ADJUSTMENT_TAB.firstRow}:K`,
+    ...cfg.movements.map((m) => headerRow(m.tab, m.firstRow, 'Z')),
+    headerRow(ADJUSTMENT_TAB.tab, ADJUSTMENT_TAB.firstRow, 'K'),
   ];
 }
 
@@ -139,46 +176,84 @@ export const INVENTORY_SHEETS: Record<InventoryCategory, CategorySheetConfig> = 
       tab: 'RM Stock Live', headerRow: 9, lastCol: 'H',
       codeCol: 1, descCol: 2, mainGroupCol: 4, rackCol: 5, qtyCol: 6, weightCol: 6, amountCol: 7,
       openingCol: 'BG', adjustmentCol: 'BM', defaultUom: 'Kg',
+      headers: {
+        codeCol: 'Item Code', descCol: 'Item Name', mainGroupCol: 'Main Group', rackCol: 'Rack ID',
+        qtyCol: 'Live Stock KG', weightCol: 'Live Stock KG', amountCol: 'Amount',
+        openingCol: 'Opening', adjustmentCol: 'Stock Adjustment Kg',
+      },
     },
     movements: [
       {
         tab: 'GRN Inward', slug: 'GRN', firstRow: 8, direction: 'IN', txnType: 'GRN_INWARD',
         monthCol: 2, docNoCol: 4, dateCol: 5, supplierCol: 6, refDocCol: 7, codeCol: 9, descCol: 10,
         poCol: 11, uomCol: 15, rateCol: 17, qtyCol: 18, weightCol: 18, amountCol: 20, fallbackUom: 'Kg',
+        headers: {
+          monthCol: 'Month', docNoCol: 'GRN', dateCol: 'GRN Date', supplierCol: 'Supplier', refDocCol: 'Bill No',
+          codeCol: 'Item Code', descCol: 'Item Name', poCol: 'P.O. No.', uomCol: 'Unit', rateCol: 'Rate',
+          qtyCol: 'Received. Qty', weightCol: 'Received. Qty', amountCol: 'Amount',
+        },
       },
       {
         tab: 'RM Outward', slug: 'OUT', firstRow: 8, direction: 'OUT', txnType: 'RM_OUTWARD',
         monthCol: 2, dateCol: 4, typeCol: 5, codeCol: 6, descCol: 7, qtyCol: 8, weightCol: 8,
         refDocCol: 9, docNoCol: 10, rateCol: 14, amountCol: 15, fallbackUom: 'Kg',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', typeCol: 'Description', codeCol: 'Item Code', descCol: 'Item Name',
+          qtyCol: 'Weight (Kg)', weightCol: 'Weight (Kg)', refDocCol: 'Job CD- No /FMS No', docNoCol: 'Issue Slip No',
+          rateCol: 'Rate', amountCol: 'Amount',
+        },
       },
       {
         tab: 'Production Inward', slug: 'PROD', firstRow: 8, direction: 'IN', txnType: 'PRODUCTION_INWARD',
         monthCol: 2, dateCol: 4, typeCol: 5, codeCol: 6, descCol: 7, qtyCol: 8, weightCol: 8,
         refDocCol: 9, docNoCol: 10, rateCol: 14, amountCol: 15, fallbackUom: 'Kg',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', typeCol: 'Description', codeCol: 'Item Code', descCol: 'Item Name',
+          qtyCol: 'Weight', weightCol: 'Weight', refDocCol: 'GRN No/Job Card no/Job work no',
+          docNoCol: 'Reference Document No', rateCol: 'Rate', amountCol: 'Amount',
+        },
       },
     ],
+    adjustmentHeaders: adjustmentHeaders('Live Stock (Kg)', 'Actual Stock (Kg/Qty)', 'Stock Adjustment Kg'),
   },
   FG: {
     category: 'FG',
     spreadsheetId: '1mA5il8Jqjgal9g20o-UzqQGv3y-mgPHpjl9KU-XomyQ',
-    // H = BF + Σ 'Inward FG '!L (Verified Qty from Store) − Σ 'Outward FG'!G + BH
+    // H = BF + Σ 'Inward FG '!M (Verified Qty from Store) − Σ 'Outward FG'!G + BH
     stock: {
       tab: 'FG  Stock Live', headerRow: 11, lastCol: 'I',
       codeCol: 1, weight1000pcCol: 3, descCol: 5, rackCol: 6, qtyCol: 7, weightCol: 8,
       openingCol: 'BF', adjustmentCol: 'BH', defaultUom: 'Nos',
+      headers: {
+        codeCol: 'Item Code', weight1000pcCol: '1000pc Weight', descCol: 'Description', rackCol: 'Rack Id',
+        qtyCol: 'Store Live Stock in Nos', weightCol: 'Store Live Stock in Kgs.',
+        openingCol: 'Opening Qty in Nos', adjustmentCol: 'Stock Adjustment Qty',
+      },
     },
     movements: [
       {
         tab: 'Inward FG ', slug: 'IN', firstRow: 7, direction: 'IN', txnType: 'PACKING_INWARD',
         monthCol: 1, dateCol: 2, docNoCol: 3, codeCol: 4, pendingQtyCol: 6, refDocCol: 7,
-        qtyCol: 11, weightCol: 14, fallbackUom: 'Nos',
+        // A column L 'Item' (a copy of the item code) was inserted, found 2026-11-22: the
+        // verified quantity moved from L to M and the weight from O to P.
+        qtyCol: 12, weightCol: 15, fallbackUom: 'Nos',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', docNoCol: 'Job card no', codeCol: 'Item Code',
+          pendingQtyCol: 'Qty enter by Packing', refDocCol: 'SOE Number',
+          qtyCol: 'Verified Qty from Store', weightCol: 'Weight',
+        },
       },
       {
         tab: 'Outward FG', slug: 'OUT', firstRow: 7, direction: 'OUT', txnType: 'DISPATCH_OUTWARD',
         monthCol: 1, dateCol: 2, typeCol: 3, codeCol: 4, qtyCol: 6, refDocCol: 7, weightCol: 10,
         fallbackUom: 'Nos',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', typeCol: 'Issue Type', codeCol: 'Item Code', qtyCol: 'Qty',
+          refDocCol: 'SOD/ SOE/ FMS No.', weightCol: 'Weight',
+        },
       },
     ],
+    adjustmentHeaders: adjustmentHeaders('Live Stock (Qty)', 'Actual Stock (Qty)', 'Stock Adjustment Qty'),
   },
   TRADING: {
     category: 'TRADING',
@@ -189,19 +264,34 @@ export const INVENTORY_SHEETS: Record<InventoryCategory, CategorySheetConfig> = 
       tab: 'Trading Live Stock', headerRow: 9, lastCol: 'I',
       codeCol: 1, descCol: 2, mainGroupCol: 3, uomCol: 4, rackCol: 5, rateCol: 6, qtyCol: 7, amountCol: 8,
       openingCol: 'BG', adjustmentCol: 'BI', defaultUom: 'Nos',
+      headers: {
+        // Column D has no header on the sheet.
+        codeCol: 'Item Code', descCol: 'Item Name', mainGroupCol: null, uomCol: 'Unit', rackCol: 'Rack ID',
+        rateCol: 'Rate(Rs)', qtyCol: 'Live Stock (Qty)', amountCol: 'Live Stock Amount (Rs)',
+        openingCol: 'Opening Stock (Qty)', adjustmentCol: 'Stock Adjustment Qty',
+      },
     },
     movements: [
       {
         tab: 'Inward Trading', slug: 'IN', firstRow: 8, direction: 'IN', txnType: 'PURCHASE_INWARD',
         monthCol: 1, dateCol: 2, typeCol: 3, codeCol: 4, descCol: 5, uomCol: 7, pendingQtyCol: 8,
         qtyCol: 9, rateCol: 11, fallbackUom: 'Nos',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', typeCol: 'Description', codeCol: 'Item Code', descCol: 'Item Name',
+          uomCol: 'Unit', pendingQtyCol: 'GRN/Packing Qty', qtyCol: 'Verified Qty from Store', rateCol: 'Rate',
+        },
       },
       {
         tab: 'Outward Trading ', slug: 'OUT', firstRow: 7, direction: 'OUT', txnType: 'TRADING_ISSUE',
         monthCol: 1, dateCol: 2, typeCol: 3, codeCol: 4, descCol: 5, uomCol: 7, qtyCol: 8, refDocCol: 9,
         rateCol: 12, amountCol: 13, fallbackUom: 'Nos',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', typeCol: 'Issue Type', codeCol: 'Item Code', descCol: 'Item Name',
+          uomCol: 'Unit', qtyCol: 'Issue Qty', refDocCol: 'SOE/SOD/SOTD/FMS No', rateCol: 'Rate', amountCol: 'Amount',
+        },
       },
     ],
+    adjustmentHeaders: adjustmentHeaders('Live Stock (Qty)', 'Actual Stock (Qty)', 'Stock Adjustment Qty'),
   },
   WIP: {
     category: 'WIP',
@@ -211,19 +301,34 @@ export const INVENTORY_SHEETS: Record<InventoryCategory, CategorySheetConfig> = 
       tab: 'WIP  Stock Live', headerRow: 10, lastCol: 'L',
       codeCol: 0, weight1000pcCol: 6, descCol: 8, rackCol: 9, qtyCol: 10, weightCol: 11,
       openingCol: 'BZ', adjustmentCol: 'CD', defaultUom: 'Nos',
+      headers: {
+        codeCol: 'Item Code', weight1000pcCol: '1000pc Weight', descCol: 'Description', rackCol: 'Rack Id',
+        qtyCol: 'Store Live Stock in Nos', weightCol: 'Store Live Stock in Kgs',
+        openingCol: 'Opening Qty in Nos', adjustmentCol: 'Stock Adjustment Qty',
+      },
     },
     movements: [
       {
         tab: 'Inward WIP', slug: 'IN', firstRow: 8, direction: 'IN', txnType: 'WIP_STAGE_INWARD',
         monthCol: 1, dateCol: 2, deptCol: 3, docNoCol: 4, codeCol: 5, pendingQtyCol: 7, refDocCol: 8,
         qtyCol: 9, weightCol: 12, fallbackUom: 'Nos',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', deptCol: 'Department', docNoCol: 'JC No', codeCol: 'Item Code',
+          pendingQtyCol: 'Qty enter by Packing/ Sheetmetal', refDocCol: 'Soe Number',
+          qtyCol: 'Verified Qty from Store', weightCol: 'Weight',
+        },
       },
       {
         tab: 'Outward WIP', slug: 'OUT', firstRow: 8, direction: 'OUT', txnType: 'WIP_STAGE_OUTWARD',
         monthCol: 1, dateCol: 2, typeCol: 3, codeCol: 4, qtyCol: 6, refDocCol: 7, weightCol: 10,
         fallbackUom: 'Nos',
+        headers: {
+          monthCol: 'Month', dateCol: 'Date', typeCol: 'Issue Type', codeCol: 'Item Code.', qtyCol: 'Qty',
+          refDocCol: 'SOD/ SOE/ FMS No.', weightCol: 'Weight',
+        },
       },
     ],
+    adjustmentHeaders: adjustmentHeaders('Live Stock (Qty)', 'Actual Stock (Qty)', 'Stock Adjustment Qty'),
   },
   GENERAL: {
     category: 'GENERAL',
@@ -233,19 +338,35 @@ export const INVENTORY_SHEETS: Record<InventoryCategory, CategorySheetConfig> = 
       tab: 'General Item Live Stock', headerRow: 7, lastCol: 'I',
       codeCol: 1, descCol: 2, mainGroupCol: 3, uomCol: 4, rackCol: 6, qtyCol: 7, amountCol: 8,
       openingCol: 'BI', adjustmentCol: 'BK', defaultUom: 'Nos',
+      headers: {
+        codeCol: 'Item Code', descCol: 'Item Name', mainGroupCol: 'Main Group', uomCol: 'Unit', rackCol: 'Rack ID',
+        qtyCol: 'Live Stock (Qty)', amountCol: 'Live Stock Amount (Rs)',
+        openingCol: 'Opening Stock(Qty)', adjustmentCol: 'Stock Adjustment',
+      },
     },
     movements: [
       {
         tab: 'GRN Register (Store Inward Entry)', slug: 'GRN', firstRow: 8, direction: 'IN', txnType: 'GRN_INWARD',
         monthCol: 2, docNoCol: 4, dateCol: 5, supplierCol: 6, refDocCol: 7, codeCol: 9, descCol: 10,
         poCol: 11, uomCol: 15, rateCol: 17, qtyCol: 18, amountCol: 20, fallbackUom: 'Nos',
+        headers: {
+          monthCol: 'Month', docNoCol: 'GRN', dateCol: 'GRN Date', supplierCol: 'Supplier', refDocCol: 'Bill No',
+          codeCol: 'Item Code', descCol: 'Item Name', poCol: 'P.O. No.', uomCol: 'Unit', rateCol: 'Rate',
+          qtyCol: 'Rec. Qty', amountCol: 'Amount',
+        },
       },
       {
         tab: 'Issue Register (Store Outward Entry)', slug: 'ISS', firstRow: 7, direction: 'OUT', txnType: 'STORE_ISSUE',
         docNoCol: 1, dateCol: 3, typeCol: 4, codeCol: 6, descCol: 7, fromLocationCol: 9, toLocationCol: 11,
         qtyCol: 13, uomCol: 14, rateCol: 15, amountCol: 16, monthCol: 17, fallbackUom: 'Nos',
+        headers: {
+          docNoCol: 'Issue No', dateCol: 'Issue Date', typeCol: 'Issue Type', codeCol: 'Item Code',
+          descCol: 'Item Description', fromLocationCol: 'From Location', toLocationCol: 'To Location',
+          qtyCol: 'Qty', uomCol: 'Unit', rateCol: 'Rate', amountCol: 'Amount', monthCol: 'Month',
+        },
       },
     ],
+    adjustmentHeaders: adjustmentHeaders('Live Stock (Qty)', 'Actual Stock (Qty)', 'Stock Adjustment Qty'),
   },
 };
 
@@ -327,6 +448,112 @@ export function colIndex(letters: string): number {
   let n = 0;
   for (const ch of letters.toUpperCase()) n = n * 26 + (ch.charCodeAt(0) - 64);
   return n - 1;
+}
+
+/** Zero-based column index → letter(s) (0 → "A", 58 → "BG"). */
+export function colLetter(index: number): string {
+  let s = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+  return s;
+}
+
+/* ── Header rows ────────────────────────────────────────────────────────────── */
+
+/**
+ * A header cell as compared: letter case, repeated spaces and trailing punctuation
+ * ('Item Code.', 'Rec. Qty :') do not count.
+ */
+export function headerKey(v: Cell): string {
+  return text(v).toLowerCase().replace(/[\s.:;,*]+$/, '');
+}
+
+export interface HeaderMismatch {
+  /** Column letter(s), e.g. "M". */
+  column: string;
+  /** The accepted texts. */
+  expected: string[];
+  /** What the header cell reads ('' when blank). */
+  found: string;
+}
+
+interface HeaderCell { index: number; found: Cell; expected: HeaderText | undefined }
+
+/** Left to right, each column once: RM's quantity and weight settings both name column G. */
+function compareHeaders(cells: HeaderCell[]): HeaderMismatch[] {
+  const out: HeaderMismatch[] = [];
+  const checked = new Set<number>();
+  for (const c of [...cells].sort((a, b) => a.index - b.index)) {
+    if (c.expected === null || c.expected === undefined || checked.has(c.index)) continue;
+    checked.add(c.index);
+    const expected = typeof c.expected === 'string' ? [c.expected] : [...c.expected];
+    if (!expected.some((e) => headerKey(e) === headerKey(c.found))) {
+      out.push({ column: colLetter(c.index), expected, found: text(c.found) });
+    }
+  }
+  return out;
+}
+
+/** The cells of a header row under the numbered column settings `headers` names. */
+function headerCells(columns: object, headers: object, row: Row): HeaderCell[] {
+  const cols = columns as Record<string, unknown>;
+  return Object.entries(headers as Record<string, HeaderText | undefined>).flatMap(([key, expected]) => {
+    const index = cols[key];
+    return typeof index === 'number' ? [{ index, found: row[index], expected }] : [];
+  });
+}
+
+/**
+ * The columns of a stock tab whose header does not read as configured: `main[0]` is
+ * its header row, and the opening and adjustment ranges start on the same row.
+ */
+export function stockHeaderMismatches(cfg: StockTabConfig, main: Row[], opening: Row[], adjustment: Row[]): HeaderMismatch[] {
+  return compareHeaders([
+    ...headerCells(cfg, cfg.headers, main[0] ?? []),
+    { index: colIndex(cfg.openingCol), found: opening[0]?.[0], expected: cfg.headers.openingCol },
+    { index: colIndex(cfg.adjustmentCol), found: adjustment[0]?.[0], expected: cfg.headers.adjustmentCol },
+  ]);
+}
+
+/** The same for a movement tab; `header` is the row above its first data row. */
+export function movementHeaderMismatches(cfg: MovementTabConfig, header: Row): HeaderMismatch[] {
+  return compareHeaders(headerCells(cfg, cfg.headers, header));
+}
+
+/** The same for the 'Stock Adjustment' tab (header row 1). */
+export function adjustmentHeaderMismatches(headers: HeaderMap<typeof ADJUSTMENT_TAB>, header: Row): HeaderMismatch[] {
+  return compareHeaders(headerCells(ADJUSTMENT_TAB, headers, header));
+}
+
+/** "Column M should read 'Verified Qty from Store' but reads 'Item'" — three at most, then how many more. */
+export function describeHeaderMismatches(list: HeaderMismatch[]): string {
+  const parts = list.slice(0, 3).map((m, i) =>
+    `${i === 0 ? 'Column' : 'column'} ${m.column} should read ${m.expected.map((e) => `'${e}'`).join(' or ')} ` +
+    `but ${m.found ? `reads '${m.found}'` : 'is blank'}`);
+  const more = list.length - parts.length;
+  if (more > 0) parts.push(`${more} more column${more === 1 ? ' does' : 's do'} not read as expected`);
+  return parts.join('; ');
+}
+
+/**
+ * The header cells of a category whose every tab reads as configured (each checked
+ * column's first accepted text, other cells blank) — sheet contents for the tests.
+ */
+export function expectedHeaders(cfg: CategorySheetConfig): {
+  stock: Row; opening: Cell; adjustment: Cell; movements: Row[]; adjustments: Row;
+} {
+  const first = (h: HeaderText | undefined): string => (h === null || h === undefined ? '' : typeof h === 'string' ? h : h[0] ?? '');
+  const row = (columns: object, headers: object): Row => {
+    const out: Row = [];
+    for (const c of headerCells(columns, headers, [])) if (first(c.expected)) out[c.index] = first(c.expected);
+    return Array.from(out, (v) => v ?? '');
+  };
+  return {
+    stock: row(cfg.stock, cfg.stock.headers),
+    opening: first(cfg.stock.headers.openingCol),
+    adjustment: first(cfg.stock.headers.adjustmentCol),
+    movements: cfg.movements.map((m) => row(m, m.headers)),
+    adjustments: row(ADJUSTMENT_TAB, cfg.adjustmentHeaders),
+  };
 }
 
 /* ── Exclusions ─────────────────────────────────────────────────────────────── */

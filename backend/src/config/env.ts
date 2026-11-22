@@ -110,6 +110,10 @@ const schema = z.object({
   GOOGLE_SERVICE_ACCOUNT_KEY_FILE: z.string().optional(),
   GOOGLE_API_KEY: z.string().optional(),
   GOOGLE_SYNC_INTERVAL_MINUTES: int(15),
+  // Minutes between automatic inventory syncs: only the first value of the setting
+  // inventory_sync.interval_minutes (seeded from it), which rules once it exists. The
+  // setting's bounds apply, 10 to 240 (modules/inventory/scheduler.ts); any other number is 30.
+  INVENTORY_SYNC_INTERVAL_MINUTES: int(30).transform((n) => (n >= 10 && n <= 240 ? n : 30)),
   // The SQL -> Sheets REPLICA spreadsheet — a different document from
   // GOOGLE_SHEET_ID above, which is the hand-maintained master-data source the
   // one-way Sheets -> SQL sync reads. Keeping them separate is deliberate: the

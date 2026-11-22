@@ -226,6 +226,14 @@ const DEFAULT_SETTINGS: { key: string; value: unknown; description: string }[] =
   { key: 'google_sync.enabled', value: false, description: 'Google Sheets Live Sync master switch (header toggle).' },
   { key: 'google_sync.interval_minutes', value: 15, description: 'Poll interval while sync is ON.' },
   { key: 'google_sync.sheet_id', value: env.GOOGLE_SHEET_ID, description: 'Source spreadsheet ID.' },
+  {
+    key: 'inventory_sync.enabled', value: true,
+    description: 'Read the five inventory spreadsheets automatically while Live Sync is ON.',
+  },
+  {
+    key: 'inventory_sync.interval_minutes', value: env.INVENTORY_SYNC_INTERVAL_MINUTES,
+    description: 'Minutes between automatic inventory sheet reads (10 to 240).',
+  },
   { key: 'company.name', value: 'Zeeta Electrical Engineering Pvt. Ltd.', description: 'Legal entity name on reports and prints.' },
   { key: 'company.brand', value: 'ZOLEX', description: 'Product brand shown in the application shell.' },
   {

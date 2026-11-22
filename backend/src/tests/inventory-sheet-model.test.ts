@@ -50,7 +50,8 @@ describe('parseMovementTab — FG Inward counts the store-verified quantity only
   const ctx = { countedMonths: new Set(financialYearMonths()), stockCodes: new Set(['RB168', 'ZKR106']) };
   const row = (month: string, date: string, code: string, packingQty: number | string, verifiedQty: number | string): Row => {
     const r: Row = new Array(22).fill('');
-    r[1] = month; r[2] = date; r[3] = 'CT1'; r[4] = code; r[6] = packingQty; r[11] = verifiedQty;
+    // The live layout (2026-11-22): L 'Item' repeats the code; M is 'Verified Qty from Store'.
+    r[1] = month; r[2] = date; r[3] = 'CT1'; r[4] = code; r[6] = packingQty; r[11] = code; r[12] = verifiedQty;
     return r;
   };
   it('uses Verified Qty; a row with only the packing quantity waits for verification', () => {
