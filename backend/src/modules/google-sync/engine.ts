@@ -1273,8 +1273,38 @@ async function syncPurchaseIndentRow(ctx: RowContext): Promise<void> {
   const indentNo = (ctx.values.indent_no ?? '').trim();
   const itemCode = (ctx.values.item_code ?? '').trim();
   const qty = parseNumericInput(ctx.values.indent_qty);
-  if (!indentNo || !itemCode || qty === null || Number(qty) <= 0) {
+  if (!indentNo && !itemCode) {
     ctx.outcome.skipped += 1;
+    return;
+  }
+  if (indentNo && !itemCode) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet, row: ctx.rowNumber, column: 'Item Code', businessKey: indentNo,
+      severity: 'ERROR', code: 'REQUIRED_FIELD_MISSING',
+      message: `Indent ${indentNo} row ${ctx.rowNumber} is missing Item Code.`,
+      incoming: { indentNo },
+    });
+    return;
+  }
+  if (!indentNo && itemCode) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet, row: ctx.rowNumber, column: 'Indent No', businessKey: itemCode,
+      severity: 'ERROR', code: 'REQUIRED_FIELD_MISSING',
+      message: `Indent row ${ctx.rowNumber} for item "${itemCode}" is missing Indent Number.`,
+      incoming: { itemCode },
+    });
+    return;
+  }
+  if (qty === null || Number(qty) <= 0) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet, row: ctx.rowNumber, column: 'Indent Qty', businessKey: `${indentNo} / ${itemCode}`,
+      severity: 'WARNING', code: 'REQUIRED_FIELD_MISSING',
+      message: `Indent ${indentNo} item "${itemCode}" on row ${ctx.rowNumber} has missing or non-positive quantity (${ctx.values.indent_qty ?? 'blank'}). Quarantined for review.`,
+      incoming: { indentNo, itemCode, indentQty: ctx.values.indent_qty },
+    });
     return;
   }
   const erpIndent = await erpIssuedNumber(ctx, 'INDENT', indentNo);
@@ -1423,8 +1453,38 @@ async function syncPurchaseOrderRow(ctx: RowContext): Promise<void> {
   const qty = parseNumericInput(ctx.values.po_qty);
   const rate = parseNumericInput(ctx.values.rate) ?? 0;
   const discountPct = parseNumericInput(ctx.values.discount_pct) ?? 0;
-  if (!poNo || !itemCode || qty === null || Number(qty) <= 0) {
+  if (!poNo && !itemCode) {
     ctx.outcome.skipped += 1;
+    return;
+  }
+  if (poNo && !itemCode) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet, row: ctx.rowNumber, column: 'Item Code', businessKey: poNo,
+      severity: 'ERROR', code: 'REQUIRED_FIELD_MISSING',
+      message: `PO ${poNo} row ${ctx.rowNumber} is missing Item Code.`,
+      incoming: { poNo },
+    });
+    return;
+  }
+  if (!poNo && itemCode) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet, row: ctx.rowNumber, column: 'PO No', businessKey: itemCode,
+      severity: 'ERROR', code: 'REQUIRED_FIELD_MISSING',
+      message: `PO row ${ctx.rowNumber} for item "${itemCode}" is missing PO Number.`,
+      incoming: { itemCode },
+    });
+    return;
+  }
+  if (qty === null || Number(qty) <= 0) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet, row: ctx.rowNumber, column: 'PO Qty', businessKey: `${poNo} / ${itemCode}`,
+      severity: 'WARNING', code: 'REQUIRED_FIELD_MISSING',
+      message: `PO ${poNo} item "${itemCode}" on row ${ctx.rowNumber} has missing or non-positive quantity (${ctx.values.po_qty ?? 'blank'}). Quarantined for review.`,
+      incoming: { poNo, itemCode, poQty: ctx.values.po_qty },
+    });
     return;
   }
   const erpPo = await erpIssuedNumber(ctx, 'PO', poNo);
@@ -1698,7 +1758,16 @@ async function reconcileTransactionalSheet(
     const indentNo = (ctx.values.indent_no ?? '').trim();
     const itemCode = (ctx.values.item_code ?? '').trim();
     const qty = parseNumericInput(ctx.values.indent_qty);
-    if (!indentNo || !itemCode) { ctx.outcome.skipped += 1; return; }
+    if (!indentNo && !itemCode) { ctx.outcome.skipped += 1; return; }
+    if (!indentNo || !itemCode || qty === null || Number(qty) <= 0) {
+      ctx.outcome.rejected += 1;
+      ctx.errors.push({
+        sheet: ctx.sheet, row: ctx.rowNumber, column: !indentNo ? 'Indent No' : !itemCode ? 'Item Code' : 'Indent Qty',
+        businessKey: `${indentNo || 'No Indent'} / ${itemCode || 'No Item'}`, severity: 'WARNING', code: 'REQUIRED_FIELD_MISSING',
+        message: `Indent row ${ctx.rowNumber}: missing required field (${!indentNo ? 'Indent No' : !itemCode ? 'Item Code' : 'Quantity'}).`,
+      });
+      return;
+    }
 
     const line = await txQueryOne<{ indent_qty: string; status: string }>(
       ctx.tx,
@@ -1739,7 +1808,16 @@ async function reconcileTransactionalSheet(
     const itemCode = (ctx.values.item_code ?? '').trim();
     const qty = parseNumericInput(ctx.values.po_qty);
     const rate = parseNumericInput(ctx.values.rate);
-    if (!poNo || !itemCode) { ctx.outcome.skipped += 1; return; }
+    if (!poNo && !itemCode) { ctx.outcome.skipped += 1; return; }
+    if (!poNo || !itemCode || qty === null || Number(qty) <= 0) {
+      ctx.outcome.rejected += 1;
+      ctx.errors.push({
+        sheet: ctx.sheet, row: ctx.rowNumber, column: !poNo ? 'PO No' : !itemCode ? 'Item Code' : 'PO Qty',
+        businessKey: `${poNo || 'No PO'} / ${itemCode || 'No Item'}`, severity: 'WARNING', code: 'REQUIRED_FIELD_MISSING',
+        message: `PO row ${ctx.rowNumber}: missing required field (${!poNo ? 'PO No' : !itemCode ? 'Item Code' : 'Quantity'}).`,
+      });
+      return;
+    }
 
     const line = await txQueryOne<{ po_qty: string; rate: string; status: string }>(
       ctx.tx,
