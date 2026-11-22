@@ -32,9 +32,11 @@ import { OPEN_QC_STATUSES } from '../../domain/qc.js';
 import { syncCategoryFromSheet, syncAllInventoryCategories, activeInventorySync, type CategorySyncResult } from './sync-engine.js';
 import { EXCLUSION_TEXT } from './sheet-model.js';
 import directIssueRoutes from './direct-issue.routes.js';
+import { movementDecisionRouter } from './movement-decision.routes.js';
 
 const router = Router();
 router.use('/direct-issues', directIssueRoutes);
+router.use('/movement-decisions', movementDecisionRouter);
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 

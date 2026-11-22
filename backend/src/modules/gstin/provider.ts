@@ -98,13 +98,92 @@ export function configuredProvider(): { provider: GstinProvider; note: string | 
   return { provider, note };
 }
 
+export type VerificationState = 'CONNECTED' | 'NOT_CONNECTED' | 'CONNECTION_ERROR' | 'NOT_VERIFIED';
+
+interface VerificationRecord {
+  state: VerificationState;
+  testedAt: string | null;
+  message: string | null;
+  error: string | null;
+  configFingerprint: string;
+}
+
+let lastVerification: VerificationRecord = {
+  state: 'NOT_CONNECTED',
+  testedAt: null,
+  message: null,
+  error: null,
+  configFingerprint: '',
+};
+
+function currentConfigFingerprint(s: ProviderStatus): string {
+  return `${s.chosen ?? ''}:${s.missing.join(',')}:${s.environment ?? ''}`;
+}
+
+export function getProviderVerificationState(): {
+  verificationState: VerificationState;
+  lastTestedAt: string | null;
+  lastMessage: string | null;
+  lastError: string | null;
+} {
+  const s = providerStatus();
+  if (!s.connected) {
+    return {
+      verificationState: 'NOT_CONNECTED',
+      lastTestedAt: lastVerification.testedAt,
+      lastMessage: s.note,
+      lastError: null,
+    };
+  }
+  const fp = currentConfigFingerprint(s);
+  if (lastVerification.configFingerprint !== fp) {
+    return {
+      verificationState: 'NOT_VERIFIED',
+      lastTestedAt: null,
+      lastMessage: 'Provider configured but connection not yet tested.',
+      lastError: null,
+    };
+  }
+  return {
+    verificationState: lastVerification.state,
+    lastTestedAt: lastVerification.testedAt,
+    lastMessage: lastVerification.message,
+    lastError: lastVerification.error,
+  };
+}
+
+export function recordVerificationResult(s: ProviderStatus, check: ConnectionCheck) {
+  const fp = currentConfigFingerprint(s);
+  const now = new Date().toISOString();
+  if (check.ok) {
+    lastVerification = {
+      state: 'CONNECTED',
+      testedAt: now,
+      message: check.message,
+      error: null,
+      configFingerprint: fp,
+    };
+  } else {
+    lastVerification = {
+      state: 'CONNECTION_ERROR',
+      testedAt: now,
+      message: null,
+      error: check.message,
+      configFingerprint: fp,
+    };
+  }
+}
+
 /**
  * An administrator's "Check connection": the provider's sign-in step only (no lookup is spent),
  * within the lookup time limit; never throws, never logs a key or token.
  */
 export async function checkProviderConnection(provider: GstinProvider): Promise<ConnectionCheck> {
+  const s = providerStatus();
   if (!provider.checkConnection) {
-    return { ok: false, code: 'INVALID_REQUEST', message: 'No automated provider is configured, so there is no connection to check.' };
+    const res: ConnectionCheck = { ok: false, code: 'INVALID_REQUEST', message: 'No automated provider is configured, so there is no connection to check.' };
+    recordVerificationResult(s, res);
+    return res;
   }
   const timeoutMs = lookupTimeoutMs();
   const controller = new AbortController();
@@ -124,6 +203,7 @@ export async function checkProviderConnection(provider: GstinProvider): Promise<
   } finally {
     if (timer) clearTimeout(timer);
   }
+  recordVerificationResult(s, result);
   logger.info('GSTIN provider connection check', { provider: provider.code, ok: result.ok, ...(result.ok ? { environment: result.environment } : { code: result.code }) });
   return result;
 }

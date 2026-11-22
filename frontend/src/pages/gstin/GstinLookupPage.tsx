@@ -1,49 +1,45 @@
 /**
  * GSTIN Lookup & Taxpayer Register.
  *
- * 1. Type a GSTIN/UIN and press Search: its format and check character are checked here and on
- *    the server, and the server asks the configured provider (ClearTax or Sandbox GST API) for the
- *    taxpayer's registration. The answer is shown here as a LIVE result (provider and fetch time),
- *    apart from any record already SAVED in the register. A field the provider does not return
- *    says "Not provided by source"; nothing is guessed.
- * 2. "Save Record" stores the fetched details (the server records the provider, fetch time and its
- *    own copy of the answer); "Review before saving" opens them in the form first. "Save Record"
- *    again updates the one row and keeps saved values the provider did not return; the review form
- *    shows those too, and saves the record as it shows it.
- * 3. Without a configured provider, or when it fails, the official GST portal is the fallback: the
- *    user reads the details there (its CAPTCHA is never bypassed) and enters them in the form.
- * 4. The saved register: search, state and status filters, pages, and Excel / CSV exports.
+ * Professional, clutter-free single-screen workflow:
+ * 1. Search GSTIN — format validation & check character verification, followed by live provider lookup.
+ * 2. Auto Entry — automatically populates form from connected provider response.
+ * 3. Enter Details Manually — opens a clean form prefilled with GSTIN, State, and PAN.
+ *
+ * Technical provider credentials and diagnostics are housed in the Admin Provider Settings Modal.
  */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  Search, ExternalLink, Download, FileSpreadsheet, Building2, MapPin, Plus, Edit3, Eye, Trash2, ClipboardPaste, RefreshCw, Save, PlugZap,
+  Search, ExternalLink, Download, FileSpreadsheet, Building2, MapPin, Plus, Edit3, Eye, Trash2,
+  ClipboardPaste, RefreshCw, Save, Settings, Sparkles, X,
 } from 'lucide-react';
 import { api, qs, ApiError, type PageMeta } from '../../lib/api';
 import { PageHeader } from '../../layout/AppShell';
 import {
   Button, Card, Input, Badge, LoadingBlock, EmptyState, ErrorState, Modal, Field, Select, Textarea, Banner,
 } from '../../components/ui';
+import { StatTile } from '../../components/KpiCard';
 import { HelpStrip } from '../../components/simple';
 import { useToast } from '../../components/Toast';
 import { useAuth } from '../../lib/auth';
 import { useDownload } from '../../lib/useDownload';
 import { formatDate } from '../../lib/format';
 import {
-  gstinProblem, normalizeGstin, readPortalDetails, NOTHING_READABLE, formatAddress, statusLabel, statusTone, goodsLines, overlayFetched, providerBadge,
-  jurisdictionOfficeChanged,
+  gstinProblem, normalizeGstin, readPortalDetails, NOTHING_READABLE, formatAddress, statusLabel, statusTone,
+  goodsLines, overlayFetched, providerBadge, jurisdictionOfficeChanged, stateNameFromCode,
   GSTIN_STATUS_OPTIONS, YES_NO_OPTIONS, TAXPAYER_TYPES, ADDRESS_PARTS, NOT_PROVIDED, LOOKUP_ERROR_TITLES,
   type GstinAddress, type GoodsOrService, type Jurisdiction, type LookupOutcome, type FetchedKey,
-  type ProviderInfo, type ConnectionCheckResult,
+  type ProviderInfo, type ConnectionCheckResult, type GstinSummary,
 } from '../../lib/gstin';
-import { ConnectProviderCard } from './ConnectProviderCard';
+import { WorkflowTracker, type WorkflowStep } from './WorkflowTracker';
+import { ProviderSettingsModal } from './ProviderSettingsModal';
 
 export interface GstinRecord {
   id: number;
   gstin: string;
   kind: 'REGULAR' | 'SPECIAL' | null;
   gstinState: string | null;
-  /** From the GSTIN itself (characters 3-12 of a PAN-based one); null for a special registration. */
   pan: string | null;
   legalName: string;
   tradeName: string;
@@ -75,7 +71,7 @@ export interface GstinRecord {
   updatedAt: string | null;
   updatedByName: string | null;
 }
-/** `rechecked` false: a "keep its source" edit or the same fetch saved again, neither a check (the last-checked time stays). */
+
 type SaveResult = GstinRecord & { outcome: 'CREATED' | 'UPDATED' | 'UNCHANGED'; changedFields: string[]; rechecked?: boolean };
 
 interface LookupResponse {
@@ -88,81 +84,160 @@ interface LookupResponse {
   savedRecord: GstinRecord | null;
   sourceConfig: { configuredProvider: string; automatedLookupAvailable: boolean };
 }
+
 type Found = Extract<LookupOutcome, { kind: 'FOUND' }>;
 
-/** The form: lists as one entry per line. */
 interface FormState {
-  gstin: string; legalName: string; tradeName: string; status: string; registrationDate: string;
-  constitutionOfBusiness: string; taxpayerType: string; cancellationDate: string;
-  aadhaarAuthenticated: string; ekycVerified: string; coreBusinessActivity: string;
-  natureOfBusiness: string; additionalTradeNames: string; goodsAndServices: string;
-  stateJurisdiction: Record<string, string>; centralJurisdiction: Record<string, string>;
-  principalAddress: GstinAddress; additionalAddresses: GstinAddress[];
-  loaLopFrom: string; loaLopTo: string;
-  einvoiceStatus: string; filingFrequency: string; gstLastUpdated: string;
-  /** UNCHANGED (editing a saved record): keep its source and last-checked time; the edit is audited. */
+  gstin: string;
+  legalName: string;
+  tradeName: string;
+  status: string;
+  registrationDate: string;
+  constitutionOfBusiness: string;
+  taxpayerType: string;
+  cancellationDate: string;
+  aadhaarAuthenticated: string;
+  ekycVerified: string;
+  coreBusinessActivity: string;
+  natureOfBusiness: string;
+  additionalTradeNames: string;
+  goodsAndServices: string;
+  stateJurisdiction: Record<string, string>;
+  centralJurisdiction: Record<string, string>;
+  principalAddress: GstinAddress;
+  additionalAddresses: GstinAddress[];
+  loaLopFrom: string;
+  loaLopTo: string;
+  einvoiceStatus: string;
+  filingFrequency: string;
+  gstLastUpdated: string;
   sourceProvider: 'OFFICIAL_PORTAL' | 'MANUAL_ENTRY' | 'UNCHANGED';
-  /** Set when the form holds a provider's answer: the save names the fetch, not a manual source. */
-  fetched: { lookupId: string; providerName: string; fetchedAt: string } | null;
+  fetched: { lookupId: string; providerName: string; fetchedAt: string; provided: FetchedKey[] } | null;
 }
-const emptyRecord = (gstin: string): GstinRecord => ({
-  id: 0, gstin, kind: null, gstinState: null, pan: null, legalName: '', tradeName: '', registrationDate: null, constitutionOfBusiness: '',
-  status: '', taxpayerType: '', cancellationDate: null, aadhaarAuthenticated: 'NOT_AVAILABLE', ekycVerified: 'NOT_AVAILABLE',
-  coreBusinessActivity: '', natureOfBusiness: [], goodsAndServices: [], additionalTradeNames: [], stateJurisdiction: {},
-  centralJurisdiction: {}, principalAddress: {}, additionalAddresses: [], loaLopFrom: null, loaLopTo: null,
-  einvoiceStatus: 'NOT_AVAILABLE', filingFrequency: '', gstLastUpdated: null, sourceProvider: 'OFFICIAL_PORTAL',
-  sourceReference: null, lookupTimestamp: null, createdAt: null, createdByName: null, updatedAt: null, updatedByName: null,
-});
+
+const emptyRecord = (gstin: string): GstinRecord => {
+  const norm = normalizeGstin(gstin);
+  const stateCode = norm.length >= 2 ? norm.slice(0, 2) : '';
+  const pan = norm.length >= 12 ? norm.slice(2, 12) : null;
+  const stateName = stateCode ? stateNameFromCode(stateCode) : '';
+
+  return {
+    id: 0,
+    gstin: norm,
+    kind: 'REGULAR',
+    gstinState: stateName,
+    pan,
+    legalName: '',
+    tradeName: '',
+    registrationDate: null,
+    constitutionOfBusiness: '',
+    status: '',
+    taxpayerType: 'Regular',
+    cancellationDate: null,
+    aadhaarAuthenticated: 'NOT_AVAILABLE',
+    ekycVerified: 'NOT_AVAILABLE',
+    coreBusinessActivity: '',
+    natureOfBusiness: [],
+    goodsAndServices: [],
+    additionalTradeNames: [],
+    stateJurisdiction: stateName ? { state: stateName } : {},
+    centralJurisdiction: {},
+    principalAddress: stateName ? { state: stateName } : {},
+    additionalAddresses: [],
+    loaLopFrom: null,
+    loaLopTo: null,
+    einvoiceStatus: 'NOT_AVAILABLE',
+    filingFrequency: '',
+    gstLastUpdated: null,
+    sourceProvider: 'OFFICIAL_PORTAL',
+    sourceReference: null,
+    lookupTimestamp: null,
+    createdAt: null,
+    createdByName: null,
+    updatedAt: null,
+    updatedByName: null,
+  };
+};
+
 const formFromRecord = (r: GstinRecord): FormState => ({
-  gstin: r.gstin, legalName: r.legalName, tradeName: r.tradeName, status: r.status,
-  registrationDate: r.registrationDate ?? '', constitutionOfBusiness: r.constitutionOfBusiness, taxpayerType: r.taxpayerType,
-  cancellationDate: r.cancellationDate ?? '', aadhaarAuthenticated: r.aadhaarAuthenticated, ekycVerified: r.ekycVerified,
+  gstin: r.gstin,
+  legalName: r.legalName,
+  tradeName: r.tradeName,
+  status: r.status,
+  registrationDate: r.registrationDate ?? '',
+  constitutionOfBusiness: r.constitutionOfBusiness,
+  taxpayerType: r.taxpayerType || 'Regular',
+  cancellationDate: r.cancellationDate ?? '',
+  aadhaarAuthenticated: r.aadhaarAuthenticated,
+  ekycVerified: r.ekycVerified,
   coreBusinessActivity: r.coreBusinessActivity,
-  natureOfBusiness: r.natureOfBusiness.join('\n'), additionalTradeNames: r.additionalTradeNames.join('\n'),
+  natureOfBusiness: r.natureOfBusiness.join('\n'),
+  additionalTradeNames: r.additionalTradeNames.join('\n'),
   goodsAndServices: goodsLines(r.goodsAndServices),
-  stateJurisdiction: { ...(r.stateJurisdiction as Record<string, string>) }, centralJurisdiction: { ...(r.centralJurisdiction as Record<string, string>) },
-  principalAddress: { ...r.principalAddress }, additionalAddresses: r.additionalAddresses.map((a) => ({ ...a })),
-  loaLopFrom: r.loaLopFrom ?? '', loaLopTo: r.loaLopTo ?? '',
-  einvoiceStatus: r.einvoiceStatus, filingFrequency: r.filingFrequency, gstLastUpdated: r.gstLastUpdated ?? '',
-  // A hand edit of a saved record keeps its source and check time unless the user says a new check
-  // happened ("Read on the official GST portal now" / "From a document"): an edit is not a check.
+  stateJurisdiction: { ...(r.stateJurisdiction as Record<string, string>) },
+  centralJurisdiction: { ...(r.centralJurisdiction as Record<string, string>) },
+  principalAddress: { ...r.principalAddress },
+  additionalAddresses: r.additionalAddresses.map((a) => ({ ...a })),
+  loaLopFrom: r.loaLopFrom ?? '',
+  loaLopTo: r.loaLopTo ?? '',
+  einvoiceStatus: r.einvoiceStatus,
+  filingFrequency: r.filingFrequency,
+  gstLastUpdated: r.gstLastUpdated ?? '',
   sourceProvider: r.id ? 'UNCHANGED' : 'OFFICIAL_PORTAL',
   fetched: null,
 });
-const lines = (s: string) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 
+const lines = (s: string) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
 const NA = 'Not available';
 const YES_NO_WORD: Record<string, string> = { YES: 'Yes', NO: 'No', NOT_AVAILABLE: NA };
 const SOURCE_WORD: Record<string, string> = {
-  OFFICIAL_PORTAL: 'Official GST portal (checked by a person)', MANUAL_ENTRY: 'Entered from a document',
-  CLEARTAX: 'ClearTax GST API (automatic)', SANDBOX: 'Sandbox GST API (automatic)',
+  OFFICIAL_PORTAL: 'Official GST portal (checked by person)',
+  MANUAL_ENTRY: 'Manual entry from certificate / doc',
+  CLEARTAX: 'ClearTax GST API (automatic)',
+  SANDBOX: 'Sandbox GST API (automatic)',
 };
 const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
-/** What a "Check connection" answer depends on: the provider, whether it is connected, the keys' environment and what is missing. */
-const statusKeyOf = (info: ProviderInfo | null) => (info ? [info.provider, info.connected, info.environment, info.missing.join(',')].join('|') : 'none');
+const SOURCE_FILTER_OPTIONS = [
+  { value: '', label: 'All Sources' },
+  { value: 'AUTO', label: 'Auto-fetched (API)' },
+  { value: 'OFFICIAL_PORTAL', label: 'Official Portal' },
+  { value: 'MANUAL_ENTRY', label: 'Manual Entry' },
+];
 
-/** The form's labels, for a server refusal that names a field (its path, e.g. additionalAddresses.2.pincode). */
 const FORM_LABELS: Record<string, string> = {
-  gstin: 'GSTIN / UIN', legalName: 'Legal Name of Business', tradeName: 'Trade Name', status: 'GSTIN/UIN status',
-  registrationDate: 'Effective Date of Registration', constitutionOfBusiness: 'Constitution of Business', taxpayerType: 'Taxpayer Type',
-  cancellationDate: 'Cancellation Date', aadhaarAuthenticated: 'Aadhaar Authenticated', ekycVerified: 'e-KYC Verified',
-  coreBusinessActivity: 'Nature of Core Business Activity', natureOfBusiness: 'Nature of Business Activities',
-  goodsAndServices: 'Dealing in Goods and Services', additionalTradeNames: 'Additional Trade Names',
-  stateJurisdiction: 'State Jurisdiction', centralJurisdiction: 'Central Jurisdiction', principalAddress: 'Principal Place of Business',
-  additionalAddresses: 'Additional Places of Business', loaLopFrom: 'LoA/LoP Valid From', loaLopTo: 'LoA/LoP Valid To',
-  einvoiceStatus: 'e-Invoice Enabled', filingFrequency: 'Return Filing Frequency', gstLastUpdated: 'Registration Last Updated',
+  gstin: 'GSTIN / UIN',
+  legalName: 'Legal Name of Business',
+  tradeName: 'Trade Name',
+  status: 'GSTIN/UIN status',
+  registrationDate: 'Effective Date of Registration',
+  constitutionOfBusiness: 'Constitution of Business',
+  taxpayerType: 'Taxpayer Type',
+  cancellationDate: 'Cancellation Date',
+  aadhaarAuthenticated: 'Aadhaar Authenticated',
+  ekycVerified: 'e-KYC Verified',
+  coreBusinessActivity: 'Nature of Core Business Activity',
+  natureOfBusiness: 'Nature of Business Activities',
+  goodsAndServices: 'Dealing in Goods and Services',
+  additionalTradeNames: 'Additional Trade Names',
+  stateJurisdiction: 'State Jurisdiction',
+  centralJurisdiction: 'Central Jurisdiction',
+  principalAddress: 'Principal Place of Business',
+  additionalAddresses: 'Additional Places of Business',
+  loaLopFrom: 'LoA/LoP Valid From',
+  loaLopTo: 'LoA/LoP Valid To',
+  einvoiceStatus: 'e-Invoice Enabled',
+  filingFrequency: 'Return Filing Frequency',
+  gstLastUpdated: 'Registration Last Updated',
   sourceProvider: 'Source',
 };
+
 const fieldLabel = (path: string) => {
   const [head, ...rest] = path.split('.');
   const part = rest.map((p) => (/^\d+$/.test(p) ? `place ${Number(p) + 1}` : p)).join(', ');
   return `${FORM_LABELS[head ?? ''] ?? head}${part ? ` (${part})` : ''}`;
 };
-/**
- * A refusal for the open form's banner. The server's generic "Please correct the highlighted
- * fields." highlights nothing on this form, so each field is named with its reason.
- */
+
 function refusalText(err: unknown): string {
   if (!(err instanceof ApiError)) return `Could not save the GSTIN record${err instanceof Error && err.message ? `: ${err.message}` : ''}.`;
   const reference = err.status >= 500 && err.requestId ? ` (Reference: ${err.requestId})` : '';
@@ -171,6 +246,7 @@ function refusalText(err: unknown): string {
   }
   return `${err.message}${reference}`;
 }
+
 const grid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 'var(--sp-3)' } as const;
 const panel = { padding: 'var(--sp-3)', background: 'var(--bg-inset)', borderRadius: 6 } as const;
 const STATE_PARTS = [['state', 'State'], ['division', 'Division'], ['range', 'Range'], ['unitGhatak', 'Unit / Ghatak']] as const;
@@ -185,6 +261,7 @@ function Detail({ label, value, missing, empty = NA }: { label: string; value?: 
     </>
   );
 }
+
 function Section({ title, children, wide }: { title: string; children: React.ReactNode; wide?: boolean }) {
   return (
     <div style={{ ...panel, gridColumn: wide ? '1 / -1' : undefined, minWidth: 0 }}>
@@ -193,6 +270,7 @@ function Section({ title, children, wide }: { title: string; children: React.Rea
     </div>
   );
 }
+
 function GoodsTable({ rows }: { rows: GoodsOrService[] }) {
   return (
     <div style={{ overflowX: 'auto' }}>
@@ -204,7 +282,6 @@ function GoodsTable({ rows }: { rows: GoodsOrService[] }) {
   );
 }
 
-/** A provider's answer, field by field; a field it did not return says so. */
 function FetchedView({ found, gstin }: { found: Found; gstin: string }) {
   const d = found.details;
   const has = (k: FetchedKey) => found.provided.includes(k);
@@ -212,6 +289,7 @@ function FetchedView({ found, gstin }: { found: Found; gstin: string }) {
   const sj = d.stateJurisdiction ?? {};
   const cj = d.centralJurisdiction ?? {};
   const pa = d.principalAddress ?? {};
+
   return (
     <div style={{ ...grid, gridTemplateColumns: 'repeat(auto-fit, minmax(270px, 1fr))' }}>
       <Section title="Registration summary" wide>
@@ -283,10 +361,10 @@ export default function GstinLookupPage() {
   const [selected, setSelected] = useState<GstinRecord | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [providerSettingsOpen, setProviderSettingsOpen] = useState(false);
   const [editing, setEditing] = useState<GstinRecord | null>(null);
   const [form, setForm] = useState<FormState>(formFromRecord(emptyRecord('')));
   const [formError, setFormError] = useState<string | null>(null);
-  // The form is long: a message shown above its fields is brought into view (the buttons are at its foot).
   const formErrorRef = useRef<HTMLDivElement>(null);
   useEffect(() => { if (formError) formErrorRef.current?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' }); }, [formError]);
   const [pasteText, setPasteText] = useState('');
@@ -296,39 +374,21 @@ export default function GstinLookupPage() {
   const [search, setSearch] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [sourceFilter, setSourceFilter] = useState('');
   const [page, setPage] = useState(1);
   const pageSize = 15;
 
   const inputProblem = inputGstin ? gstinProblem(inputGstin) : null;
+  const isInputValid = Boolean(inputGstin && !inputProblem);
 
-  // One provider call per press of Search: no refetch on focus or reconnect (a lookup may be billed).
-  const lookup = useQuery({
-    queryKey: ['gstin-lookup', activeGstin],
-    queryFn: () => api.get<LookupResponse>(`/gstin/lookup/${activeGstin}`),
-    enabled: Boolean(activeGstin),
-    staleTime: Infinity,
-    // Dropped as soon as another GSTIN is searched: coming back to a number always fetches afresh,
-    // never shows an older answer (or an older saved-record snapshot) as the live result.
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    retry: false,
-  });
-  // Only ever the answer for the number being shown (never a previous search's).
-  const result = lookup.data && lookup.data.gstin === activeGstin ? lookup.data : null;
-  const outcome = result?.verification.outcome ?? null;
-  const found: Found | null = outcome?.kind === 'FOUND' ? outcome : null;
-
-  const filters = { search: search.trim() || undefined, state: stateFilter.trim() || undefined, status: statusFilter || undefined };
-  const filtered = Boolean(filters.search || filters.state || filters.status);
-  const register = useQuery({
-    queryKey: ['gstin-records', filters, page],
-    queryFn: () => api.getWithMeta<GstinRecord[], PageMeta>(`/gstin/records${qs({ ...filters, page, pageSize })}`),
+  // Summary counts query
+  const summary = useQuery({
+    queryKey: ['gstin-summary'],
+    queryFn: () => api.get<GstinSummary>('/gstin/summary'),
+    staleTime: 30_000,
   });
 
-  // Whether a GSTIN data provider is connected. The server reads its settings when they change (no
-  // restart), so this is re-read when the page regains focus, after a check, and when a search's
-  // answer came from a different provider than the one shown. It costs no provider call.
+  // Provider status query
   const providerInfo = useQuery({
     queryKey: ['gstin-provider'],
     queryFn: () => api.get<ProviderInfo>('/gstin/provider'),
@@ -336,48 +396,72 @@ export default function GstinLookupPage() {
     refetchOnWindowFocus: true,
     retry: false,
   });
-  const providerSyncedFor = useRef<unknown>(null);
-  useEffect(() => {
-    const sc = result?.sourceConfig;
-    const shownInfo = providerInfo.data;
-    // Once per answer, so a setting changed after the search cannot start a refetch loop.
-    if (!sc || !shownInfo || providerSyncedFor.current === result) return;
-    providerSyncedFor.current = result;
-    if (sc.configuredProvider !== shownInfo.provider || sc.automatedLookupAvailable !== shownInfo.connected) void providerInfo.refetch();
-  }, [result, providerInfo]);
-  // A check's answer is shown only while the status it was given under still holds: once the
-  // settings change (a focus refetch), it would contradict the badge.
-  const [check, setCheck] = useState<{ result: ConnectionCheckResult; status: string } | null>(null);
+  const info = providerInfo.data ?? null;
+
+  // Single lookup query
+  const lookup = useQuery({
+    queryKey: ['gstin-lookup', activeGstin],
+    queryFn: () => api.get<LookupResponse>(`/gstin/lookup/${activeGstin}`),
+    enabled: Boolean(activeGstin),
+    staleTime: Infinity,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false,
+  });
+
+  const result = lookup.data && lookup.data.gstin === activeGstin ? lookup.data : null;
+  const outcome = result?.verification.outcome ?? null;
+  const found: Found | null = outcome?.kind === 'FOUND' ? outcome : null;
+
+  // Register list query
+  const filters = {
+    search: search.trim() || undefined,
+    state: stateFilter.trim() || undefined,
+    status: statusFilter || undefined,
+    source: sourceFilter || undefined,
+  };
+  const filtered = Boolean(filters.search || filters.state || filters.status || filters.source);
+  const register = useQuery({
+    queryKey: ['gstin-records', filters, page],
+    queryFn: () => api.getWithMeta<GstinRecord[], PageMeta>(`/gstin/records${qs({ ...filters, page, pageSize })}`),
+  });
+
+  // Check connection mutation
+  const [checkResult, setCheckResult] = useState<ConnectionCheckResult | null>(null);
   const checkConnection = useMutation({
     mutationFn: () => api.post<ConnectionCheckResult>('/gstin/provider/check', {}),
     onSuccess: async (r) => {
-      const fresh = await providerInfo.refetch();
-      setCheck({ result: r, status: statusKeyOf(fresh.data ?? null) });
+      setCheckResult(r);
+      void providerInfo.refetch();
+      if (r.ok) {
+        toast.success('Connection verified', r.message);
+      } else {
+        toast.error('Connection test failed', r.message);
+      }
     },
-    onError: (err) => toast.fromError(err, 'Could not check the provider connection'),
+    onError: (err) => {
+      toast.fromError(err, 'Could not check the provider connection');
+    },
   });
-  const info = providerInfo.data ?? null;
-  const checkResult = check && check.status === statusKeyOf(info) ? check.result : null;
-  useEffect(() => { if (check && check.status !== statusKeyOf(info)) setCheck(null); }, [check, info]);
-  // No answer at all (the backend down or older than this page): say so, never "checking…" for ever.
-  const badge = !info && providerInfo.isError ? { tone: 'neutral' as const, label: 'Automatic lookup: status unavailable' } : providerBadge(info);
 
+  const badge = providerBadge(info);
+
+  // Save record mutation
   const save = useMutation({
     mutationFn: (payload: Record<string, unknown>) => api.post<SaveResult>('/gstin/records', payload),
     onSuccess: (saved) => {
       setSelected(saved);
       void queryClient.invalidateQueries({ queryKey: ['gstin-records'] });
-      // The live answer stays as it was; only its "saved record" part changes (no new provider call).
+      void queryClient.invalidateQueries({ queryKey: ['gstin-summary'] });
       queryClient.setQueryData<LookupResponse>(['gstin-lookup', saved.gstin], (old) => (old ? { ...old, savedRecord: saved } : old));
       setModalOpen(false);
-      if (saved.outcome === 'CREATED') toast.success('Saved to the register', `${saved.gstin} · ${saved.legalName}`);
+      if (saved.outcome === 'CREATED') toast.success('Saved to taxpayer database', `${saved.gstin} · ${saved.legalName}`);
       else if (saved.outcome === 'UPDATED') toast.success('Record updated', `${saved.gstin}: ${saved.changedFields.length} field(s) changed.`);
-      else if (saved.rechecked === false) toast.info('Nothing changed', `${saved.gstin}: no field changed. This was not a new check, so its last-checked time stays as it was.`);
-      else toast.info('Nothing changed', `${saved.gstin} was already up to date; its last-checked time was updated.`);
+      else if (saved.rechecked === false) toast.info('Nothing changed', `${saved.gstin}: no field changed.`);
+      else toast.info('Nothing changed', `${saved.gstin} was already up to date.`);
     },
     onError: (err) => {
-      // In the open form a refusal (a source to choose, a record saved meanwhile) is shown above its
-      // fields, not in a toast: an error toast stays until dismissed and would cover the form's buttons.
       if (!modalOpen) { toast.fromError(err, 'Could not save the GSTIN record'); return; }
       setFormError(refusalText(err));
     },
@@ -389,31 +473,43 @@ export default function GstinLookupPage() {
     if (!g || gstinProblem(g) || lookup.isFetching) return;
     setInputGstin(g);
     setSelected(null);
-    if (g === activeGstin) void lookup.refetch(); // Search again = a fresh lookup
+    if (g === activeGstin) void lookup.refetch();
     else setActiveGstin(g);
   };
-  const clearSearch = () => { setInputGstin(''); setActiveGstin(null); setSelected(null); };
+
+  const clearSearch = () => {
+    setInputGstin('');
+    setActiveGstin(null);
+    setSelected(null);
+  };
+
   const openPortal = () => window.open('https://services.gst.gov.in/services/searchtp/', '_blank', 'noopener,noreferrer');
 
   const openForm = (record: GstinRecord | null, gstin = '') => {
     setEditing(record);
-    setForm(formFromRecord(record ?? emptyRecord(gstin)));
+    const initialGstin = gstin || inputGstin || '';
+    setForm(formFromRecord(record ?? emptyRecord(initialGstin)));
     setFormError(null);
     setPasteText('');
     setPasteNote(null);
     setModalOpen(true);
   };
-  /**
-   * "Enter manually": a new record for the searched GSTIN, or its saved record when the search shows
-   * it is already in the register (a second, new record would only be refused).
-   */
-  const enterManually = () => (result?.savedRecord ? openForm(result.savedRecord) : openForm(null, activeGstin ?? ''));
-  /** The form holding the provider's answer laid over the saved record (if any). */
+
+  const enterManually = () => {
+    if (result?.savedRecord) {
+      openForm(result.savedRecord);
+    } else {
+      openForm(null, activeGstin || inputGstin || '');
+    }
+  };
+
   const openFetchedForm = (f: Found, gstin: string, saved: GstinRecord | null, providerName: string) => {
     const merged = overlayFetched(saved ?? emptyRecord(gstin), f.details, f.provided) as GstinRecord;
     setEditing(saved);
-    setForm({ ...formFromRecord(merged), fetched: { lookupId: f.lookupId, providerName, fetchedAt: f.fetchedAt } });
-    // Whichever way the form is opened, say what the user must still decide.
+    setForm({
+      ...formFromRecord(merged),
+      fetched: { lookupId: f.lookupId, providerName, fetchedAt: f.fetchedAt, provided: f.provided },
+    });
     setFormError(!f.details.legalName ? 'The source did not return the legal name: type it, then save.'
       : !f.details.status ? `The source's status "${f.details.statusText ?? ''}" is not one the register knows: choose the status, then save.`
         : null);
@@ -422,7 +518,6 @@ export default function GstinLookupPage() {
     setModalOpen(true);
   };
 
-  /** "Save Record" on a live answer: straight to the register when it has a name and a status. */
   const saveFetched = (f: Found, data: LookupResponse) => {
     if (saving.current) return;
     if (!f.details.legalName || !f.details.status) {
@@ -432,12 +527,23 @@ export default function GstinLookupPage() {
     saving.current = true;
     const d = f.details;
     save.mutate({
-      gstin: data.gstin, lookupId: f.lookupId,
+      gstin: data.gstin,
+      lookupId: f.lookupId,
       ...Object.fromEntries(f.provided.filter((k) => k !== 'statusText').map((k) => [k, d[k]])),
-      legalName: d.legalName, status: d.status,
-      // No saved record when searched: a record saved meanwhile refuses this save (never overwritten unseen).
+      legalName: d.legalName,
+      status: d.status,
       ...(data.savedRecord ? { expectedUpdatedAt: data.savedRecord.updatedAt } : { expectNew: true }),
     });
+  };
+
+  const handleAutoEntry = () => {
+    if (!isInputValid) return;
+    const g = normalizeGstin(inputGstin);
+    if (found && g === result?.gstin) {
+      openFetchedForm(found, result.gstin, result.savedRecord, result.verification.providerName);
+    } else {
+      runSearch();
+    }
   };
 
   const applyPaste = () => {
@@ -446,12 +552,11 @@ export default function GstinLookupPage() {
       read = readPortalDetails(pasteText);
     } catch (err) {
       setPasteNote(err instanceof Error && err.message === NOTHING_READABLE
-        ? 'Nothing in the pasted text is a taxpayer detail this screen can read, so nothing was filled in and the source was not changed. Copy the details from the official GST portal, or type them into the form.'
+        ? 'Nothing in the pasted text is a taxpayer detail this screen can read. Copy the details from the official GST portal, or type them into the form.'
         : 'That is not portal data this screen can read. Type the details into the form instead.');
       return;
     }
     const { gstin, fields, missing, notes, unknownStatus } = read;
-    // The server's rule for a provider's answer: details about another GSTIN are never filled in under this one.
     const formGstin = normalizeGstin(form.gstin);
     if (gstin && formGstin && gstin !== formGstin) {
       setPasteNote(`These details are about ${gstin}, not ${formGstin}, so nothing was filled in.`);
@@ -460,66 +565,68 @@ export default function GstinLookupPage() {
     setForm((f) => {
       const next: FormState = { ...f };
       if (gstin && !normalizeGstin(f.gstin)) next.gstin = gstin;
-      // Every value the paste states is applied, an empty one too (it clears); one it does not state is left as it is.
       for (const k of ['legalName', 'tradeName', 'taxpayerType', 'registrationDate', 'constitutionOfBusiness', 'cancellationDate',
         'aadhaarAuthenticated', 'ekycVerified', 'coreBusinessActivity', 'einvoiceStatus', 'filingFrequency', 'gstLastUpdated'] as const) {
         if (k in fields) next[k] = fields[k] ?? '';
       }
-      // A status the register does not know empties the field, so it is chosen, never left as it was.
       if (fields.status) next.status = fields.status;
       else if (unknownStatus) next.status = '';
       if (fields.natureOfBusiness) next.natureOfBusiness = fields.natureOfBusiness.join('\n');
-      // Another office replaces the jurisdiction whole; the same office keeps the parts typed by hand (as after a fetch).
       for (const k of ['stateJurisdiction', 'centralJurisdiction'] as const) {
         const pasted = fields[k];
         if (pasted) next[k] = jurisdictionOfficeChanged(f[k], pasted) ? { ...pasted } as Record<string, string> : { ...f[k], ...pasted } as Record<string, string>;
       }
       if (fields.principalAddress) next.principalAddress = fields.principalAddress;
       if (fields.additionalAddresses) next.additionalAddresses = fields.additionalAddresses;
-      // Details copied from the portal now are a new check on the portal.
       next.sourceProvider = 'OFFICIAL_PORTAL';
       return next;
     });
-    const said = [...(missing.length ? [`Not in the pasted details (left as they are): ${missing.join(', ')}.`] : []), ...notes];
-    setPasteNote(`${said.length ? `Filled what was there. ${said.join(' ')}` : 'Filled every field from the pasted details.'} Source: read on the official GST portal now.`);
+    const said = [...(missing.length ? [`Not in pasted details: ${missing.join(', ')}.`] : []), ...notes];
+    setPasteNote(`${said.length ? `Filled from paste. ${said.join(' ')}` : 'Filled every field from pasted details.'} Source: Official GST Portal.`);
   };
 
   const submit = () => {
-    if (saving.current) return; // a second click while the first save runs
+    if (saving.current) return;
     const problem = gstinProblem(form.gstin);
     if (problem) { setFormError(`GSTIN: ${problem}`); return; }
     if (!form.legalName.trim()) { setFormError('Type the Legal Name of Business.'); return; }
     if (!form.status) { setFormError('Choose the GSTIN status.'); return; }
     const pins = [form.principalAddress, ...form.additionalAddresses].map((a) => a.pincode ?? '').filter(Boolean);
-    if (pins.some((p) => !/^[1-9][0-9]{5}$/.test(p))) { setFormError('A PIN code has 6 digits.'); return; }
+    if (pins.some((p) => !/^[1-9][0-9]{5}$/.test(p))) { setFormError('A PIN code must be 6 digits.'); return; }
     setFormError(null);
     saving.current = true;
     save.mutate({
       gstin: normalizeGstin(form.gstin),
-      legalName: form.legalName, tradeName: form.tradeName, status: form.status,
-      registrationDate: form.registrationDate || null, constitutionOfBusiness: form.constitutionOfBusiness,
-      taxpayerType: form.taxpayerType, cancellationDate: form.cancellationDate || null,
-      aadhaarAuthenticated: form.aadhaarAuthenticated, ekycVerified: form.ekycVerified,
+      legalName: form.legalName,
+      tradeName: form.tradeName,
+      status: form.status,
+      registrationDate: form.registrationDate || null,
+      constitutionOfBusiness: form.constitutionOfBusiness,
+      taxpayerType: form.taxpayerType,
+      cancellationDate: form.cancellationDate || null,
+      aadhaarAuthenticated: form.aadhaarAuthenticated,
+      ekycVerified: form.ekycVerified,
       coreBusinessActivity: form.coreBusinessActivity,
-      natureOfBusiness: lines(form.natureOfBusiness), additionalTradeNames: lines(form.additionalTradeNames),
+      natureOfBusiness: lines(form.natureOfBusiness),
+      additionalTradeNames: lines(form.additionalTradeNames),
       goodsAndServices: lines(form.goodsAndServices),
-      stateJurisdiction: form.stateJurisdiction, centralJurisdiction: form.centralJurisdiction,
-      principalAddress: form.principalAddress, additionalAddresses: form.additionalAddresses,
-      loaLopFrom: form.loaLopFrom || null, loaLopTo: form.loaLopTo || null,
-      einvoiceStatus: form.einvoiceStatus, filingFrequency: form.filingFrequency, gstLastUpdated: form.gstLastUpdated || null,
+      stateJurisdiction: form.stateJurisdiction,
+      centralJurisdiction: form.centralJurisdiction,
+      principalAddress: form.principalAddress,
+      additionalAddresses: form.additionalAddresses,
+      loaLopFrom: form.loaLopFrom || null,
+      loaLopTo: form.loaLopTo || null,
+      einvoiceStatus: form.einvoiceStatus,
+      filingFrequency: form.filingFrequency,
+      gstLastUpdated: form.gstLastUpdated || null,
       ...(form.fetched
-        // Fetched details: the server takes their source from its copy of the fetch. For a saved
-        // record the form holds every saved field with the answer laid over it, so what it sends is
-        // the record (a value cleared here is cleared), guarded by the record's updatedAt.
         ? { lookupId: form.fetched.lookupId, ...(editing ? { replace: true, expectedUpdatedAt: editing.updatedAt } : { expectNew: true }) }
-        // The edit form holds every saved field, so what it sends is the record (a cleared field clears).
-        // A new record: one saved meanwhile under this GSTIN refuses the save instead of being merged into.
         : { sourceProvider: form.sourceProvider, ...(editing ? { replace: true, expectedUpdatedAt: editing.updatedAt } : { expectNew: true }) }),
     });
   };
 
   const exportRegister = (format: 'xlsx' | 'csv', all = false) =>
-    void download(`/gstin/export${qs({ format, ...(all ? {} : filters) })}`, `zolex-gstin-register.${format}`, 'Could not export the GSTIN register');
+    void download(`/gstin/export${qs({ format, ...(all ? {} : filters) })}`, `zolex-gstin-taxpayer-register.${format}`, 'Could not export the GSTIN register');
 
   const shown: GstinRecord | null = selected ?? result?.savedRecord ?? null;
   const set = <K extends keyof FormState>(k: K, v: FormState[K]) => setForm((f) => ({ ...f, [k]: v }));
@@ -527,182 +634,405 @@ export default function GstinLookupPage() {
     setForm((f) => ({ ...f, [k]: { ...f[k], [part]: v } }));
   const setPlace = (i: number, part: keyof GstinAddress, v: string) =>
     setForm((f) => ({ ...f, additionalAddresses: f.additionalAddresses.map((a, j) => (j === i ? { ...a, [part]: v } : a)) }));
-  const automated = result?.sourceConfig.automatedLookupAvailable ?? false;
+
+  const isConnected = info?.verificationState === 'CONNECTED';
+
+  // Dynamic workflow tracker calculation
+  const workflowSteps: WorkflowStep[] = useMemo(() => {
+    const hasInput = Boolean(inputGstin);
+    const hasValidFormat = hasInput && !inputProblem;
+    const hasFetched = Boolean(found);
+    const isSaved = Boolean(result?.savedRecord || selected);
+    const inRegister = isSaved || Boolean(register.data?.data.some((r) => r.gstin === (activeGstin || shown?.gstin)));
+
+    return [
+      {
+        id: '1',
+        number: 1,
+        label: 'GSTIN Entered',
+        description: hasInput ? inputGstin : 'Enter 15-char GSTIN',
+        state: hasInput ? 'completed' : 'pending',
+      },
+      {
+        id: '2',
+        number: 2,
+        label: 'Format Validated',
+        description: !hasInput ? 'Awaiting GSTIN' : hasValidFormat ? 'Checksum & State Valid' : 'Invalid GSTIN',
+        state: !hasInput ? 'pending' : hasValidFormat ? 'completed' : 'blocked',
+      },
+      {
+        id: '3',
+        number: 3,
+        label: 'Data Source',
+        description: hasFetched
+          ? `Fetched (${result?.verification.providerName})`
+          : outcome?.kind === 'NOT_FOUND'
+            ? 'No registration found'
+            : outcome?.kind === 'ERROR'
+              ? 'Provider API error'
+              : modalOpen
+                ? 'Manual entry selected'
+                : isConnected
+                  ? 'Ready for lookup'
+                  : 'Manual entry required',
+        state: hasFetched ? 'completed' : modalOpen ? 'in_progress' : outcome?.kind === 'NOT_FOUND' || outcome?.kind === 'ERROR' ? 'blocked' : 'pending',
+      },
+      {
+        id: '4',
+        number: 4,
+        label: 'Details Reviewed',
+        description: modalOpen ? 'Reviewing in form' : shown || found ? 'Details verified' : 'Review before saving',
+        state: modalOpen ? 'in_progress' : shown || found ? 'completed' : 'pending',
+      },
+      {
+        id: '5',
+        number: 5,
+        label: 'Record Saved',
+        description: save.isPending ? 'Saving to database…' : isSaved ? 'Saved in database' : 'Pending save',
+        state: save.isPending ? 'in_progress' : isSaved ? 'completed' : 'pending',
+      },
+      {
+        id: '6',
+        number: 6,
+        label: 'In Register',
+        description: inRegister ? 'Available in register' : 'Pending registration',
+        state: inRegister ? 'completed' : 'pending',
+      },
+    ];
+  }, [inputGstin, inputProblem, found, outcome, modalOpen, isConnected, shown, save.isPending, result, selected, register.data, activeGstin]);
 
   return (
     <>
       <PageHeader
         title="GSTIN Lookup"
-        subtitle="Search a GSTIN, see its registration details, and keep them in one register"
+        subtitle="Verify taxpayer details and maintain your taxpayer register"
         breadcrumbs={[{ label: 'GSTIN Lookup' }]}
         actions={
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
             <Badge tone={badge.tone}>{badge.label}</Badge>
-            {info?.connected && info.isAdmin && (
-              <Button variant="ghost" size="sm" icon={<PlugZap size={14} />} disabled={checkConnection.isPending} onClick={() => checkConnection.mutate()}>
-                {checkConnection.isPending ? 'Checking…' : 'Check connection'}
+            <Button variant="secondary" size="sm" icon={<ExternalLink size={14} />} onClick={openPortal}>
+              Open GST Portal
+            </Button>
+            {info?.isAdmin && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Settings size={14} />}
+                onClick={() => setProviderSettingsOpen(true)}
+              >
+                Provider Settings
               </Button>
             )}
-            <Button variant="secondary" size="sm" icon={<ExternalLink size={14} />} onClick={openPortal}>Open GST Portal</Button>
-            {mayCreate && <Button variant="secondary" size="sm" icon={<Plus size={14} />} onClick={enterManually}>Enter manually</Button>}
+            {mayCreate && (
+              <Button variant="primary" size="sm" icon={<Plus size={14} />} onClick={enterManually}>
+                Enter Details Manually
+              </Button>
+            )}
           </div>
         }
       />
 
       <HelpStrip>
-        1. Type the GSTIN and press Search: the taxpayer's details are fetched and shown here. 2. Check them, then press
-        "Save Record". If automatic lookup is not available, verify on the GST portal and enter the details yourself.
+        Verify suppliers and customers with the GST system. Enter a 15-character GSTIN to auto-fetch details from an authorized provider or enter verified information manually from the official GST portal.
       </HelpStrip>
 
-      {info && (!info.connected || info.environment === 'TEST') && (
-        <ConnectProviderCard
-          info={info}
-          onCheck={() => checkConnection.mutate()}
-          checking={checkConnection.isPending}
-          result={checkResult}
-          onOpenPortal={openPortal}
-          onEnterManually={mayCreate ? enterManually : undefined}
+      {/* ── Summary Cards (Real Database Counts) ─────────────────────── */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
+        <StatTile
+          label="Total Saved Taxpayers"
+          value={String(summary.data?.totalRecords ?? register.data?.meta.total ?? 0)}
+          tone="default"
+          sub="Records in database"
         />
-      )}
-      {info?.connected && info.environment === 'LIVE' && checkResult && (
-        <Banner tone={checkResult.ok ? 'info' : 'danger'}>{checkResult.message}</Banner>
+        <StatTile
+          label="Auto-Fetched (Provider)"
+          value={String(summary.data?.autoFetchedCount ?? 0)}
+          tone="success"
+          sub="Live provider API"
+        />
+        <StatTile
+          label="Manually Entered"
+          value={String(summary.data?.manualEntryCount ?? 0)}
+          tone="info"
+          sub="Verified portal records"
+        />
+        <StatTile
+          label="Active Registrations"
+          value={String(summary.data?.activeCount ?? 0)}
+          tone="default"
+          sub="Compliant taxpayers"
+        />
+      </div>
+
+      {/* ── Unobtrusive Not Connected Notice ─────────────────────────── */}
+      {info && !isConnected && (
+        <div style={{ marginBottom: 'var(--sp-4)' }}>
+          <Banner
+            tone="info"
+            action={
+              <div style={{ display: 'flex', gap: 8 }}>
+                {info.isAdmin && (
+                  <Button size="xs" variant="secondary" icon={<Settings size={12} />} onClick={() => setProviderSettingsOpen(true)}>
+                    Configure Provider
+                  </Button>
+                )}
+                <Button size="xs" variant="secondary" icon={<ExternalLink size={12} />} onClick={openPortal}>
+                  GST Portal
+                </Button>
+              </div>
+            }
+          >
+            <strong>Automatic lookup is not connected.</strong> You can enter verified details manually using the form below or ask an administrator to connect an authorized provider.
+          </Banner>
+        </div>
       )}
 
-      {/* ── Search ─────────────────────────────────────────────────────── */}
+      {/* ── Primary Action Card ───────────────────────────────────────── */}
       <Card style={{ marginBottom: 'var(--sp-4)' }}>
-        <div style={{ padding: 'var(--sp-4)', display: 'flex', gap: 'var(--sp-3)', flexWrap: 'wrap', alignItems: 'flex-end' }}>
-          <div style={{ flex: '1 1 280px', minWidth: 0 }}>
-            <Field label="GSTIN / UIN" hint="15 letters and digits, e.g. 27AAPFU0939F1ZV" error={inputProblem ?? undefined}>
-              <Input
-                value={inputGstin}
-                maxLength={20}
-                aria-label="GSTIN or UIN"
-                placeholder="27AAPFU0939F1ZV"
-                onChange={(e) => setInputGstin(e.target.value.toUpperCase().replace(/[^0-9A-Z ]/g, ''))}
-                onKeyDown={(e) => { if (e.key === 'Enter') runSearch(); }}
-                style={{ fontFamily: 'var(--font-mono)', fontWeight: 600, letterSpacing: '0.05em' }}
-              />
-            </Field>
+        <div style={{ padding: 'var(--sp-4)', display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
+          <div style={{ display: 'flex', gap: 'var(--sp-3)', flexWrap: 'wrap', alignItems: 'flex-end' }}>
+            <div style={{ flex: '1 1 320px', minWidth: 0 }}>
+              <Field
+                label="GSTIN / UIN"
+                hint="15 alphanumeric characters (e.g., 27AAPFU0939F1ZV)"
+                error={inputProblem ?? undefined}
+              >
+                <Input
+                  value={inputGstin}
+                  maxLength={15}
+                  aria-label="GSTIN or UIN"
+                  placeholder="27AAPFU0939F1ZV"
+                  onChange={(e) => setInputGstin(e.target.value.toUpperCase().replace(/[^0-9A-Z]/g, ''))}
+                  onKeyDown={(e) => { if (e.key === 'Enter') runSearch(); }}
+                  style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, fontSize: 'var(--text-md)', letterSpacing: '0.05em' }}
+                />
+              </Field>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              <Button
+                variant="primary"
+                icon={<Search size={14} />}
+                onClick={runSearch}
+                disabled={!isInputValid || lookup.isFetching}
+              >
+                {lookup.isFetching ? 'Searching…' : 'Search GSTIN'}
+              </Button>
+              <Button
+                variant="secondary"
+                icon={<X size={14} />}
+                onClick={clearSearch}
+                disabled={!inputGstin && !activeGstin && !selected}
+              >
+                Clear
+              </Button>
+            </div>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <Button variant="primary" icon={<Search size={14} />} onClick={runSearch} disabled={!inputGstin || Boolean(inputProblem) || lookup.isFetching}>
-              {lookup.isFetching ? 'Searching…' : 'Search'}
+
+          {/* Quick Action Buttons */}
+          <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', paddingTop: 6, borderTop: '1px solid var(--border-subtle)' }}>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon={<Sparkles size={14} style={{ color: isConnected ? '#10b981' : undefined }} />}
+              onClick={handleAutoEntry}
+              disabled={!isInputValid || !isConnected || lookup.isFetching}
+              title={!isConnected ? 'Connect a provider in Provider Settings to enable Auto Entry' : 'Auto-populate form from connected provider'}
+            >
+              Auto Entry {isConnected ? '' : '(Provider Required)'}
             </Button>
-            <Button variant="secondary" onClick={clearSearch} disabled={(!inputGstin && !activeGstin) || lookup.isFetching}>Clear</Button>
+
+            {mayCreate && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Plus size={14} />}
+                onClick={enterManually}
+              >
+                Enter Details Manually
+              </Button>
+            )}
+
+            <Button
+              variant="ghost"
+              size="sm"
+              icon={<ExternalLink size={14} />}
+              onClick={openPortal}
+            >
+              Verify on Official GST Portal
+            </Button>
+          </div>
+
+          {/* Status Pills */}
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', paddingTop: 4 }}>
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', fontWeight: 600 }}>Format Status:</span>
+            {!inputGstin ? (
+              <Badge tone="neutral">Empty</Badge>
+            ) : isInputValid ? (
+              <Badge tone="success">Valid Checksum (Base-36 OK)</Badge>
+            ) : (
+              <Badge tone="danger">Invalid: {inputProblem}</Badge>
+            )}
+
+            <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', fontWeight: 600, marginLeft: 8 }}>Verification:</span>
+            {found ? (
+              <Badge tone="success">Verified (Live API)</Badge>
+            ) : result?.savedRecord ? (
+              <Badge tone="info">Saved in Register</Badge>
+            ) : outcome?.kind === 'NOT_FOUND' ? (
+              <Badge tone="danger">No Registration Found</Badge>
+            ) : outcome?.kind === 'ERROR' ? (
+              <Badge tone="warning">Provider Error</Badge>
+            ) : outcome?.kind === 'MANUAL_ONLY' ? (
+              <Badge tone="neutral">Provider Not Connected — Manual Entry Required</Badge>
+            ) : (
+              <Badge tone="neutral">Awaiting Search</Badge>
+            )}
           </div>
         </div>
       </Card>
 
-      {lookup.isFetching && <Card style={{ marginBottom: 'var(--sp-4)' }}><LoadingBlock label="Checking the number and fetching the taxpayer details…" height={110} /></Card>}
-      {lookup.error && !lookup.isFetching && (
-        <Card style={{ marginBottom: 'var(--sp-4)' }}><ErrorState error={lookup.error} onRetry={() => void lookup.refetch()} /></Card>
+      {/* ── Workflow & Completion Tracker ────────────────────────────── */}
+      <WorkflowTracker steps={workflowSteps} />
+
+      {/* ── Loading / Error ───────────────────────────────────────────── */}
+      {lookup.isFetching && (
+        <Card style={{ marginBottom: 'var(--sp-4)' }}>
+          <LoadingBlock label="Connecting to provider and fetching verified taxpayer details…" height={110} />
+        </Card>
       )}
 
+      {lookup.error && !lookup.isFetching && (
+        <Card style={{ marginBottom: 'var(--sp-4)' }}>
+          <ErrorState error={lookup.error} onRetry={() => void lookup.refetch()} />
+        </Card>
+      )}
+
+      {/* ── Search Outcome Banner / Data ─────────────────────────────── */}
       {result && outcome && !lookup.isFetching && (
         <Card style={{ marginBottom: 'var(--sp-4)' }}>
           <div style={{ padding: 'var(--sp-4)', display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)' }}>Search Result Based on GSTIN/UIN:</span>
+              <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)' }}>Search Result for:</span>
               <span style={{ fontSize: 'var(--text-lg)', fontWeight: 700, fontFamily: 'var(--font-mono)' }}>{result.gstin}</span>
-              <Badge tone="success">Format correct</Badge>
+              <Badge tone="success">Format Valid</Badge>
               {result.structure && <Badge tone="info">{result.structure.stateName} ({result.structure.stateCode})</Badge>}
-              {result.structure?.pan
-                ? <Badge tone="neutral">PAN {result.structure.pan} · {result.structure.panEntityType}</Badge>
-                : <Badge tone="neutral">{result.structure?.panEntityType}</Badge>}
+              {result.structure?.pan && <Badge tone="neutral">PAN: {result.structure.pan} ({result.structure.panEntityType})</Badge>}
             </div>
 
             {found && (
               <>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 'var(--text-sm)' }}>
-                  <Badge tone={found.testData ? 'warning' : 'success'}>{found.testData ? 'Test environment — sample data' : 'Live result'}</Badge>
+                  <Badge tone={found.testData ? 'warning' : 'success'}>
+                    {found.testData ? 'Test environment — sample data' : 'Live Verified Result'}
+                  </Badge>
                   <span>
-                    From <strong>{result.verification.providerName}</strong>, fetched {when(found.fetchedAt)}
-                    {found.reference && <span style={{ color: 'var(--text-muted)' }}> · request {found.reference}</span>}
+                    Provider: <strong>{result.verification.providerName}</strong>, fetched {when(found.fetchedAt)}
+                    {found.reference && <span style={{ color: 'var(--text-muted)' }}> · ref {found.reference}</span>}
                   </span>
                   {found.details.status && <Badge tone={statusTone(found.details.status)}>{statusLabel(found.details.status)}</Badge>}
                 </div>
+
                 {found.testData && (
                   <Banner tone="danger">
-                    This answer comes from the provider's test environment: it is sample data, not this taxpayer's real record, and it cannot be saved.
+                    This answer comes from the provider test environment: sample data cannot be saved to production register.
                   </Banner>
                 )}
+
                 {found.notes.length > 0 && (
                   <Banner tone="attention">
                     <ul style={{ margin: 0, paddingLeft: 18 }}>{found.notes.map((n, i) => <li key={i}>{n}</li>)}</ul>
                   </Banner>
                 )}
+
                 <FetchedView found={found} gstin={result.gstin} />
+
                 {found.missingFields.length > 0 && (
                   <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
-                    Not provided by {result.verification.providerName}: {found.missingFields.join(', ')}. These show as "{NOT_PROVIDED}"; you can add them from the GST portal under "Review before saving".
+                    Not provided by {result.verification.providerName}: {found.missingFields.join(', ')}.
                   </div>
                 )}
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
                   {!found.testData && (result.savedRecord ? mayEdit : mayCreate) && (
                     <>
                       <Button size="sm" variant="primary" icon={<Save size={13} />} disabled={save.isPending} onClick={() => saveFetched(found, result)}>
-                        {save.isPending ? 'Saving…' : result.savedRecord ? 'Update Record with these details' : 'Save Record'}
+                        {save.isPending ? 'Saving…' : result.savedRecord ? 'Update Saved Record' : 'Save Record to Database'}
                       </Button>
-                      <Button size="sm" variant="secondary" icon={<Edit3 size={13} />} disabled={save.isPending}
-                              onClick={() => openFetchedForm(found, result.gstin, result.savedRecord, result.verification.providerName)}>Review before saving</Button>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<Edit3 size={13} />}
+                        disabled={save.isPending}
+                        onClick={() => openFetchedForm(found, result.gstin, result.savedRecord, result.verification.providerName)}
+                      >
+                        Review & Edit Before Saving
+                      </Button>
                     </>
                   )}
-                  <Button size="sm" variant="ghost" icon={<RefreshCw size={13} />} onClick={() => void lookup.refetch()}>Fetch again</Button>
-                  <Button size="sm" variant="ghost" icon={<ExternalLink size={13} />} onClick={openPortal}>Verify on the GST Portal</Button>
+                  <Button size="sm" variant="ghost" icon={<RefreshCw size={13} />} onClick={() => void lookup.refetch()}>
+                    Fetch Again
+                  </Button>
+                  <Button size="sm" variant="ghost" icon={<ExternalLink size={13} />} onClick={openPortal}>
+                    Verify on GST Portal
+                  </Button>
                 </div>
               </>
             )}
 
             {outcome.kind === 'NOT_FOUND' && (
               <Banner tone="warning">
-                <strong>No registration found.</strong> {outcome.message} Check the number with the supplier, or on the GST portal.
+                <strong>No registration found on GST system.</strong> {outcome.message} Please check the number or verify directly on the official GST portal.
               </Banner>
             )}
+
             {outcome.kind === 'ERROR' && (
               <Banner
                 tone="warning"
-                action={(outcome.code === 'AUTH_FAILED' || outcome.code === 'PROVIDER_MISCONFIGURED') && info?.isAdmin
-                  ? <Button size="xs" variant="secondary" icon={<PlugZap size={12} />} disabled={checkConnection.isPending} onClick={() => checkConnection.mutate()}>Check connection</Button>
-                  : undefined}
+                action={info?.isAdmin ? (
+                  <Button size="xs" variant="secondary" icon={<Settings size={12} />} onClick={() => setProviderSettingsOpen(true)}>
+                    Provider Diagnostics
+                  </Button>
+                ) : undefined}
               >
-                <strong>{LOOKUP_ERROR_TITLES[outcome.code] ?? 'The lookup failed'}.</strong> {outcome.message} Saved details were not changed.
+                <strong>{LOOKUP_ERROR_TITLES[outcome.code] ?? 'Lookup Failed'}.</strong> {outcome.message}
               </Banner>
             )}
+
             {outcome.kind === 'MANUAL_ONLY' && (
               <Banner tone="info">
-                <strong>Automatic lookup is not connected, so no taxpayer details were fetched.</strong> {result.verification.note ?? ''} {result.officialPortal.instructions}
+                <strong>Automatic lookup is not connected.</strong> {result.officialPortal.instructions}
               </Banner>
             )}
+
             {outcome.kind !== 'FOUND' && (
-              <>
-                <div style={{ fontSize: 'var(--text-sm)' }}>
-                  {result.savedRecord
-                    ? <>Already in your register: <strong>{result.savedRecord.legalName}</strong>, last checked {when(result.savedRecord.lookupTimestamp)} ({SOURCE_WORD[result.savedRecord.sourceProvider] ?? result.savedRecord.sourceProvider}). This is the saved record, not a live result.</>
-                    : <>Not in your register yet.</>}
-                </div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  {outcome.kind === 'ERROR' && <Button size="sm" variant="secondary" icon={<RefreshCw size={13} />} onClick={() => void lookup.refetch()}>Try again</Button>}
-                  <Button size="sm" variant="secondary" icon={<ExternalLink size={13} />} onClick={openPortal}>Verify on the GST Portal</Button>
-                  {!result.savedRecord && mayCreate && (
-                    <Button size="sm" variant={automated ? 'secondary' : 'primary'} icon={<Plus size={13} />} onClick={() => openForm(null, result.gstin)}>Enter details manually</Button>
-                  )}
-                  {result.savedRecord && mayEdit && (
-                    <Button size="sm" variant="secondary" icon={<Edit3 size={13} />} onClick={() => openForm(result.savedRecord)}>Update Record</Button>
-                  )}
-                </div>
-              </>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 4 }}>
+                <Button size="sm" variant="secondary" icon={<ExternalLink size={13} />} onClick={openPortal}>
+                  Open GST Portal
+                </Button>
+                {mayCreate && !result.savedRecord && (
+                  <Button size="sm" variant="primary" icon={<Plus size={13} />} onClick={() => openForm(null, result.gstin)}>
+                    Enter Details Manually
+                  </Button>
+                )}
+                {mayEdit && result.savedRecord && (
+                  <Button size="sm" variant="secondary" icon={<Edit3 size={13} />} onClick={() => openForm(result.savedRecord)}>
+                    Update Saved Record
+                  </Button>
+                )}
+              </div>
             )}
           </div>
         </Card>
       )}
 
-      {/* ── The saved record ───────────────────────────────────────────── */}
+      {/* ── Currently Selected / Active Record Details ───────────────── */}
       {shown && (
         <Card style={{ marginBottom: 'var(--sp-4)' }}>
           <div style={{ padding: 'var(--sp-4)', borderBottom: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <div style={{ minWidth: 0 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <Badge tone="neutral">Saved in your register</Badge>
+                <Badge tone="neutral">Saved Taxpayer Record</Badge>
                 <h2 style={{ fontSize: 'var(--text-lg)', fontWeight: 700, margin: 0, overflowWrap: 'anywhere' }}>{shown.legalName}</h2>
                 <Badge tone={statusTone(shown.status)}>{statusLabel(shown.status)}</Badge>
                 {shown.taxpayerType && <Badge tone="info">{shown.taxpayerType}</Badge>}
@@ -713,15 +1043,18 @@ export default function GstinLookupPage() {
                 {shown.gstinState && ` · ${shown.gstinState}`}
                 {shown.pan && ` · PAN ${shown.pan}`}
                 {' · '}Source: {SOURCE_WORD[shown.sourceProvider] ?? shown.sourceProvider}
-                {shown.lookupTimestamp && ` · Last checked ${when(shown.lookupTimestamp)}`}
-                {/* Apart from the check: a hand edit that keeps the source moves this, not the check time. */}
+                {shown.lookupTimestamp && ` · Verified ${when(shown.lookupTimestamp)}`}
                 {shown.updatedAt && ` · Last updated ${when(shown.updatedAt)}${shown.updatedByName ? ` by ${shown.updatedByName}` : ''}`}
               </div>
             </div>
-            {mayEdit && <Button size="sm" variant="secondary" icon={<Edit3 size={13} />} onClick={() => openForm(shown)}>Update Record</Button>}
+            <div style={{ display: 'flex', gap: 8 }}>
+              {mayEdit && <Button size="sm" variant="secondary" icon={<Edit3 size={13} />} onClick={() => openForm(shown)}>Edit Record</Button>}
+              <Button size="sm" variant="ghost" icon={<X size={13} />} onClick={() => setSelected(null)}>Close View</Button>
+            </div>
           </div>
+
           <div style={{ ...grid, gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', padding: 'var(--sp-4)' }}>
-            <Section title="Registration">
+            <Section title="Registration Details">
               <Detail label="Registered on" value={shown.registrationDate ? formatDate(shown.registrationDate) : null} />
               <Detail label="Constitution" value={shown.constitutionOfBusiness} />
               <Detail label="Taxpayer type" value={shown.taxpayerType} />
@@ -735,288 +1068,504 @@ export default function GstinLookupPage() {
               <Detail label="Core business activity" value={shown.coreBusinessActivity} />
               <Detail label="Nature of business" value={shown.natureOfBusiness.join(', ')} />
             </Section>
-            <Section title="State jurisdiction">
+
+            <Section title="State Jurisdiction">
               {STATE_PARTS.map(([k, label]) => <Detail key={k} label={label} value={shown.stateJurisdiction[k]} />)}
               {(shown.stateJurisdiction.text || shown.stateJurisdiction.code) && (
                 <Detail label="As returned" value={[shown.stateJurisdiction.text, shown.stateJurisdiction.code && `(code ${shown.stateJurisdiction.code})`].filter(Boolean).join(' ')} />
               )}
             </Section>
-            <Section title="Central jurisdiction">
+
+            <Section title="Central Jurisdiction">
               {CENTRAL_PARTS.map(([k, label]) => <Detail key={k} label={label} value={shown.centralJurisdiction[k]} />)}
               {(shown.centralJurisdiction.text || shown.centralJurisdiction.code) && (
                 <Detail label="As returned" value={[shown.centralJurisdiction.text, shown.centralJurisdiction.code && `(code ${shown.centralJurisdiction.code})`].filter(Boolean).join(' ')} />
               )}
             </Section>
+
             <div style={{ ...panel, gridColumn: '1 / -1' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 6 }}>
-                <MapPin size={14} /> Principal place of business
+                <MapPin size={14} /> Principal Place of Business
               </div>
               <div style={{ fontSize: 'var(--text-sm)', color: formatAddress(shown.principalAddress) ? undefined : 'var(--text-faint)', overflowWrap: 'anywhere' }}>
                 {formatAddress(shown.principalAddress) || NA}{shown.principalAddress.nature ? ` — ${shown.principalAddress.nature}` : ''}
               </div>
               <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', margin: '12px 0 6px' }}>
-                Additional places of business ({shown.additionalAddresses.length})
+                Additional Places of Business ({shown.additionalAddresses.length})
               </div>
-              {shown.additionalAddresses.length === 0
-                ? <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-faint)' }}>None recorded</div>
-                : (
-                  <ol style={{ margin: 0, paddingLeft: 20, fontSize: 'var(--text-sm)' }}>
-                    {shown.additionalAddresses.map((a, i) => <li key={i} style={{ overflowWrap: 'anywhere' }}>{formatAddress(a) || NA}{a.nature ? ` — ${a.nature}` : ''}</li>)}
-                  </ol>
-                )}
+              {shown.additionalAddresses.length === 0 ? (
+                <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-faint)' }}>None recorded</div>
+              ) : (
+                <ol style={{ margin: 0, paddingLeft: 20, fontSize: 'var(--text-sm)' }}>
+                  {shown.additionalAddresses.map((a, i) => (
+                    <li key={i} style={{ overflowWrap: 'anywhere' }}>{formatAddress(a) || NA}{a.nature ? ` — ${a.nature}` : ''}</li>
+                  ))}
+                </ol>
+              )}
             </div>
+
             {shown.goodsAndServices.length > 0 && (
               <div style={{ ...panel, gridColumn: '1 / -1' }}>
                 <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 6 }}>Dealing in Goods and Services ({shown.goodsAndServices.length})</div>
                 <GoodsTable rows={shown.goodsAndServices} />
               </div>
             )}
-            <Section title="Special registration (LoA / LoP)">
-              <Detail label="Valid from" value={shown.loaLopFrom ? formatDate(shown.loaLopFrom) : null} />
-              <Detail label="Valid to" value={shown.loaLopTo ? formatDate(shown.loaLopTo) : null} />
-            </Section>
           </div>
         </Card>
       )}
 
-      {/* ── Saved register ─────────────────────────────────────────────── */}
+      {/* ── Saved Taxpayer Register ───────────────────────────────────── */}
       <Card>
         <div style={{ padding: 'var(--sp-4)', borderBottom: '1px solid var(--border-subtle)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
             <div>
-              <h3 style={{ margin: 0, fontSize: 'var(--text-md)', fontWeight: 700 }}>Saved GSTIN register ({register.data?.meta.total ?? 0})</h3>
+              <h3 style={{ margin: 0, fontSize: 'var(--text-md)', fontWeight: 700 }}>
+                Saved Taxpayer Register ({register.data?.meta.total ?? 0})
+              </h3>
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
-                {filtered ? 'Showing the records that match your filters. Export saves these records.' : 'Every saved taxpayer record.'}
+                {filtered ? 'Filtered register view. Export saves matching records.' : 'Authoritative verified taxpayer records.'}
               </div>
             </div>
+
             {mayExport && (
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <Button variant="secondary" size="sm" icon={<FileSpreadsheet size={13} />} onClick={() => exportRegister('xlsx')}>Export Excel</Button>
-                <Button variant="secondary" size="sm" icon={<Download size={13} />} onClick={() => exportRegister('csv')}>Export CSV</Button>
-                {filtered && <Button variant="ghost" size="sm" onClick={() => exportRegister('xlsx', true)}>Export all records</Button>}
+                <Button variant="secondary" size="sm" icon={<FileSpreadsheet size={13} />} onClick={() => exportRegister('xlsx')}>
+                  Export Excel
+                </Button>
+                <Button variant="secondary" size="sm" icon={<Download size={13} />} onClick={() => exportRegister('csv')}>
+                  Export CSV
+                </Button>
+                {filtered && (
+                  <Button variant="ghost" size="sm" onClick={() => exportRegister('xlsx', true)}>
+                    Export All Records
+                  </Button>
+                )}
               </div>
             )}
           </div>
+
           <div style={{ display: 'flex', gap: 8, marginTop: 'var(--sp-3)', flexWrap: 'wrap' }}>
-            <Input placeholder="Search GSTIN, legal or trade name" aria-label="Search the register" value={search}
-                   onChange={(e) => { setSearch(e.target.value); setPage(1); }} style={{ flex: '1 1 220px', minWidth: 0 }} />
-            <Input placeholder="State (name or code)" aria-label="Filter by state" value={stateFilter}
-                   onChange={(e) => { setStateFilter(e.target.value); setPage(1); }} style={{ flex: '0 1 170px', minWidth: 0 }} />
-            <Select aria-label="Filter by status" value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
-                    style={{ flex: '0 1 160px' }} options={[{ value: '', label: 'All statuses' }, ...GSTIN_STATUS_OPTIONS]} />
+            <Input
+              placeholder="Search GSTIN, legal or trade name"
+              aria-label="Search the register"
+              value={search}
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+              style={{ flex: '1 1 200px', minWidth: 0 }}
+            />
+            <Input
+              placeholder="State (name or code)"
+              aria-label="Filter by state"
+              value={stateFilter}
+              onChange={(e) => { setStateFilter(e.target.value); setPage(1); }}
+              style={{ flex: '0 1 150px', minWidth: 0 }}
+            />
+            <Select
+              aria-label="Filter by status"
+              value={statusFilter}
+              onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
+              style={{ flex: '0 1 150px' }}
+              options={[{ value: '', label: 'All Statuses' }, ...GSTIN_STATUS_OPTIONS]}
+            />
+            <Select
+              aria-label="Filter by source"
+              value={sourceFilter}
+              onChange={(e) => { setSourceFilter(e.target.value); setPage(1); }}
+              style={{ flex: '0 1 150px' }}
+              options={SOURCE_FILTER_OPTIONS}
+            />
           </div>
         </div>
 
-        {register.isLoading ? <LoadingBlock label="Loading the register…" height={200} />
-          : register.error ? <ErrorState error={register.error} onRetry={() => void register.refetch()} />
-            : register.data?.data.length === 0 ? (
-              <EmptyState icon={<Building2 size={32} />} title={filtered ? 'No record matches these filters' : 'No GSTIN saved yet'}
-                          message={filtered ? 'Change or clear the filters.' : 'Search a GSTIN above, check the details, then press Save Record.'} />
-            ) : (
-              <>
-                <div style={{ overflowX: 'auto' }}>
-                  <table className="table" style={{ width: '100%', minWidth: 760 }}>
-                    <thead>
-                      <tr>
-                        <th>GSTIN / UIN</th><th>Legal name</th><th>Trade name</th><th>State</th><th>Status</th>
-                        <th>Registered on</th><th>Source</th><th>Last checked</th><th className="right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {register.data?.data.map((r) => (
-                        <tr key={r.id}>
-                          <td><span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{r.gstin}</span></td>
-                          <td><div style={{ fontWeight: 600 }}>{r.legalName}</div>{r.taxpayerType && <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.taxpayerType}</div>}</td>
-                          <td>{r.tradeName || '—'}</td>
-                          <td>{r.principalAddress.state || r.stateJurisdiction.state || r.gstinState || '—'}</td>
-                          <td><Badge tone={statusTone(r.status)}>{statusLabel(r.status)}</Badge></td>
-                          <td>{r.registrationDate ? formatDate(r.registrationDate) : '—'}</td>
-                          <td style={{ fontSize: 'var(--text-xs)' }}>{SOURCE_WORD[r.sourceProvider] ?? r.sourceProvider}</td>
-                          <td>{r.lookupTimestamp ? when(r.lookupTimestamp) : '—'}</td>
-                          <td className="right">
-                            <Button size="xs" variant="ghost" icon={<Eye size={12} />} onClick={() => { setSelected(r); window.scrollTo({ top: 0, behavior: 'smooth' }); }}>View</Button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+        {register.isLoading ? (
+          <LoadingBlock label="Loading taxpayer register…" height={200} />
+        ) : register.error ? (
+          <ErrorState error={register.error} onRetry={() => void register.refetch()} />
+        ) : register.data?.data.length === 0 ? (
+          <EmptyState
+            icon={<Building2 size={32} />}
+            title={filtered ? 'No taxpayer matches these filters' : 'Taxpayer register is empty'}
+            message={filtered ? 'Try clearing or modifying your filter criteria.' : 'Search a GSTIN above, verify details, and save to database.'}
+          />
+        ) : (
+          <>
+            <div style={{ overflowX: 'auto' }}>
+              <table className="table" style={{ width: '100%', minWidth: 800 }}>
+                <thead>
+                  <tr>
+                    <th>GSTIN / UIN</th>
+                    <th>Legal Name</th>
+                    <th>Trade Name</th>
+                    <th>State</th>
+                    <th>Status</th>
+                    <th>Source</th>
+                    <th>Last Verified</th>
+                    <th className="right">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {register.data?.data.map((r) => (
+                    <tr key={r.id}>
+                      <td>
+                        <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}>{r.gstin}</span>
+                        {r.pan && <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>PAN: {r.pan}</div>}
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{r.legalName}</div>
+                        {r.taxpayerType && <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.taxpayerType}</div>}
+                      </td>
+                      <td>{r.tradeName || '—'}</td>
+                      <td>{r.principalAddress.state || r.stateJurisdiction.state || r.gstinState || '—'}</td>
+                      <td>
+                        <Badge tone={statusTone(r.status)}>{statusLabel(r.status)}</Badge>
+                      </td>
+                      <td>
+                        <Badge tone={r.sourceProvider === 'CLEARTAX' || r.sourceProvider === 'SANDBOX' ? 'success' : 'neutral'}>
+                          {r.sourceProvider === 'CLEARTAX' ? 'ClearTax API' : r.sourceProvider === 'SANDBOX' ? 'Sandbox API' : r.sourceProvider === 'OFFICIAL_PORTAL' ? 'Official Portal' : 'Manual Entry'}
+                        </Badge>
+                      </td>
+                      <td style={{ fontSize: 'var(--text-xs)' }}>
+                        {r.lookupTimestamp ? when(r.lookupTimestamp) : '—'}
+                      </td>
+                      <td className="right">
+                        <div style={{ display: 'inline-flex', gap: 4 }}>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            icon={<Eye size={12} />}
+                            onClick={() => { setSelected(r); window.scrollTo({ top: 0, behavior: 'smooth' }); }}
+                          >
+                            View
+                          </Button>
+                          {mayEdit && (
+                            <Button
+                              size="xs"
+                              variant="secondary"
+                              icon={<Edit3 size={12} />}
+                              onClick={() => openForm(r)}
+                            >
+                              Edit
+                            </Button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {register.data?.meta && register.data.meta.totalPages > 1 && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: 'var(--sp-3) var(--sp-4)', borderTop: '1px solid var(--border-subtle)', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
+                  Page {register.data.meta.page} of {register.data.meta.totalPages} ({register.data.meta.total} total taxpayers)
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <Button size="sm" variant="secondary" disabled={!register.data.meta.hasPrev} onClick={() => setPage((p) => Math.max(1, p - 1))}>
+                    Previous
+                  </Button>
+                  <Button size="sm" variant="secondary" disabled={!register.data.meta.hasNext} onClick={() => setPage((p) => p + 1)}>
+                    Next
+                  </Button>
                 </div>
-                {register.data?.meta && register.data.meta.totalPages > 1 && (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: 'var(--sp-3) var(--sp-4)', borderTop: '1px solid var(--border-subtle)', gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
-                      Page {register.data.meta.page} of {register.data.meta.totalPages} ({register.data.meta.total} records)
-                    </span>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <Button size="sm" variant="secondary" disabled={!register.data.meta.hasPrev} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</Button>
-                      <Button size="sm" variant="secondary" disabled={!register.data.meta.hasNext} onClick={() => setPage((p) => p + 1)}>Next</Button>
-                    </div>
-                  </div>
-                )}
-              </>
+              </div>
             )}
+          </>
+        )}
       </Card>
 
-      {/* ── Save / Update form ─────────────────────────────────────────── */}
+      {/* ── Grouped Taxpayer Form Modal ──────────────────────────────── */}
       <Modal
         open={modalOpen}
         onClose={() => { if (!save.isPending) setModalOpen(false); }}
-        title={form.fetched ? `Review ${form.gstin} before saving` : editing ? `Update ${editing.gstin}` : 'Save GSTIN Record'}
+        title={form.fetched ? `Review Taxpayer: ${form.gstin}` : editing ? `Update Taxpayer: ${editing.gstin}` : 'Enter Taxpayer Details'}
         subtitle={form.fetched
-          ? `Fetched from ${form.fetched.providerName} at ${when(form.fetched.fetchedAt)}. Change a value only if you know it is wrong; the change is recorded.`
-          : 'Enter what the official GST portal shows. Leave a field empty if the portal does not show it.'}
+          ? `Auto-populated from ${form.fetched.providerName} at ${when(form.fetched.fetchedAt)}. Fields with badges indicate source data.`
+          : 'Enter details verified from the official GST portal or registration certificate.'}
         size="xl"
         busy={save.isPending}
         footer={
-          <>
-            <Button variant="secondary" onClick={() => setModalOpen(false)} disabled={save.isPending}>Cancel</Button>
-            <Button variant="primary" onClick={submit} disabled={save.isPending}>
-              {save.isPending ? 'Saving…' : editing ? 'Update Record' : 'Save Record'}
-            </Button>
-          </>
+          <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
+            <div>
+              {form.fetched ? (
+                <Badge tone="success">Source: {form.fetched.providerName} (Auto-filled)</Badge>
+              ) : (
+                <Badge tone="info">Source: {form.sourceProvider === 'OFFICIAL_PORTAL' ? 'Official GST Portal' : 'Manual Entry'}</Badge>
+              )}
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <Button variant="secondary" onClick={() => setModalOpen(false)} disabled={save.isPending}>
+                Cancel
+              </Button>
+              <Button variant="primary" icon={<Save size={14} />} onClick={submit} disabled={save.isPending}>
+                {save.isPending ? 'Saving…' : editing ? 'Update Taxpayer' : 'Save to Database'}
+              </Button>
+            </div>
+          </div>
         }
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-4)' }}>
           {formError && <div ref={formErrorRef}><Banner tone="danger">{formError}</Banner></div>}
-          {form.fetched && editing && (
-            <Banner tone="info">Saved values the source does not return (e.g. goods and services, Aadhaar, core business activity) are filled in from the saved record. The record is saved as this form shows it: a value you clear is cleared.</Banner>
-          )}
 
           {!form.fetched && (
             <details style={{ ...panel, fontSize: 'var(--text-sm)' }}>
               <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><ClipboardPaste size={13} /> Optional: paste details copied from the portal</span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <ClipboardPaste size={13} /> Optional: Quick-paste portal JSON response
+                </span>
               </summary>
               <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <Textarea rows={3} value={pasteText} onChange={(e) => setPasteText(e.target.value)} aria-label="Pasted portal details"
-                          placeholder='{"lgnm": "...", "sts": "Active", "rgdt": "01/07/2017", ...}' style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }} />
-                <div><Button size="xs" variant="secondary" onClick={applyPaste} disabled={!pasteText.trim()}>Fill the form</Button></div>
-                {pasteNote && <div style={{ color: 'var(--text-muted)' }}>{pasteNote}</div>}
+                <Textarea
+                  rows={3}
+                  value={pasteText}
+                  onChange={(e) => setPasteText(e.target.value)}
+                  placeholder='{"lgnm": "COMPANY NAME", "sts": "Active", "rgdt": "01/07/2017", ...}'
+                  style={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--text-xs)' }}
+                />
+                <div>
+                  <Button size="xs" variant="secondary" onClick={applyPaste} disabled={!pasteText.trim()}>
+                    Parse & Populate Form
+                  </Button>
+                </div>
+                {pasteNote && <div style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)' }}>{pasteNote}</div>}
               </div>
             </details>
           )}
 
-          <div style={grid}>
-            <Field label="GSTIN / UIN" required error={form.gstin && gstinProblem(form.gstin) ? gstinProblem(form.gstin)! : undefined}>
-              <Input value={form.gstin} maxLength={20} disabled={Boolean(editing) || Boolean(form.fetched)} style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}
-                     onChange={(e) => set('gstin', e.target.value.toUpperCase())} />
-            </Field>
-            <Field label="GSTIN/UIN status" required>
-              <Select value={form.status} onChange={(e) => set('status', e.target.value)} placeholder="Choose the status" options={[...GSTIN_STATUS_OPTIONS]} />
-            </Field>
-            {form.fetched ? (
-              <Field label="Source"><Input value={form.fetched.providerName} disabled /></Field>
-            ) : (
-              <Field label="Source">
-                <Select value={form.sourceProvider} onChange={(e) => set('sourceProvider', e.target.value as FormState['sourceProvider'])}
-                        options={[
-                          // Editing a saved record: keeping its source is not a new check, so its check time stays too.
-                          ...(editing ? [{ value: 'UNCHANGED', label: `Keep: ${SOURCE_WORD[editing.sourceProvider] ?? editing.sourceProvider}${editing.lookupTimestamp ? `, checked ${when(editing.lookupTimestamp)}` : ''} (this edit is recorded)` }] : []),
-                          { value: 'OFFICIAL_PORTAL', label: 'Read on the official GST portal now' },
-                          { value: 'MANUAL_ENTRY', label: 'From a document (e.g. certificate)' },
-                        ]} />
+          {/* Group 1: Identity & Structure */}
+          <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 'var(--sp-3)' }}>
+            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 8, color: 'var(--text-primary)', display: 'flex', justifyContent: 'space-between' }}>
+              <span>1. Identity & Organization</span>
+              {form.fetched && <Badge tone="success">Auto-filled</Badge>}
+            </div>
+            <div style={grid}>
+              <Field label="GSTIN / UIN" required error={form.gstin && gstinProblem(form.gstin) ? gstinProblem(form.gstin)! : undefined}>
+                <Input
+                  value={form.gstin}
+                  maxLength={15}
+                  disabled={Boolean(editing) || Boolean(form.fetched)}
+                  style={{ fontFamily: 'var(--font-mono)', fontWeight: 700 }}
+                  onChange={(e) => set('gstin', e.target.value.toUpperCase())}
+                />
               </Field>
-            )}
-          </div>
-          <div style={grid}>
-            <Field label="Legal Name of Business" required><Input value={form.legalName} onChange={(e) => set('legalName', e.target.value)} /></Field>
-            <Field label="Trade Name"><Input value={form.tradeName} onChange={(e) => set('tradeName', e.target.value)} /></Field>
-          </div>
-          <div style={grid}>
-            <Field label="Effective Date of Registration"><Input type="date" value={form.registrationDate} onChange={(e) => set('registrationDate', e.target.value)} /></Field>
-            <Field label="Constitution of Business"><Input value={form.constitutionOfBusiness} placeholder="e.g. Private Limited Company" onChange={(e) => set('constitutionOfBusiness', e.target.value)} /></Field>
-            <Field label="Taxpayer Type">
-              <Input value={form.taxpayerType} maxLength={200} list="gstin-taxpayer-types" placeholder="e.g. Regular" onChange={(e) => set('taxpayerType', e.target.value)} />
-              <datalist id="gstin-taxpayer-types">{TAXPAYER_TYPES.map((t) => <option key={t} value={t} />)}</datalist>
-            </Field>
-            <Field label="Cancellation Date"><Input type="date" value={form.cancellationDate} onChange={(e) => set('cancellationDate', e.target.value)} /></Field>
-            <Field label="Aadhaar Authenticated"><Select value={form.aadhaarAuthenticated} onChange={(e) => set('aadhaarAuthenticated', e.target.value)} options={[...YES_NO_OPTIONS]} /></Field>
-            <Field label="e-KYC Verified"><Select value={form.ekycVerified} onChange={(e) => set('ekycVerified', e.target.value)} options={[...YES_NO_OPTIONS]} /></Field>
-            <Field label="e-Invoice enabled"><Select value={form.einvoiceStatus} onChange={(e) => set('einvoiceStatus', e.target.value)} options={[...YES_NO_OPTIONS]} /></Field>
-            <Field label="Return filing frequency"><Input value={form.filingFrequency} placeholder="e.g. MONTHLY" onChange={(e) => set('filingFrequency', e.target.value)} /></Field>
-            <Field label="Registration last updated (GST)"><Input type="date" value={form.gstLastUpdated} onChange={(e) => set('gstLastUpdated', e.target.value)} /></Field>
-          </div>
-          <div style={grid}>
-            <Field label="Nature of Core Business Activity"><Input value={form.coreBusinessActivity} placeholder="e.g. Service Provider and Others" onChange={(e) => set('coreBusinessActivity', e.target.value)} /></Field>
-          </div>
-          <div style={grid}>
-            <Field label="Nature of Business Activities" hint="One per line"><Textarea rows={3} value={form.natureOfBusiness} onChange={(e) => set('natureOfBusiness', e.target.value)} /></Field>
-            <Field label="Additional Trade Names" hint="One per line"><Textarea rows={3} value={form.additionalTradeNames} onChange={(e) => set('additionalTradeNames', e.target.value)} /></Field>
-            <Field label="Dealing in Goods and Services" hint="One per line: HSN/SAC - Description (e.g. 8536 - Electrical switches)">
-              <Textarea rows={3} value={form.goodsAndServices} onChange={(e) => set('goodsAndServices', e.target.value)} />
-            </Field>
-          </div>
 
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 6 }}>State jurisdiction</div>
-            <div style={grid}>
-              {STATE_PARTS.map(([k, label]) => (
-                <Field key={k} label={label}><Input value={form.stateJurisdiction[k] ?? ''} onChange={(e) => setPart('stateJurisdiction', k, e.target.value)} /></Field>
-              ))}
-              <Field label="As returned by the source"><Input value={form.stateJurisdiction.text ?? ''} onChange={(e) => setPart('stateJurisdiction', 'text', e.target.value)} /></Field>
-              <Field label="Code"><Input value={form.stateJurisdiction.code ?? ''} onChange={(e) => setPart('stateJurisdiction', 'code', e.target.value)} /></Field>
-            </div>
-          </div>
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 6 }}>Central jurisdiction</div>
-            <div style={grid}>
-              {CENTRAL_PARTS.map(([k, label]) => (
-                <Field key={k} label={label}><Input value={form.centralJurisdiction[k] ?? ''} onChange={(e) => setPart('centralJurisdiction', k, e.target.value)} /></Field>
-              ))}
-              <Field label="As returned by the source"><Input value={form.centralJurisdiction.text ?? ''} onChange={(e) => setPart('centralJurisdiction', 'text', e.target.value)} /></Field>
-              <Field label="Code"><Input value={form.centralJurisdiction.code ?? ''} onChange={(e) => setPart('centralJurisdiction', 'code', e.target.value)} /></Field>
+              <Field label="Legal Name of Business" required>
+                <Input value={form.legalName} onChange={(e) => set('legalName', e.target.value)} />
+              </Field>
+
+              <Field label="Trade Name">
+                <Input value={form.tradeName} onChange={(e) => set('tradeName', e.target.value)} />
+              </Field>
+
+              <Field label="Taxpayer Type">
+                <Input
+                  value={form.taxpayerType}
+                  maxLength={200}
+                  list="gstin-taxpayer-types"
+                  placeholder="e.g. Regular"
+                  onChange={(e) => set('taxpayerType', e.target.value)}
+                />
+                <datalist id="gstin-taxpayer-types">{TAXPAYER_TYPES.map((t) => <option key={t} value={t} />)}</datalist>
+              </Field>
+
+              <Field label="Constitution of Business">
+                <Input
+                  value={form.constitutionOfBusiness}
+                  placeholder="e.g. Private Limited Company"
+                  onChange={(e) => set('constitutionOfBusiness', e.target.value)}
+                />
+              </Field>
+
+              <Field label="Source Reference">
+                {form.fetched ? (
+                  <Input value={form.fetched.providerName} disabled />
+                ) : (
+                  <Select
+                    value={form.sourceProvider}
+                    onChange={(e) => set('sourceProvider', e.target.value as FormState['sourceProvider'])}
+                    options={[
+                      ...(editing ? [{ value: 'UNCHANGED', label: `Keep: ${SOURCE_WORD[editing.sourceProvider] ?? editing.sourceProvider}` }] : []),
+                      { value: 'OFFICIAL_PORTAL', label: 'Official GST Portal' },
+                      { value: 'MANUAL_ENTRY', label: 'Manual Entry (Certificate)' },
+                    ]}
+                  />
+                )}
+              </Field>
             </div>
           </div>
 
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 6 }}>Principal place of business</div>
+          {/* Group 2: Registration Details */}
+          <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 'var(--sp-3)' }}>
+            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 8, color: 'var(--text-primary)' }}>
+              2. Registration & Status
+            </div>
+            <div style={grid}>
+              <Field label="GSTIN Status" required>
+                <Select value={form.status} onChange={(e) => set('status', e.target.value)} placeholder="Choose status" options={[...GSTIN_STATUS_OPTIONS]} />
+              </Field>
+
+              <Field label="Effective Registration Date">
+                <Input type="date" value={form.registrationDate} onChange={(e) => set('registrationDate', e.target.value)} />
+              </Field>
+
+              <Field label="Cancellation Date">
+                <Input type="date" value={form.cancellationDate} onChange={(e) => set('cancellationDate', e.target.value)} />
+              </Field>
+
+              <Field label="Return Filing Frequency">
+                <Input value={form.filingFrequency} placeholder="e.g. MONTHLY" onChange={(e) => set('filingFrequency', e.target.value)} />
+              </Field>
+
+              <Field label="Registration Last Updated (GST)">
+                <Input type="date" value={form.gstLastUpdated} onChange={(e) => set('gstLastUpdated', e.target.value)} />
+              </Field>
+            </div>
+          </div>
+
+          {/* Group 3: Principal Place of Business */}
+          <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 'var(--sp-3)' }}>
+            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 8, color: 'var(--text-primary)' }}>
+              3. Principal Place of Business
+            </div>
             <div style={grid}>
               {ADDRESS_PARTS.map(({ key, label }) => (
                 <Field key={key} label={label}>
-                  <Input value={form.principalAddress[key] ?? ''} maxLength={key === 'pincode' ? 6 : undefined}
-                         onChange={(e) => setPart('principalAddress', key, key === 'pincode' ? e.target.value.replace(/\D/g, '') : e.target.value)} />
+                  <Input
+                    value={form.principalAddress[key] ?? ''}
+                    maxLength={key === 'pincode' ? 6 : undefined}
+                    onChange={(e) => setPart('principalAddress', key, key === 'pincode' ? e.target.value.replace(/\D/g, '') : e.target.value)}
+                  />
                 </Field>
               ))}
             </div>
           </div>
 
-          <div>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
-              <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)' }}>Additional places of business ({form.additionalAddresses.length})</div>
-              <Button size="xs" variant="secondary" icon={<Plus size={12} />} onClick={() => set('additionalAddresses', [...form.additionalAddresses, {}])}>Add a place</Button>
+          {/* Group 4: Business Information & Goods/Services */}
+          <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 'var(--sp-3)' }}>
+            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 8, color: 'var(--text-primary)' }}>
+              4. Business Activities & Commodities
             </div>
-            {form.additionalAddresses.map((a, i) => (
-              <div key={i} style={{ ...panel, marginBottom: 8 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-                  <span style={{ fontWeight: 600, fontSize: 'var(--text-sm)' }}>Place {i + 1}</span>
-                  <Button size="xs" variant="ghost" icon={<Trash2 size={12} />} aria-label={`Remove place ${i + 1}`}
-                          onClick={() => set('additionalAddresses', form.additionalAddresses.filter((_, j) => j !== i))}>Remove</Button>
-                </div>
-                <div style={grid}>
-                  {ADDRESS_PARTS.map(({ key, label }) => (
-                    <Field key={key} label={label}>
-                      <Input value={a[key] ?? ''} maxLength={key === 'pincode' ? 6 : undefined}
-                             onChange={(e) => setPlace(i, key, key === 'pincode' ? e.target.value.replace(/\D/g, '') : e.target.value)} />
-                    </Field>
-                  ))}
-                </div>
-              </div>
-            ))}
+            <div style={grid}>
+              <Field label="Nature of Core Business Activity">
+                <Input value={form.coreBusinessActivity} placeholder="e.g. Manufacturer, Trader" onChange={(e) => set('coreBusinessActivity', e.target.value)} />
+              </Field>
+            </div>
+            <div style={{ ...grid, marginTop: 8 }}>
+              <Field label="Nature of Business Activities" hint="One per line">
+                <Textarea rows={3} value={form.natureOfBusiness} onChange={(e) => set('natureOfBusiness', e.target.value)} />
+              </Field>
+              <Field label="Additional Trade Names" hint="One per line">
+                <Textarea rows={3} value={form.additionalTradeNames} onChange={(e) => set('additionalTradeNames', e.target.value)} />
+              </Field>
+              <Field label="Goods & Services (HSN/SAC)" hint="e.g. 8536 - Electrical switches">
+                <Textarea rows={3} value={form.goodsAndServices} onChange={(e) => set('goodsAndServices', e.target.value)} />
+              </Field>
+            </div>
           </div>
 
-          <div>
-            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 6 }}>Special registration (LoA / LoP)</div>
+          {/* Group 5: Jurisdictions */}
+          <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 'var(--sp-3)' }}>
+            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 8, color: 'var(--text-primary)' }}>
+              5. Tax Jurisdictions
+            </div>
+            <div style={{ fontWeight: 600, fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginBottom: 4 }}>State Jurisdiction</div>
             <div style={grid}>
-              <Field label="Valid from"><Input type="date" value={form.loaLopFrom} onChange={(e) => set('loaLopFrom', e.target.value)} /></Field>
-              <Field label="Valid to"><Input type="date" value={form.loaLopTo} onChange={(e) => set('loaLopTo', e.target.value)} /></Field>
+              {STATE_PARTS.map(([k, label]) => (
+                <Field key={k} label={label}>
+                  <Input value={form.stateJurisdiction[k] ?? ''} onChange={(e) => setPart('stateJurisdiction', k, e.target.value)} />
+                </Field>
+              ))}
+              <Field label="Source Text">
+                <Input value={form.stateJurisdiction.text ?? ''} onChange={(e) => setPart('stateJurisdiction', 'text', e.target.value)} />
+              </Field>
+              <Field label="Code">
+                <Input value={form.stateJurisdiction.code ?? ''} onChange={(e) => setPart('stateJurisdiction', 'code', e.target.value)} />
+              </Field>
+            </div>
+
+            <div style={{ fontWeight: 600, fontSize: 'var(--text-xs)', color: 'var(--text-muted)', margin: '12px 0 4px' }}>Central Jurisdiction</div>
+            <div style={grid}>
+              {CENTRAL_PARTS.map(([k, label]) => (
+                <Field key={k} label={label}>
+                  <Input value={form.centralJurisdiction[k] ?? ''} onChange={(e) => setPart('centralJurisdiction', k, e.target.value)} />
+                </Field>
+              ))}
+              <Field label="Source Text">
+                <Input value={form.centralJurisdiction.text ?? ''} onChange={(e) => setPart('centralJurisdiction', 'text', e.target.value)} />
+              </Field>
+              <Field label="Code">
+                <Input value={form.centralJurisdiction.code ?? ''} onChange={(e) => setPart('centralJurisdiction', 'code', e.target.value)} />
+              </Field>
             </div>
           </div>
-          {editing && !form.fetched && (
-            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
-              Saving replaces the stored details with this form: a field you empty is cleared. If someone else changed this record after you opened it, the save is refused and you are asked to reload.
+
+          {/* Group 6: Compliance & Additional Locations */}
+          <div style={{ border: '1px solid var(--border-subtle)', borderRadius: 8, padding: 'var(--sp-3)' }}>
+            <div style={{ fontWeight: 700, fontSize: 'var(--text-sm)', marginBottom: 8, color: 'var(--text-primary)' }}>
+              6. Compliance Verification & Flags
             </div>
-          )}
+            <div style={grid}>
+              <Field label="Aadhaar Authenticated">
+                <Select value={form.aadhaarAuthenticated} onChange={(e) => set('aadhaarAuthenticated', e.target.value)} options={[...YES_NO_OPTIONS]} />
+              </Field>
+              <Field label="e-KYC Verified">
+                <Select value={form.ekycVerified} onChange={(e) => set('ekycVerified', e.target.value)} options={[...YES_NO_OPTIONS]} />
+              </Field>
+              <Field label="e-Invoice Enabled">
+                <Select value={form.einvoiceStatus} onChange={(e) => set('einvoiceStatus', e.target.value)} options={[...YES_NO_OPTIONS]} />
+              </Field>
+              <Field label="LoA / LoP Valid From">
+                <Input type="date" value={form.loaLopFrom} onChange={(e) => set('loaLopFrom', e.target.value)} />
+              </Field>
+              <Field label="LoA / LoP Valid To">
+                <Input type="date" value={form.loaLopTo} onChange={(e) => set('loaLopTo', e.target.value)} />
+              </Field>
+            </div>
+
+            {/* Additional places of business */}
+            <div style={{ marginTop: 12 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <span style={{ fontWeight: 600, fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
+                  Additional Places of Business ({form.additionalAddresses.length})
+                </span>
+                <Button size="xs" variant="secondary" icon={<Plus size={12} />} onClick={() => set('additionalAddresses', [...form.additionalAddresses, {}])}>
+                  Add Place
+                </Button>
+              </div>
+              {form.additionalAddresses.map((a, i) => (
+                <div key={i} style={{ ...panel, marginBottom: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                    <span style={{ fontWeight: 600, fontSize: 'var(--text-sm)' }}>Place {i + 1}</span>
+                    <Button size="xs" variant="ghost" icon={<Trash2 size={12} />} onClick={() => set('additionalAddresses', form.additionalAddresses.filter((_, j) => j !== i))}>
+                      Remove
+                    </Button>
+                  </div>
+                  <div style={grid}>
+                    {ADDRESS_PARTS.map(({ key, label }) => (
+                      <Field key={key} label={label}>
+                        <Input
+                          value={a[key] ?? ''}
+                          maxLength={key === 'pincode' ? 6 : undefined}
+                          onChange={(e) => setPlace(i, key, key === 'pincode' ? e.target.value.replace(/\D/g, '') : e.target.value)}
+                        />
+                      </Field>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       </Modal>
+
+      {/* ── Admin Provider Settings Modal ────────────────────────────── */}
+      <ProviderSettingsModal
+        open={providerSettingsOpen}
+        onClose={() => setProviderSettingsOpen(false)}
+        info={info}
+        onCheck={() => checkConnection.mutate()}
+        checking={checkConnection.isPending}
+        result={checkResult}
+      />
     </>
   );
 }

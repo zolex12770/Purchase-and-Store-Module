@@ -9,10 +9,26 @@
  */
 
 const CHARSET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-const STATE_CODES = new Set([
-  '01', '02', '03', '04', '05', '06', '07', '08', '09', '10', '11', '12', '13', '14', '15', '16', '17', '18', '19', '20',
-  '21', '22', '23', '24', '25', '26', '27', '28', '29', '30', '31', '32', '33', '34', '35', '36', '37', '38', '97', '99',
-]);
+
+export const GST_STATE_CODES: Record<string, string> = {
+  '01': 'Jammu and Kashmir', '02': 'Himachal Pradesh', '03': 'Punjab', '04': 'Chandigarh',
+  '05': 'Uttarakhand', '06': 'Haryana', '07': 'Delhi', '08': 'Rajasthan',
+  '09': 'Uttar Pradesh', '10': 'Bihar', '11': 'Sikkim', '12': 'Arunachal Pradesh',
+  '13': 'Nagaland', '14': 'Manipur', '15': 'Mizoram', '16': 'Tripura',
+  '17': 'Meghalaya', '18': 'Assam', '19': 'West Bengal', '20': 'Jharkhand',
+  '21': 'Odisha', '22': 'Chhattisgarh', '23': 'Madhya Pradesh', '24': 'Gujarat',
+  '25': 'Daman and Diu', '26': 'Dadra and Nagar Haveli and Daman and Diu',
+  '27': 'Maharashtra', '28': 'Andhra Pradesh (Old)', '29': 'Karnataka', '30': 'Goa',
+  '31': 'Lakshadweep', '32': 'Kerala', '33': 'Tamil Nadu', '34': 'Puducherry',
+  '35': 'Andaman and Nicobar Islands', '36': 'Telangana', '37': 'Andhra Pradesh',
+  '38': 'Ladakh', '97': 'Other Territory', '99': 'Centre Jurisdiction',
+};
+
+const STATE_CODES = new Set(Object.keys(GST_STATE_CODES));
+
+export function stateNameFromCode(code: string): string {
+  return GST_STATE_CODES[code] ?? code;
+}
 
 export function normalizeGstin(input: string): string {
   return input.replace(/\s+/g, '').toUpperCase();
@@ -145,9 +161,22 @@ export const LOOKUP_ERROR_TITLES: Record<LookupErrorCode, string> = {
 
 /* ── Connecting a provider (GET /gstin/provider, POST /gstin/provider/check) ─── */
 
+export type VerificationState = 'CONNECTED' | 'NOT_CONNECTED' | 'CONNECTION_ERROR' | 'NOT_VERIFIED';
+
+export interface GstinSummary {
+  totalRecords: number;
+  autoFetchedCount: number;
+  manualEntryCount: number;
+  activeCount: number;
+  flaggedCount: number;
+}
+
 /** Where automatic lookup stands. Setting NAMES only; the keys never leave the server. */
 export interface ProviderInfo {
   connected: boolean;
+  verificationState?: VerificationState;
+  lastTestedAt?: string | null;
+  lastError?: string | null;
   provider: string;
   providerName: string;
   /** The provider GST_API_PROVIDER names (its code), 'UNKNOWN' for a name this build has no connector for, or null. */
@@ -161,15 +190,23 @@ export interface ProviderInfo {
   restartNeeded: boolean;
 }
 export type ConnectionCheckResult =
-  | { ok: true; environment: 'LIVE' | 'TEST'; message: string; provider?: string; providerName?: string }
-  | { ok: false; code: string; message: string; missing?: string[] };
+  | { ok: true; environment: 'LIVE' | 'TEST'; message: string; provider?: string; providerName?: string; verificationState?: VerificationState }
+  | { ok: false; code: string; message: string; missing?: string[]; verificationState?: VerificationState };
 
-/** The status shown next to the page title. */
-export function providerBadge(info: ProviderInfo | null | undefined): { tone: 'success' | 'warning' | 'neutral'; label: string } {
-  if (!info) return { tone: 'neutral', label: 'Automatic lookup: checking…' };
-  if (!info.connected) return { tone: 'neutral', label: 'Automatic lookup: not connected' };
-  if (info.environment === 'TEST') return { tone: 'warning', label: `Automatic lookup: ${info.providerName} (test keys — sample data)` };
-  return { tone: 'success', label: `Automatic lookup: ${info.providerName}` };
+/** The truthful status shown next to the page title. */
+export function providerBadge(info: ProviderInfo | null | undefined): { tone: 'success' | 'warning' | 'danger' | 'neutral'; label: string } {
+  if (!info) return { tone: 'neutral', label: 'Not Connected' };
+  const vs = info.verificationState ?? (info.connected ? 'CONNECTED' : 'NOT_CONNECTED');
+  if (vs === 'CONNECTED') {
+    return { tone: 'success', label: `Connected · ${info.providerName}${info.environment === 'TEST' ? ' (Test Keys)' : ''}` };
+  }
+  if (vs === 'CONNECTION_ERROR') {
+    return { tone: 'danger', label: 'Connection Error' };
+  }
+  if (vs === 'NOT_VERIFIED') {
+    return { tone: 'warning', label: `Not Verified · ${info.providerName}` };
+  }
+  return { tone: 'neutral', label: 'Not Connected' };
 }
 
 /** The lines an administrator adds to the server's settings file (placeholders, never values). */

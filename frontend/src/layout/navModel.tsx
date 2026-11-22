@@ -144,6 +144,7 @@ export const NAV: NavEntry[] = [
     label: 'Inventory & stock', icon: <Boxes size={16} />, base: '/inventory', hue: 'var(--module-inventory)',
     items: [
       { to: '/inventory?tab=overview', label: 'Overview', icon: <LayoutDashboard size={14} />, ...INVENTORY_TAB.view },
+      { to: '/inventory?tab=movement-decision', label: 'Stock movement & decision', icon: <ArrowLeftRight size={14} />, ...INVENTORY_TAB.view },
       { to: '/inventory?tab=rm', label: 'Raw material (RM)', icon: <Layers size={14} />, ...INVENTORY_TAB.category, section: 'Stock by category' },
       { to: '/inventory?tab=fg', label: 'Finished goods (FG)', icon: <PackageCheck size={14} />, ...INVENTORY_TAB.category, section: 'Stock by category' },
       { to: '/inventory?tab=wip', label: 'Work in progress (WIP)', icon: <Factory size={14} />, ...INVENTORY_TAB.category, section: 'Stock by category' },

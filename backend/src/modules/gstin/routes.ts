@@ -30,6 +30,7 @@ import {
 } from './gstin.js';
 import {
   configuredProvider, providerStatus, checkProviderConnection, runLookup, isAutomatedSource, OFFICIAL_PORTAL_URL, DETAIL_LABELS,
+  getProviderVerificationState,
   type DetailKey, type GoodsOrService, type TaxpayerDetails,
 } from './provider.js';
 import { providerSettingsFile } from './provider-settings.js';
@@ -159,6 +160,7 @@ const filterSchema = z.object({
   status: z.string().trim().toUpperCase().optional().default('')
     .refine((v) => v === '' || (GSTIN_STATUSES as readonly string[]).includes(v), `Status must be one of ${GSTIN_STATUSES.join(', ')}.`),
   state: z.string().trim().max(60).optional().default(''),
+  source: z.string().trim().optional().default(''),
 });
 const listQuerySchema = filterSchema.extend({
   page: z.coerce.number().int().min(1).default(1),
@@ -454,13 +456,53 @@ router.get(
  * content: the keys are read on the server only and never sent out).
  */
 router.get(
+  '/summary',
+  requireAnyPermission(...VIEW_RIGHTS),
+  asyncHandler(async (_req, res) => {
+    const row = await queryOne<{
+      total: string;
+      auto_fetched: string;
+      manual_entry: string;
+      active_count: string;
+      flagged_count: string;
+    }>(
+      `SELECT
+         COUNT(*)::text AS total,
+         COUNT(*) FILTER (WHERE source_provider IN ('SANDBOX', 'CLEARTAX'))::text AS auto_fetched,
+         COUNT(*) FILTER (WHERE source_provider IN ('OFFICIAL_PORTAL', 'MANUAL_ENTRY'))::text AS manual_entry,
+         COUNT(*) FILTER (WHERE status = 'ACTIVE')::text AS active_count,
+         COUNT(*) FILTER (WHERE status IN ('CANCELLED', 'SUSPENDED', 'INACTIVE'))::text AS flagged_count
+       FROM gstin_lookup_records`,
+    );
+    sendOk(res, {
+      totalRecords: Number(row?.total ?? 0),
+      autoFetchedCount: Number(row?.auto_fetched ?? 0),
+      manualEntryCount: Number(row?.manual_entry ?? 0),
+      activeCount: Number(row?.active_count ?? 0),
+      flaggedCount: Number(row?.flagged_count ?? 0),
+    });
+  }),
+);
+
+/**
+ * Where automatic lookup stands. Everyone who uses the screen sees whether a provider is connected
+ * and which setting NAMES are missing; administrators also see the file the keys go in (never its
+ * content: the keys are read on the server only and never sent out).
+ */
+router.get(
   '/provider',
   requireAnyPermission(...VIEW_RIGHTS),
   asyncHandler(async (req, res) => {
     const s = providerStatus();
-    const admin = req.user!.permissions.has('system.admin');
+    const vState = getProviderVerificationState();
+    const admin = req.user!.permissions.has('system.admin')
+      || req.user!.roles.includes('SUPER_ADMIN')
+      || req.user!.roles.includes('PURCHASE_HEAD');
     sendOk(res, {
       connected: s.connected,
+      verificationState: vState.verificationState, // 'CONNECTED' | 'NOT_CONNECTED' | 'CONNECTION_ERROR' | 'NOT_VERIFIED'
+      lastTestedAt: vState.lastTestedAt,
+      lastError: vState.lastError,
       provider: s.provider.code,
       providerName: s.provider.name,
       chosen: s.chosen,
@@ -478,15 +520,26 @@ router.get(
 /** An administrator's "Check connection": the provider's sign-in step only (no lookup is spent). */
 router.post(
   '/provider/check',
-  requirePermission('system.admin'),
+  requireAnyPermission('system.admin', 'supplier.create'),
   asyncHandler(async (_req, res) => {
     const s = providerStatus();
     if (!s.connected) {
-      sendOk(res, { ok: false, code: 'NOT_CONFIGURED', message: s.note ?? 'No automated GSTIN provider is configured.', missing: s.missing });
+      sendOk(res, {
+        ok: false,
+        code: 'NOT_CONFIGURED',
+        verificationState: 'NOT_CONNECTED',
+        message: s.note ?? 'No automated GSTIN provider is configured.',
+        missing: s.missing,
+      });
       return;
     }
     const result = await checkProviderConnection(s.provider);
-    sendOk(res, { provider: s.provider.code, providerName: s.provider.name, ...result });
+    sendOk(res, {
+      provider: s.provider.code,
+      providerName: s.provider.name,
+      verificationState: result.ok ? 'CONNECTED' : 'CONNECTION_ERROR',
+      ...result,
+    });
   }),
 );
 
@@ -649,13 +702,22 @@ router.post(
 );
 
 /** WHERE for the register's filters (shared by the list and the export, so they always agree). */
-function filterWhere(f: { search: string; status: string; state: string }): SqlBuilder {
+function filterWhere(f: { search: string; status: string; state: string; source?: string }): SqlBuilder {
   const b = new SqlBuilder();
   if (f.search) {
     const p = b.push(`%${f.search}%`);
     b.addRaw(`(r.gstin ILIKE ${p} OR r.legal_name ILIKE ${p} OR r.trade_name ILIKE ${p})`);
   }
   if (f.status) b.add('r.status = ?', f.status);
+  if (f.source) {
+    if (f.source === 'AUTO') {
+      b.addRaw(`r.source_provider IN ('CLEARTAX', 'SANDBOX')`);
+    } else if (f.source === 'MANUAL') {
+      b.addRaw(`r.source_provider IN ('OFFICIAL_PORTAL', 'MANUAL_ENTRY')`);
+    } else {
+      b.add('r.source_provider = ?', f.source);
+    }
+  }
   if (f.state) {
     // By the GSTIN's own state code (always present) or by a state the user saved.
     const codes = /^[0-9]{2}$/.test(f.state)

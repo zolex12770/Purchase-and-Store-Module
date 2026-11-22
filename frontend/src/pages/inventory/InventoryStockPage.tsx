@@ -35,6 +35,7 @@ import { LEDGER_TXN_TYPES, movementMeta, statusMeta } from '../../lib/status';
 import { countAfterBookRead } from '../../lib/inventoryForms';
 import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
 import { CategoryWorkspaceView, describeSync, type InventoryCategoryKey } from './CategoryWorkspaceView';
+import { StockMovementDecisionView } from './StockMovementDecisionView';
 
 /* ── Type Interfaces ────────────────────────────────────────────────────────── */
 
@@ -269,6 +270,10 @@ const PAGE_INFO: Record<string, { title: string; subtitle: string }> = {
   overview: {
     title: 'Inventory Overview & Analytics',
     subtitle: 'Live stock valuation, operational KPIs, pipeline tracking and sync checkpoints',
+  },
+  'movement-decision': {
+    title: 'Stock Movement & Decision Management',
+    subtitle: 'Track real stock movements, ageing bands, demand reservations, and review decisions',
   },
   rm: {
     title: 'Raw Material (RM)',
@@ -1682,6 +1687,13 @@ export default function InventoryStockPage() {
             </CardBody>
           </Card>
         </div>
+      )}
+
+      {/* ── STOCK MOVEMENT & DECISION MANAGEMENT TAB ───────────────────────── */}
+      {currentTab === 'movement-decision' && (
+        <StockMovementDecisionView
+          onSelectCategory={(cat) => setTab(cat.toLowerCase())}
+        />
       )}
 
       {/* ── CATEGORY WORKSPACES (RM, FG, WIP, TRADING, GENERAL) ───────────── */}
