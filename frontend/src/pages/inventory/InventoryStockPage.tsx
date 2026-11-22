@@ -36,6 +36,8 @@ import { countAfterBookRead } from '../../lib/inventoryForms';
 import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
 import { CategoryWorkspaceView, describeSync, type InventoryCategoryKey } from './CategoryWorkspaceView';
 import { StockMovementDecisionView } from './StockMovementDecisionView';
+import { StockAsOf } from '../../components/health/DataStatusBadge';
+import { useIsDataAdmin } from '../../components/health/useDataStatus';
 
 /* ── Type Interfaces ────────────────────────────────────────────────────────── */
 
@@ -266,10 +268,15 @@ const CATEGORY_TONES: Record<string, 'neutral' | 'success' | 'warning' | 'info'>
   WIP: 'neutral',
 };
 
-const PAGE_INFO: Record<string, { title: string; subtitle: string }> = {
+/** The tabs that open a category workspace (CategoryWorkspaceView). */
+const CATEGORY_TABS = ['rm', 'fg', 'wip', 'trading', 'general'];
+
+/** `businessSubtitle`: the words for a user who does not see the sheet details (not sync.admin or system.admin). */
+const PAGE_INFO: Record<string, { title: string; subtitle: string; businessSubtitle?: string }> = {
   overview: {
     title: 'Inventory Overview & Analytics',
     subtitle: 'Live stock valuation, operational KPIs, pipeline tracking and sync checkpoints',
+    businessSubtitle: 'Live stock valuation, operational KPIs and pipeline tracking',
   },
   'movement-decision': {
     title: 'Stock Movement & Decision Management',
@@ -323,6 +330,9 @@ export default function InventoryStockPage() {
   const initialCategory = searchParams.get('category') || 'ALL';
   const navigate = useNavigate();
   const { can } = useAuth();
+  // The sheet-sync details (sync buttons, sheet and quarantine counts) are for the
+  // administrator; everyone else sees when the stock was last brought up to date.
+  const dataAdmin = useIsDataAdmin();
   const toast = useToast();
   const qc = useQueryClient();
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
@@ -1333,10 +1343,12 @@ export default function InventoryStockPage() {
     <div>
       <PageHeader
         title={PAGE_INFO[currentTab]?.title || 'Inventory Management'}
-        subtitle={PAGE_INFO[currentTab]?.subtitle || 'Operational material management'}
+        subtitle={(dataAdmin ? undefined : PAGE_INFO[currentTab]?.businessSubtitle) || PAGE_INFO[currentTab]?.subtitle || 'Operational material management'}
+        // A category workspace says it in its own header bar.
+        meta={!dataAdmin && !CATEGORY_TABS.includes(currentTab) ? <StockAsOf /> : undefined}
         actions={
           <div className="row" style={{ gap: 'var(--sp-2)' }}>
-            {currentTab === 'overview' && can('inventory.adjust') && (
+            {currentTab === 'overview' && can('inventory.adjust') && dataAdmin && (
               <Button
                 variant="primary"
                 size="sm"
@@ -1578,7 +1590,9 @@ export default function InventoryStockPage() {
           <Card>
             <CardHeader
               title="Inventory Category Portfolios"
-              subtitle="Click any category to open its full workspace with Google Sheet tabs, live stock, and transaction registers"
+              subtitle={dataAdmin
+                ? 'Click any category to open its full workspace with Google Sheet tabs, live stock, and transaction registers'
+                : 'Click any category to open its full workspace with live stock and transaction registers'}
             />
             <CardBody>
               <div
@@ -1639,7 +1653,7 @@ export default function InventoryStockPage() {
                         )}
                       </div>
                       <div className="row" style={{ gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
-                        {cat.sheet_items_count !== undefined && (
+                        {dataAdmin && cat.sheet_items_count !== undefined && (
                           <span style={{ fontSize: '10px', color: 'var(--text-muted)' }}>
                             ✓ {count(cat.sheet_items_count)} sheet
                           </span>
@@ -1649,7 +1663,7 @@ export default function InventoryStockPage() {
                             ⚠ {count(cat.critical_count)} critical
                           </span>
                         )}
-                        {cat.quarantined_count !== undefined && cat.quarantined_count > 0 && (
+                        {dataAdmin && cat.quarantined_count !== undefined && cat.quarantined_count > 0 && (
                           <span style={{ fontSize: '10px', color: 'var(--warning-700)', fontWeight: 600 }}>
                             🛡 {count(cat.quarantined_count)} quarantined
                           </span>
@@ -1697,7 +1711,7 @@ export default function InventoryStockPage() {
       )}
 
       {/* ── CATEGORY WORKSPACES (RM, FG, WIP, TRADING, GENERAL) ───────────── */}
-      {['rm', 'fg', 'wip', 'trading', 'general'].includes(currentTab) && (
+      {CATEGORY_TABS.includes(currentTab) && (
         <CategoryWorkspaceView
           category={currentTab.toUpperCase() as InventoryCategoryKey}
           onOpenAdjustment={(item) => openAdjustment({
@@ -2383,7 +2397,7 @@ export default function InventoryStockPage() {
                   )}
                   {selectedAdjItem.sheetStock !== undefined && (
                     <div title="The category workspace's own figure. The count is posted against the book stock, not this figure.">
-                      <span style={{ color: 'var(--text-muted)' }}>{selectedAdjItem.category} sheet figure: </span>
+                      <span style={{ color: 'var(--text-muted)' }}>{selectedAdjItem.category} {dataAdmin ? 'sheet' : 'store register'} figure: </span>
                       <span className="num">{qty(selectedAdjItem.sheetStock)} {toShortUom(selectedAdjItem.uom)}</span>
                     </div>
                   )}

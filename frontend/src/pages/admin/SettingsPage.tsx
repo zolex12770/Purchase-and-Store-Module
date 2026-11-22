@@ -58,6 +58,12 @@ const GROUPS: { title: string; icon: React.ReactNode; subtitle: string; keys: st
     subtitle: 'The spreadsheet ID and credentials are set in the backend environment, not here',
     keys: ['google_sync.enabled', 'google_sync.interval_minutes'],
   },
+  {
+    title: 'Inventory sheets sync',
+    icon: <SettingsIcon size={16} />,
+    subtitle: 'The automatic refresh of the five inventory stock sheets; its state is on Admin › System Health',
+    keys: ['inventory_sync.enabled', 'inventory_sync.interval_minutes'],
+  },
 ];
 
 const LABELS: Record<string, string> = {
@@ -72,6 +78,8 @@ const LABELS: Record<string, string> = {
   'grn.allow_over_receipt': 'Allow GRN quantity above outstanding PO quantity',
   'google_sync.enabled': 'Live Sync enabled',
   'google_sync.interval_minutes': 'Poll interval (minutes)',
+  'inventory_sync.enabled': 'Refresh the inventory sheets automatically',
+  'inventory_sync.interval_minutes': 'Inventory refresh interval (minutes)',
   'form_fields.indent.remarks_visible': 'Show Remarks on Purchase Indent',
 };
 
@@ -97,6 +105,7 @@ export default function SettingsPage() {
       setDirty(false);
       void qc.invalidateQueries({ queryKey: ['settings'] });
       void qc.invalidateQueries({ queryKey: ['sync'] });
+      void qc.invalidateQueries({ queryKey: ['system-health'] });
     },
     onError: (err) => toast.fromError(err),
   });

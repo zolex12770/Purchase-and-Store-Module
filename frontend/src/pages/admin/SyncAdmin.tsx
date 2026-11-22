@@ -6,13 +6,15 @@
  * Divergences appear here as conflicts for a person to resolve.
  */
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  RefreshCw, Play, AlertTriangle, CheckCircle2, Database, ArrowRight, Info, FileSpreadsheet, ShieldCheck,
+  RefreshCw, Play, AlertTriangle, CheckCircle2, Database, ArrowRight, Info, FileSpreadsheet, ShieldCheck, Activity,
 } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
+import { useIsDataAdmin } from '../../components/health/useDataStatus';
 import { PageHeader } from '../../layout/AppShell';
 import {
   Button, Card, CardBody, CardHeader, Badge, LoadingBlock, EmptyState,
@@ -30,8 +32,43 @@ interface SyncJobSummary {
   duration_ms: number | null; sheets_processed: number; rows_read: number; rows_inserted: number;
   rows_updated: number; rows_skipped: number; rows_rejected: number; conflicts: number;
   message: string | null; actor_name: string | null;
-  detail?: { sheet: string; entity: string; rowsRead: number; inserted: number; updated: number; skipped: number; rejected: number; conflicts: number; message?: string }[];
+  /** Per-sheet result (google_sync_jobs.detail); null while the job runs. */
+  detail?: SheetDetail[] | null;
 }
+interface SheetDetail {
+  sheet: string; entity: string; rowsRead: number; inserted: number; updated: number; skipped: number;
+  rejected: number; conflicts: number; message?: string;
+}
+
+/** The newest job's sheet-by-sheet result, read defensively: a running job has none yet. */
+function sheetDetail(job: SyncJobSummary | null): SheetDetail[] {
+  let raw: unknown = job?.detail ?? null;
+  if (typeof raw === 'string') {
+    try { raw = JSON.parse(raw); } catch { raw = null; }
+  }
+  return Array.isArray(raw) ? (raw as SheetDetail[]) : [];
+}
+
+/**
+ * What Live Sync does with a transactional sheet's rows (backend google-sync/engine.ts).
+ * Indent and PO rows were labelled "never written", but a new row creates its line;
+ * only an existing line is never changed.
+ */
+const TRANSACTIONAL_RULE: Record<string, { label: string; tip: string }> = {
+  purchase_indents: {
+    label: 'Creates new indents — existing lines never changed',
+    tip: 'A new sheet row becomes a new indent line. A row that disagrees with an indent line already in the ERP changes nothing: it is recorded as a conflict, and the ERP value is kept.',
+  },
+  purchase_orders: {
+    label: 'Creates new POs — existing lines never changed',
+    tip: 'A new sheet row becomes a new purchase order line. A row that disagrees with a PO line already in the ERP changes nothing: it is recorded as a conflict, and the ERP value is kept.',
+  },
+  grns: {
+    label: 'Reconcile only — never written',
+    tip: 'Compared against the GRNs in the ERP: the sync never creates or changes a receipt.',
+  },
+};
+
 interface SyncStatus {
   enabled: boolean; running: boolean; configured: boolean; mode: string;
   sheetId: string; notConfiguredReason: string | null;
@@ -52,6 +89,9 @@ export default function SyncAdmin() {
   const { can } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
+  const navigate = useNavigate();
+  // System Health (the state of every data feed) opens for sync.admin or system.admin.
+  const dataAdmin = useIsDataAdmin();
 
   const [tab, setTab] = useState<'overview' | 'issues' | 'history'>('overview');
   const [resolving, setResolving] = useState<SyncIssue | null>(null);
@@ -110,6 +150,7 @@ export default function SyncAdmin() {
   });
 
   const s = status.data;
+  const lastDetail = sheetDetail(s?.lastJob ?? null);
 
   const issueColumns: Column<SyncIssue>[] = [
     {
@@ -149,20 +190,29 @@ export default function SyncAdmin() {
         subtitle="A controlled one-way bridge from the spreadsheet into SQL"
         breadcrumbs={[{ label: 'Admin' }, { label: 'Google Sheets Sync' }]}
         actions={
-          can('sync.admin') ? (
+          dataAdmin || can('sync.admin') ? (
             <>
-              <Button variant="secondary" size="sm" icon={<Play size={13} />}
-                      disabled={!s?.configured || s?.running}
-                      loading={run.isPending && run.variables === true}
-                      onClick={() => run.mutate(true)}>
-                Dry run
-              </Button>
-              <Button variant="primary" size="sm" icon={<RefreshCw size={13} />}
-                      disabled={!s?.configured || s?.running}
-                      loading={run.isPending && run.variables === false}
-                      onClick={() => run.mutate(false)}>
-                Sync now
-              </Button>
+              {dataAdmin && (
+                <Button variant="ghost" size="sm" icon={<Activity size={13} />} onClick={() => navigate('/admin/system-health')}>
+                  System Health
+                </Button>
+              )}
+              {can('sync.admin') && (
+                <>
+                  <Button variant="secondary" size="sm" icon={<Play size={13} />}
+                          disabled={!s?.configured || s?.running}
+                          loading={run.isPending && run.variables === true}
+                          onClick={() => run.mutate(true)}>
+                    Dry run
+                  </Button>
+                  <Button variant="primary" size="sm" icon={<RefreshCw size={13} />}
+                          disabled={!s?.configured || s?.running}
+                          loading={run.isPending && run.variables === false}
+                          onClick={() => run.mutate(false)}>
+                    Sync now
+                  </Button>
+                </>
+              )}
             </>
           ) : undefined
         }
@@ -292,6 +342,45 @@ export default function SyncAdmin() {
             </Card>
           </div>
 
+          {s.lastJob && lastDetail.length > 0 && (
+            <Card style={{ marginBottom: 'var(--sp-4)' }}>
+              <CardHeader
+                icon={<FileSpreadsheet size={16} />}
+                title="Last synchronisation, sheet by sheet"
+                subtitle={`Run #${s.lastJob.id} · started ${formatDateTime(s.lastJob.started_at)}`}
+              />
+              <CardBody flush>
+                <div className="table-wrap">
+                  <table className="table table-compact">
+                    <thead>
+                      <tr>
+                        <th>Sheet</th><th>Target</th><th className="right">Read</th><th className="right">Created</th>
+                        <th className="right">Updated</th>
+                        <th className="right" title="Rows already up to date, blank or incomplete: nothing was written">Skipped</th>
+                        <th className="right">Rejected</th><th className="right">Conflicts</th><th>Note</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {lastDetail.map((d) => (
+                        <tr key={d.sheet}>
+                          <td className="cell-strong">{d.sheet}</td>
+                          <td className="cell-code">{d.entity}</td>
+                          <td className="right num">{count(d.rowsRead)}</td>
+                          <td className="right num">{count(d.inserted)}</td>
+                          <td className="right num">{count(d.updated)}</td>
+                          <td className="right num">{count(d.skipped)}</td>
+                          <td className="right num" style={{ color: d.rejected > 0 ? 'var(--danger-600)' : undefined }}>{count(d.rejected)}</td>
+                          <td className="right num" style={{ color: d.conflicts > 0 ? 'var(--warning-600)' : undefined }}>{count(d.conflicts)}</td>
+                          <td className="cell-muted cell-wrap" style={{ minWidth: 200 }}>{text(d.message)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </CardBody>
+            </Card>
+          )}
+
           {s.unresolvedConflicts > 0 && (
             <Card style={{ marginBottom: 'var(--sp-4)', borderColor: 'var(--warning-100)' }}>
               <CardBody style={{ padding: 'var(--sp-4)' }}>
@@ -349,16 +438,16 @@ export default function SyncAdmin() {
                       </thead>
                       <tbody>
                         {s.mappings.map((m) => {
-                          const isTransactional = ['purchase_indents', 'purchase_orders', 'grns'].includes(m.target_entity);
+                          const rule = TRANSACTIONAL_RULE[m.target_entity];
                           return (
                             <tr key={m.sheet_name}>
                               <td className="num cell-muted">{m.sync_order}</td>
                               <td className="cell-strong">{m.sheet_name}</td>
                               <td>
                                 <span className="cell-code">{m.target_entity}</span>
-                                {isTransactional && (
+                                {rule && (
                                   <div style={{ marginTop: 3 }}>
-                                    <Badge tone="warning" plain>Reconcile only — never written</Badge>
+                                    <Badge tone="warning" plain title={rule.tip}>{rule.label}</Badge>
                                   </div>
                                 )}
                               </td>

@@ -7,8 +7,9 @@ import {
   LayoutDashboard, Database, FileText, ShoppingCart, Truck, Shield, RefreshCw, Package, Building2, Tags,
   Users as UsersIcon, ScrollText, HardDriveDownload, ArrowLeftRight, Settings, CircleAlert, Zap, Tag,
   ClipboardList, PackageSearch, PackageCheck, ListChecks, Home, ShieldCheck, Boxes, PackageMinus, History,
-  ClipboardCheck, Layers, BarChart3, Factory, Warehouse, Wrench,
+  ClipboardCheck, Layers, BarChart3, Factory, Warehouse, Wrench, Activity,
 } from 'lucide-react';
+import { DATA_ADMIN_RIGHTS } from '../components/health/healthModel';
 
 export interface NavItem {
   to: string;
@@ -59,6 +60,14 @@ export const SCREEN_ACCESS = {
   // backend admin/data-management.routes.ts: router.use(requirePermission('system.admin'))
   '/admin/data-management': { permission: 'system.admin' },
   '/gstin-lookup': { permission: 'supplier.view', anyOf: ['supplier.view', 'item.view', 'po.view', 'grn.view', 'requisition.view'] },
+  // Import / export had no route guard, and its menu entry asked only item.view, so every
+  // role that may see items was shown an Admin group: now only those who maintain a master.
+  '/admin/import-export': {
+    permission: 'item.create',
+    anyOf: ['item.create', 'item.edit', 'supplier.create', 'supplier.edit', 'user.create', 'user.edit', 'system.admin'],
+  },
+  // backend system-health routes: diagnostics, issues and quarantine (components/health/healthModel.ts DATA_ADMIN_RIGHTS)
+  '/admin/system-health': { permission: 'sync.admin', anyOf: [...DATA_ADMIN_RIGHTS] },
 } satisfies Record<string, Access>;
 
 const INVENTORY_VIEW = SCREEN_ACCESS['/inventory'].anyOf;
@@ -164,7 +173,8 @@ export const NAV: NavEntry[] = [
       { to: '/admin/users', label: 'Users', icon: <UsersIcon size={14} />, permission: 'user.view' },
       { to: '/admin/roles', label: 'Roles & permissions', icon: <Shield size={14} />, permission: 'role.view' },
       { to: '/admin/data-management', label: 'Data management & audit', icon: <Database size={14} />, ...SCREEN_ACCESS['/admin/data-management'] },
-      { to: '/admin/import-export', label: 'Import / export', icon: <ArrowLeftRight size={14} />, permission: 'item.view' },
+      { to: '/admin/import-export', label: 'Import / export', icon: <ArrowLeftRight size={14} />, ...SCREEN_ACCESS['/admin/import-export'] },
+      { to: '/admin/system-health', label: 'System health', icon: <Activity size={14} />, ...SCREEN_ACCESS['/admin/system-health'] },
       { to: '/admin/sync', label: 'Google Sheets sync', icon: <RefreshCw size={14} />, permission: 'sync.view' },
       { to: '/admin/backup', label: 'Backup & restore', icon: <HardDriveDownload size={14} />, permission: 'backup.view' },
       { to: '/admin/audit', label: 'Audit log', icon: <ScrollText size={14} />, permission: 'audit.view' },

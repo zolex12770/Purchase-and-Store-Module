@@ -53,6 +53,7 @@ const AuditLog       = lazy(() => import('./pages/admin/AuditLog'));
 const Backup         = lazy(() => import('./pages/admin/Backup'));
 const ImportExport   = lazy(() => import('./pages/admin/ImportExport'));
 const SyncAdmin      = lazy(() => import('./pages/admin/SyncAdmin'));
+const SystemHealth   = lazy(() => import('./pages/admin/SystemHealth'));
 const SettingsPage   = lazy(() => import('./pages/admin/SettingsPage'));
 const DataManagement = lazy(() => import('./pages/admin/DataManagement'));
 const Profile        = lazy(() => import('./pages/Profile'));
@@ -232,7 +233,8 @@ export default function App() {
                 <Route path="/admin/roles" element={guard('role.view', <Roles />)} />
                 <Route path="/admin/audit" element={guard('audit.view', <AuditLog />)} />
                 <Route path="/admin/backup" element={guard('backup.view', <Backup />)} />
-                <Route path="/admin/import-export" element={<ImportExport />} />
+                <Route path="/admin/import-export" element={guardScreen('/admin/import-export', <ImportExport />)} />
+                <Route path="/admin/system-health" element={guardScreen('/admin/system-health', <SystemHealth />)} />
                 <Route path="/admin/sync" element={guard('sync.view', <SyncAdmin />)} />
                 <Route path="/admin/settings" element={guard('system.admin', <SettingsPage />)} />
                 <Route path="/admin/data-management" element={guardScreen('/admin/data-management', <DataManagement />)} />
