@@ -10,7 +10,7 @@
  *
  * The store also records some receipts ONLY on the business sheet's GRN tab. The
  * sync never creates a GRN: it keeps each such tab line open as a conflict
- * (google_sync_errors: sheet 'GRN', MISSING_IN_ERP, incoming_value { poNo, grnNo,
+ * (google_sync_errors: sheet 'GRN', MISSING_IN_ERP or GRN_NUMBER_REUSED, incoming_value { poNo, grnNo,
  * grnQty, itemCode }; google-sync/engine.ts). On 2026-10-17 that was 148 lines on 52
  * GRNs, each naming one of 52 POs that looked "pending, nothing received".
  *
@@ -103,7 +103,9 @@ export const SHEET_LINES = `
            CASE WHEN (e.incoming_value->>'grnQty') ~ '^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
                 THEN (e.incoming_value->>'grnQty')::numeric ELSE 0 END AS grn_qty
       FROM google_sync_errors e
-     WHERE e.sheet_name = '${STORE_GRN_TAB}' AND e.error_code = 'MISSING_IN_ERP' AND e.resolved_at IS NULL
+     -- A line under a GRN number the ERP already uses for a different receipt (GRN_NUMBER_REUSED) is
+     -- as much a receipt the ERP does not hold as one under a number it lacks (MISSING_IN_ERP).
+     WHERE e.sheet_name = '${STORE_GRN_TAB}' AND e.error_code IN ('MISSING_IN_ERP', 'GRN_NUMBER_REUSED') AND e.resolved_at IS NULL
        AND e.job_id <= ${LATEST_GRN_READ_JOB_ID}
   ), sheet_posted AS (
     SELECT g.po_key, g.item_key, SUM(pgl.grn_qty) AS qty, string_agg(DISTINCT pgh.grn_no, ', ' ORDER BY pgh.grn_no) AS grn_nos
