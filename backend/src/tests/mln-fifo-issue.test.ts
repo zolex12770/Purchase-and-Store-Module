@@ -14,6 +14,11 @@
  *    - Decimal issue for countable integer UOM (NOS/PCS) rejected
  *    - QC pending MLN excluded from eligible stock
  * 5. Direct Issue with MLN allocations and cancellation reversal.
+ * 6. An MLN listed twice in a manual allocation is refused, at the request and in the
+ *    stock functions: each entry was checked against the MLN's balance before the issue,
+ *    so 1 + 1 from an MLN holding 1 passed and over-drew it (P0 audit 2026-11).
+ * 7. Never more than the stock: FIFO takes each MLN only up to its balance, and an issue
+ *    beyond the stock or beyond an MLN is refused.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
@@ -399,5 +404,100 @@ describe('MLN-wise FIFO & Manual Stock Issue', () => {
     expect(revRows.length).toBe(1);
     expect(revRows[0].mln_no).toBe(mln2);
     expect(Number(revRows[0].inward_qty)).toBe(2);
+  });
+
+  /** Live stock and each eligible MLN's balance, to show an attempt left them alone. */
+  const stockAndMlns = async () => {
+    const res = await request(app).get(api(`/inventory/items/${itemId}/mlns`)).set(auth(adminToken));
+    return {
+      stock: Number(res.body.data.liveStockQty),
+      mlns: Object.fromEntries((res.body.data.mlns as { mlnNo: string; availableQty: string }[]).map((m) => [m.mlnNo, Number(m.availableQty)])),
+    };
+  };
+  const approvedRequisition = async (qty: number) => {
+    const created = await request(app).post(api('/requisitions')).set(auth(adminToken)).send({
+      departmentId: deptId, costCentreId, purpose: 'MLN guard test', lines: [{ itemId, requestedQty: qty }], submit: true,
+    });
+    expect(created.status).toBe(201);
+    const reqId = created.body.data.id as number;
+    const reqLineId = (await request(app).get(api(`/requisitions/${reqId}`)).set(auth(adminToken))).body.data.lines[0].requisition_line_id as number;
+    expect((await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({})).status).toBe(200);
+    return { reqId, reqLineId };
+  };
+  const directIssue = (line: Record<string, unknown>) =>
+    request(app).post(api('/inventory/direct-issues')).set(auth(adminToken)).send({
+      recipientUserId: adminUserId, departmentId: deptId, costCentreId, purpose: 'MLN guard test', lines: [{ itemId, ...line }],
+    });
+
+  it('6. Refuses an MLN listed twice in a manual allocation, at the request and in the stock functions', async () => {
+    // 5 in stock: MLN-2 holds 4 and MLN-3 holds 1.
+    const before = await stockAndMlns();
+    expect(before).toEqual({ stock: 5, mlns: { [mln2]: 4, [mln3]: 1 } });
+    const twice = [{ mlnNo: mln3, qty: 1 }, { mlnNo: mln3, qty: 1 }];
+
+    const { reqId, reqLineId } = await approvedRequisition(2);
+    const viaRequisition = await request(app).post(api(`/requisitions/${reqId}/issue`)).set(auth(adminToken)).send({
+      lines: [{ requisitionLineId: reqLineId, issueQty: 2, mlnAllocations: twice }],
+    });
+    expect(viaRequisition.status).toBe(422);
+    expect(JSON.stringify(viaRequisition.body)).toContain(`MLN ${mln3} is listed more than once. List each MLN once, with the full quantity to take from it.`);
+
+    const viaDirectIssue = await directIssue({ issueQty: 2, mlnAllocations: twice });
+    expect(viaDirectIssue.status).toBe(422);
+    expect(JSON.stringify(viaDirectIssue.body)).toContain(`MLN ${mln3} is listed more than once.`);
+
+    // The stock functions refuse it whoever calls them, the same MLN in another case included.
+    const { withTransaction } = await import('../db/index.js');
+    const { issueRequisitionLine, issueDirectStoreLine } = await import('../domain/stock.js');
+    const sameMln = [{ mlnNo: mln3, qty: 1 }, { mlnNo: mln3.toLowerCase(), qty: 1 }];
+    await expect(withTransaction((tx) => issueRequisitionLine(tx, { item_id: itemId, uom_id: uomNosId }, '2', {
+      requisitionId: reqId, requisitionNo: 'T-DUP', issueId: 0, issueSlipNo: 'T-DUP', issueDate: '2026-11-23',
+      requisitionLineId: reqLineId, userId: adminUserId, mlnAllocations: sameMln,
+    }))).rejects.toThrow(/is listed more than once/);
+    await expect(withTransaction((tx) => issueDirectStoreLine(tx, { item_id: itemId, uom_id: uomNosId }, '2', {
+      directIssueId: 0, issueNo: 'T-DUP', issueDate: '2026-11-23', userId: adminUserId, mlnAllocations: twice,
+    }))).rejects.toThrow(/is listed more than once/);
+
+    expect(await stockAndMlns()).toEqual(before);
+  });
+
+  it('7. Never allocates more than the stock: FIFO stops at each MLN balance; an issue beyond the stock or an MLN is refused', async () => {
+    const { allocateFifo } = await import('../domain/stock.js');
+    const { dec } = await import('../domain/money.js');
+    const lot = (mlnNo: string, availableQty: string) => ({
+      mlnId: 0, mlnNo, grnId: 0, grnNo: `GRN-${mlnNo}`, grnDate: null, inwardAt: '', batchNo: '', location: '',
+      originalQty: availableQty, alreadyIssuedQty: '0', availableQty, qcStatus: 'QC_PASSED',
+    });
+    const lots = [lot('A', '3'), lot('B', '4'), lot('C', '3')];
+    // The business example: MLNs of 3, 4 and 3; an issue of 5 takes 3 from the oldest and 2 from the next.
+    const five = allocateFifo(lots, dec(5));
+    expect(five.allocations.map((a) => [a.mlnNo, Number(a.qty)])).toEqual([['A', 3], ['B', 2]]);
+    expect(Number(five.unallocatedQty)).toBe(0);
+    // More than the MLNs hold: each gives its balance and no more, and the rest is left unallocated.
+    const twelve = allocateFifo(lots, dec(12));
+    expect(twelve.allocations.map((a) => [a.mlnNo, Number(a.qty)])).toEqual([['A', 3], ['B', 4], ['C', 3]]);
+    expect(Number(twelve.unallocatedQty)).toBe(2);
+
+    const before = await stockAndMlns();
+    expect(before.stock).toBe(5);
+
+    // Beyond the stock: refused by the direct issue and by the requisition issue (an issue may
+    // exceed the request, Rule 24, never the stock).
+    const directTooMuch = await directIssue({ issueQty: 6 });
+    expect(directTooMuch.status).toBe(422);
+    expect(directTooMuch.body.error.message).toMatch(/^Insufficient stock for ITEM-COUNT-100\. Available: 5/);
+    const { reqId, reqLineId } = await approvedRequisition(2);
+    const requisitionTooMuch = await request(app).post(api(`/requisitions/${reqId}/issue`)).set(auth(adminToken)).send({
+      lines: [{ requisitionLineId: reqLineId, issueQty: 6 }],
+    });
+    expect(requisitionTooMuch.status).toBe(422);
+    expect(requisitionTooMuch.body.error.message).toMatch(/^Insufficient stock for ITEM-COUNT-100\. Available: 5/);
+
+    // Beyond one MLN's balance, though the stock covers it: MLN-3 holds 1.
+    const directOverMln = await directIssue({ issueQty: 2, mlnAllocations: [{ mlnNo: mln3, qty: 2 }] });
+    expect(directOverMln.status).toBe(422);
+    expect(directOverMln.body.error.message).toBe(`MLN ${mln3}: allocation 2.0000 exceeds available 1.0000.`);
+
+    expect(await stockAndMlns()).toEqual(before);
   });
 });

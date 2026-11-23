@@ -835,7 +835,21 @@ const issueLineSchema = z.object({
   mlnAllocations: z.array(z.object({
     mlnNo: z.string().trim().min(1),
     qty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Allocation quantity must be greater than zero.'),
-  })).optional(),
+  })).superRefine((list, ctx) => {
+    // Each MLN once: every entry is checked against the MLN's balance before this issue,
+    // so one MLN listed twice could give more than it holds (domain/stock.ts checks too).
+    const seen = new Set<string>();
+    list.forEach((a, i) => {
+      const key = a.mlnNo.toUpperCase();
+      if (seen.has(key)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom, path: [i, 'mlnNo'],
+          message: `MLN ${a.mlnNo} is listed more than once. List each MLN once, with the full quantity to take from it.`,
+        });
+      }
+      seen.add(key);
+    });
+  }).optional(),
 });
 
 const issueSchema = z.object({

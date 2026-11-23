@@ -553,6 +553,18 @@ router.get(
 
 /* ── GET /inventory/stock/export ────────────────────────────────────────────── */
 
+/**
+ * A quoted text cell of the inventory CSV exports. Text a spreadsheet would run as a
+ * formula (starting with = + - @, a tab or a carriage return) is kept as text with a
+ * leading ', as the GSTIN export does. Quantities are written as they are, so a
+ * negative stock stays a number.
+ */
+function csvText(value: unknown): string {
+  const s = value === null || value === undefined ? '' : String(value);
+  const guarded = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return `"${guarded.replace(/"/g, '""')}"`;
+}
+
 router.get(
   '/stock/export',
   // The three inventory exports need inventory.export itself: any viewing right was enough,
@@ -621,13 +633,13 @@ router.get(
     const csvRows = [headers.join(',')];
     for (const r of rows) {
       csvRows.push([
-        `"${String(r.item_code).replace(/"/g, '""')}"`,
-        `"${String(r.item_description).replace(/"/g, '""')}"`,
-        `"${String(r.category || 'GENERAL')}"`,
+        csvText(r.item_code),
+        csvText(r.item_description),
+        csvText(r.category || 'GENERAL'),
         r.opening_stock,
-        `"${toShortUom(r.uom as string)}"`,
-        `"${String(r.department).replace(/"/g, '""')}"`,
-        `"${String(r.cost_centre).replace(/"/g, '""')}"`,
+        csvText(toShortUom(r.uom as string)),
+        csvText(r.department),
+        csvText(r.cost_centre),
         r.live_stock_qty,
         r.allocated_stock,
         r.available_stock,
@@ -782,16 +794,16 @@ router.get(
       csvRows.push([
         r.txn_date,
         timeStr,
-        `"${String(r.item_code).replace(/"/g, '""')}"`,
-        `"${String(r.item_description).replace(/"/g, '""')}"`,
-        `"${String(r.category || 'GENERAL')}"`,
+        csvText(r.item_code),
+        csvText(r.item_description),
+        csvText(r.category || 'GENERAL'),
         r.txn_type,
-        `"${String(r.reference_no || '—').replace(/"/g, '""')}"`,
+        csvText(r.reference_no || '—'),
         r.inward_qty,
         r.outward_qty,
         r.balance_qty,
-        `"${toShortUom(r.uom_code as string)}"`,
-        `"${String(r.created_by_name || 'System').replace(/"/g, '""')}"`,
+        csvText(toShortUom(r.uom_code as string)),
+        csvText(r.created_by_name || 'System'),
       ].join(','));
     }
 
@@ -1029,31 +1041,37 @@ router.post(
       }
 
       const current = dec(item.live_stock_qty ?? '0');
+      const given = (v: unknown) => v !== undefined && v !== null && v !== '';
       let targetStock: ReturnType<typeof dec>;
-      let signedAdjDelta: ReturnType<typeof dec>;
 
-      if (body.mode === 'DELTA' || (body.adjustmentQty !== undefined && body.adjustmentQty !== null && body.adjustmentQty !== '' && body.mode !== 'TARGET')) {
-        // Explicit delta adjustment provided:
-        // Live Stock = -0.05, Adjustment = -0.05 -> Expected Result = 0.00:
-        // Target = Current - Adjustment = (-0.05) - (-0.05) = 0.00
-        const deltaVal = body.adjustmentQty !== undefined && body.adjustmentQty !== null && body.adjustmentQty !== ''
-          ? body.adjustmentQty
-          : body.actualStockQty;
-        signedAdjDelta = dec(deltaVal);
-        targetStock = current.minus(signedAdjDelta);
-      } else if (body.actualStockQty !== undefined && body.actualStockQty !== null && body.actualStockQty !== '') {
+      if (body.mode === 'DELTA' || (given(body.adjustmentQty) && body.mode !== 'TARGET')) {
+        // "Adjustment Quantity (Offset Delta)": the count screen takes the quantity entered
+        // OFF the book stock and shows the result before it is posted (Live Stock = -0.05,
+        // Adjustment = -0.05 -> Expected Stock = 0.00; book 10, adjustment 3 -> 7). The
+        // adjustment stored below is the change in stock, the screen's "Variance": -3 there.
+        // Only the adjustment quantity is read as an offset: without it, the actual stock
+        // sent beside it (the screen's expected result) was read as one, posting another stock.
+        if (!given(body.adjustmentQty)) {
+          throw ValidationError('Enter the adjustment quantity to adjust the stock by.', [
+            { field: 'adjustmentQty', message: 'Required when adjusting by a quantity.' },
+          ]);
+        }
+        targetStock = current.minus(dec(body.adjustmentQty));
+      } else if (given(body.actualStockQty)) {
         const inputVal = dec(body.actualStockQty);
         if (current.isNegative() && inputVal.equals(current)) {
-          // Special case: Live Stock = -0.05, and user passed -0.05 as actualStockQty to offset it:
-          // Target = 0.00, signedAdjDelta = -0.05
-          signedAdjDelta = inputVal;
+          // The screen's rule: a negative book stock (-0.05) counted as that same figure
+          // is cleared to 0.00.
           targetStock = dec(0);
-        } else if (inputVal.isNegative() && !current.isNegative()) {
-          signedAdjDelta = inputVal;
-          targetStock = current.plus(signedAdjDelta);
+        } else if (inputVal.isNegative()) {
+          // A count is what is on the shelf, not a change: a negative one was read as an
+          // offset (book 10, count -3 posted 7), where the screen shows a result of -3 and
+          // will not post it.
+          throw ValidationError('Physical stock count cannot be negative.', [
+            { field: 'actualStockQty', message: 'Physical stock count cannot be negative.' },
+          ]);
         } else {
           targetStock = inputVal;
-          signedAdjDelta = current.minus(targetStock);
         }
       } else {
         throw ValidationError('Provide either actual stock quantity or adjustment quantity.');
@@ -2080,11 +2098,11 @@ router.get(
     const lines = [headers.join(',')];
     for (const r of rows) {
       lines.push([
-        `"${(r.item_code || '').replace(/"/g, '""')}"`,
-        `"${(r.item_description || '').replace(/"/g, '""')}"`,
-        `"${(r.main_group || '').replace(/"/g, '""')}"`,
-        `"${r.primary_uom || ''}"`,
-        `"${(r.rack_id || '').replace(/"/g, '""')}"`,
+        csvText(r.item_code),
+        csvText(r.item_description),
+        csvText(r.main_group),
+        csvText(r.primary_uom),
+        csvText(r.rack_id),
         r.live_stock_qty ?? 0,
         r.live_weight_kg ?? '',
         r.weight_per_1000pc_kg ?? '',
@@ -2092,7 +2110,7 @@ router.get(
         r.valuation ?? 0,
         r.stock_status,
         r.origin,
-        `"${r.source_tab || ''}"`,
+        csvText(r.source_tab),
         r.source_row_index || '',
         r.last_sync_at ? new Date(r.last_sync_at).toISOString() : '',
       ].join(','));
