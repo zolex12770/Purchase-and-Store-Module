@@ -241,8 +241,9 @@ export interface ItemProfile {
     pendingGrnQty: string;
     totalReceivedQty: string;
     liveStockQty: string;
-    lastPurchaseRate: string | null;
-    lastPurchaseDate: string | null;
+    /** Sent only to roles that may see purchase rates (po.view or dashboard.analyze). */
+    lastPurchaseRate?: string | null;
+    lastPurchaseDate?: string | null;
   };
 }
 

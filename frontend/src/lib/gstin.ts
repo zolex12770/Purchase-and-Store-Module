@@ -145,6 +145,8 @@ export type LookupOutcome =
   }
   | { kind: 'NOT_FOUND'; message: string }
   | { kind: 'MANUAL_ONLY'; message: string }
+  /** A provider is connected, but automatic lookup is only for users who can add or edit suppliers. */
+  | { kind: 'NOT_PERMITTED'; message: string }
   | { kind: 'ERROR'; code: LookupErrorCode; message: string };
 
 /** A heading for each failure; the server's message says what happened and what to do. */
@@ -195,7 +197,8 @@ export type ConnectionCheckResult =
 
 /** The truthful status shown next to the page title. */
 export function providerBadge(info: ProviderInfo | null | undefined): { tone: 'success' | 'warning' | 'danger' | 'neutral'; label: string } {
-  if (!info) return { tone: 'neutral', label: 'Not Connected' };
+  // Still loading: say so, never "Not Connected" before the server has answered.
+  if (!info) return { tone: 'neutral', label: 'Checking…' };
   const vs = info.verificationState ?? (info.connected ? 'CONNECTED' : 'NOT_CONNECTED');
   if (vs === 'CONNECTED') {
     return { tone: 'success', label: `Connected · ${info.providerName}${info.environment === 'TEST' ? ' (Test Keys)' : ''}` };

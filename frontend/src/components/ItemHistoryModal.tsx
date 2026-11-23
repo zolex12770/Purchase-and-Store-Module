@@ -13,6 +13,7 @@ import { useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { History } from 'lucide-react';
 import { api, qs } from '../lib/api';
+import { useAuth } from '../lib/auth';
 import { Drawer, Select, LoadingBlock, ErrorState, EmptyState, StatusBadge } from './ui';
 import { StatStrip } from './KpiCard';
 import { qty, money, formatDate, text } from '../lib/format';
@@ -82,6 +83,8 @@ function Section({ title, count: n, children }: { title: string; count: number; 
 
 export function ItemHistoryModal({ itemId, onClose }: { itemId: number | null; onClose: () => void }) {
   const [historyLimit, setHistoryLimit] = useState(10);
+  const { canAny } = useAuth();
+  const seesPurchase = canAny('po.view', 'dashboard.analyze');
 
   const detail = useQuery({
     queryKey: ['item-history', itemId, historyLimit],
@@ -150,24 +153,27 @@ export function ItemHistoryModal({ itemId, onClose }: { itemId: number | null; o
             </tbody>
           </Section>
 
-          <Section title="Purchase order history" count={d.rateHistory.length}>
-            <thead><tr><th>Date</th><th>PO no</th><th>Supplier</th><th className="right">PO qty</th><th className="right">Rate</th><th className="right">Received</th><th className="right">Pending</th><th>Status</th></tr></thead>
-            <tbody>
-              {d.rateHistory.map((r) => (
-                <tr key={r.po_id}>
-                  <td>{formatDate(r.po_date)}</td>
-                  <td className="cell-code">{r.po_no}</td>
-                  <td className="cell-wrap" style={{ minWidth: 160, maxWidth: 240 }}>{r.supplier_name}</td>
-                  <td className="right num">{qty(r.po_qty)}</td>
-                  <td className="right num">{money(r.final_rate)}</td>
-                  <td className="right num cell-strong">{qty(r.received_qty)}</td>
-                  {/* The 'Pending GRN qty' tile's rule: a draft, a short-closed order and a closed line show 0. */}
-                  <td className="right num" style={pendingStyle(r.open_pending_qty)}>{qty(r.open_pending_qty)}</td>
-                  <td><StatusBadge status={r.po_status} plain /></td>
-                </tr>
-              ))}
-            </tbody>
-          </Section>
+          {/* The server sends purchase orders and their rates only to roles that may see them. */}
+          {seesPurchase && (
+            <Section title="Purchase order history" count={d.rateHistory.length}>
+              <thead><tr><th>Date</th><th>PO no</th><th>Supplier</th><th className="right">PO qty</th><th className="right">Rate</th><th className="right">Received</th><th className="right">Pending</th><th>Status</th></tr></thead>
+              <tbody>
+                {d.rateHistory.map((r) => (
+                  <tr key={r.po_id}>
+                    <td>{formatDate(r.po_date)}</td>
+                    <td className="cell-code">{r.po_no}</td>
+                    <td className="cell-wrap" style={{ minWidth: 160, maxWidth: 240 }}>{r.supplier_name}</td>
+                    <td className="right num">{qty(r.po_qty)}</td>
+                    <td className="right num">{money(r.final_rate)}</td>
+                    <td className="right num cell-strong">{qty(r.received_qty)}</td>
+                    {/* The 'Pending GRN qty' tile's rule: a draft, a short-closed order and a closed line show 0. */}
+                    <td className="right num" style={pendingStyle(r.open_pending_qty)}>{qty(r.open_pending_qty)}</td>
+                    <td><StatusBadge status={r.po_status} plain /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </Section>
+          )}
 
           <Section title="GRN history (line-level PO attribution)" count={d.grnHistory.length}>
             <thead><tr><th>Date</th><th>GRN no</th><th>PO no</th><th>Supplier</th><th className="right">GRN qty</th><th>Status</th></tr></thead>
@@ -219,7 +225,9 @@ export function ItemHistoryModal({ itemId, onClose }: { itemId: number | null; o
 
           {d.indentHistory.length === 0 && d.rateHistory.length === 0 && d.grnHistory.length === 0
             && d.requisitions.length === 0 && d.issueHistory.length === 0 && (
-            <EmptyState title="No transactional history yet" message="This item has not appeared on any indent, PO, GRN or requisition." />
+            <EmptyState title="No transactional history yet" message={seesPurchase
+              ? 'This item has not appeared on any indent, PO, GRN or requisition.'
+              : 'This item has not appeared on any indent, GRN or requisition.'} />
           )}
         </>
       )}
