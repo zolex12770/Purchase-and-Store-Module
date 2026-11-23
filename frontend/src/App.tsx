@@ -11,6 +11,7 @@ import { useAuth } from './lib/auth';
 import { AppShell } from './layout/AppShell';
 import { SCREEN_ACCESS } from './layout/navModel';
 import { LoadingBlock, EmptyState, Button, Spinner } from './components/ui';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ShieldAlert, Compass, Home as HomeIcon } from 'lucide-react';
 
 /* Public */
@@ -170,10 +171,11 @@ export default function App() {
         element={
           <RequireAuth>
             <Suspense fallback={<LoadingBlock height={400} />}>
-              <Routes>
-                {/* Home is everyone's landing page: it shows only the work cards the
-                    signed-in user's permissions allow, so it needs no guard of its own. */}
-                <Route path="/home" element={<Home />} />
+              <ErrorBoundary>
+                <Routes>
+                  {/* Home is everyone's landing page: it shows only the work cards the
+                      signed-in user's permissions allow, so it needs no guard of its own. */}
+                  <Route path="/home" element={<Home />} />
                 <Route path="/dashboard" element={guard('dashboard.view', <Dashboard />)} />
                 <Route path="/profile" element={<ProfileRoute />} />
 
@@ -241,7 +243,8 @@ export default function App() {
 
                 <Route path="*" element={<NotFound />} />
               </Routes>
-            </Suspense>
+            </ErrorBoundary>
+          </Suspense>
           </RequireAuth>
         }
       />

@@ -1,16 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
   <defs>
-    <linearGradient id="electric-orange" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#ff7a00"/>
-      <stop offset="50%" stop-color="#f97316"/>
-      <stop offset="100%" stop-color="#c2410c"/>
+    <!-- Deep burnt orange / dark electric orange gradient -->
+    <linearGradient id="darkElectricOrange" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c2410c"/>
+      <stop offset="45%" stop-color="#b43403"/>
+      <stop offset="100%" stop-color="#7c2d12"/>
     </linearGradient>
-    <filter id="bolt-glow" x="-20%" y="-20%" width="140%" height="140%">
-      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-color="#7c2d12" flood-opacity="0.4"/>
+    <filter id="boltShadow" x="-10%" y="-10%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000000" flood-opacity="0.45"/>
     </filter>
   </defs>
-  <!-- High-contrast rounded badge for tab visibility -->
-  <rect width="64" height="64" rx="14" fill="url(#electric-orange)"/>
-  <!-- Crisp electric / lightning symbol -->
-  <path d="M35 6L17 34h16l-6 24 22-30H36L43 6z" fill="#ffffff" filter="url(#bolt-glow)"/>
+
+  <!-- Dark burnt orange rounded badge -->
+  <rect width="64" height="64" rx="14" fill="url(#darkElectricOrange)"/>
+  
+  <!-- Subtle inner edge highlight -->
+  <rect x="1" y="1" width="62" height="62" rx="13" fill="none" stroke="rgba(255, 255, 255, 0.2)" stroke-width="1.5"/>
+  <rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="rgba(0, 0, 0, 0.25)" stroke-width="1"/>
+
+  <!-- High-contrast crisp electric lightning bolt -->
+  <polygon
+    points="36,7 17,34 32,34 26,57 47,27 33,27"
+    fill="#ffffff"
+    stroke="#ffffff"
+    stroke-width="1.5"
+    stroke-linejoin="round"
+    stroke-linecap="round"
+    filter="url(#boltShadow)"
+  />
 </svg>

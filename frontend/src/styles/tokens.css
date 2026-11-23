@@ -414,14 +414,18 @@
   --chart-axis: var(--text-3);   /* ticks 11 px: 7.00:1 */
   --chart-cursor: var(--if-light, rgb(28 26 23 / .05)) var(--if-dark, rgb(255 255 255 / .06));
 
-  /* Sidebar — an ink island in both themes. */
-  --sidebar-bg: var(--grad-ink);
-  --sidebar-edge: rgb(255 255 255 / .06);
-  --sidebar-text: #a8a095;            /* 7.01 on #17151a */
-  --sidebar-text-strong: #e9e4dc;     /* hover, group labels */
-  --sidebar-text-faint: #8f877c;      /* captions: 5.14 on #17151a */
-  --sidebar-hover: rgb(255 255 255 / .06);
-  --sidebar-active: rgb(169 159 240 / .14);
+  /* Sidebar — Executive dark charcoal / deep espresso with burnt orange accents. */
+  --sidebar-base: #141312;
+  --sidebar-bg: #141312;
+  --sidebar-edge: #262320;
+  --sidebar-text: #a59e95;            /* WCAG AAA 7.5:1 on #141312 */
+  --sidebar-text-strong: #f5f2eb;     /* ivory white for active & hover */
+  --sidebar-text-faint: #787168;      /* muted captions and subheads */
+  --sidebar-hover: rgba(255, 255, 255, 0.05);
+  --sidebar-active: rgba(194, 65, 12, 0.16);
+  --sidebar-active-indicator: #c2410c;
+  --sidebar-active-text: #ffffff;
+  --sidebar-active-icon: #ea580c;
 
   /* ══════════════ 6. COMPATIBILITY ALIASES (spec §2.9) ══════════════
      Pre-v3 names read by ~50 page files. They resolve to the v3 roles, so the

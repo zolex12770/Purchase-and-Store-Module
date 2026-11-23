@@ -364,11 +364,14 @@ export function RankBarChart({
 }) {
   const { t, tick, grid, cursor } = useChrome();
   const fill = valueKey === 'pendingValue' ? t['--chart-2'] : t['--chart-1'];
-  const rows = data.map((d) => ({
-    ...d,
-    numeric: Number(d[valueKey] ?? 0),
-    short: d.label.length > 26 ? `${d.label.slice(0, 25)}…` : d.label,
-  }));
+  const rows = data.map((d) => {
+    const lbl = d.label != null && String(d.label).trim() !== '' ? String(d.label) : 'Unassigned';
+    return {
+      ...d,
+      numeric: Number(d[valueKey] ?? 0),
+      short: lbl.length > 26 ? `${lbl.slice(0, 25)}…` : lbl,
+    };
+  });
 
   return (
     <ResponsiveContainer width="100%" height={height}>
@@ -384,7 +387,7 @@ export function RankBarChart({
             const row = payload[0]?.payload as BreakdownRow & { numeric: number };
             return (
               <div style={{ ...TIP_STYLE, maxWidth: 280 }}>
-                <div style={{ fontWeight: 600, marginBottom: 5 }}>{row.label}</div>
+                <div style={{ fontWeight: 600, marginBottom: 5 }}>{row.label || 'Unassigned'}</div>
                 <Line2 label="Value" value={money(row.totalValue)} />
                 <Line2 label="Quantity" value={fmtQty(row.totalQty)} />
                 <Line2 label={documentsLabel} value={String(row.documentCount ?? row.poCount ?? 0)} />
@@ -434,12 +437,25 @@ export function DonutChart({
   centerValue?: string;
 }) {
   const { t, surface, legend } = useChrome();
-  const sorted = [...data].sort((a, b) => b.value - a.value);
+  const sorted = [...data]
+    .map((d) => ({ ...d, label: d.label != null && String(d.label).trim() !== '' ? String(d.label) : 'Unassigned', value: Number(d.value ?? 0) }))
+    .sort((a, b) => b.value - a.value);
   const slices = sorted.length > 6
     ? [...sorted.slice(0, 5), { key: OTHER_KEY, label: `Other (${sorted.length - 5})`, value: sorted.slice(5).reduce((s, d) => s + d.value, 0) }]
     : sorted;
   const total = slices.reduce((sum, d) => sum + d.value, 0);
   const fills = slices.map((s, i) => (s.key === OTHER_KEY ? t['--text-3'] : resolve(undefined, t, i)));
+
+  if (total === 0 || slices.length === 0) {
+    return (
+      <div style={{ position: 'relative', height, display: 'grid', placeItems: 'center', background: 'var(--surface-sunken)', borderRadius: 'var(--radius-md)', border: '1px dashed var(--border-subtle)' }}>
+        <div style={{ textAlign: 'center', padding: 'var(--space-3)', color: 'var(--text-3)', fontSize: 'var(--fs-13)' }}>
+          <div style={{ fontWeight: 600, color: 'var(--text-2)', marginBottom: 4 }}>No monetary values recorded</div>
+          <div style={{ fontSize: 'var(--fs-12)' }}>Records in this category currently have ₹0 estimated value</div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={{ position: 'relative', height }}>
@@ -467,9 +483,10 @@ export function DonutChart({
               if (!active || !payload?.length) return null;
               const p = payload[0];
               const value = Number(p?.value ?? 0);
+              const labelName = p?.name != null ? String(p.name) : 'Unassigned';
               return (
                 <div style={TIP_STYLE}>
-                  <div style={{ fontWeight: 600 }}>{p?.name}</div>
+                  <div style={{ fontWeight: 600 }}>{labelName}</div>
                   <Line2 label="Value" value={valueKind === 'currency' ? money(value) : String(value)} />
                   <Line2 label="Share" value={percent(total > 0 ? (value / total) * 100 : 0)} />
                 </div>
@@ -480,7 +497,10 @@ export function DonutChart({
             wrapperStyle={legend}
             iconType="circle"
             iconSize={8}
-            formatter={(v: string) => legendText(v.length > 22 ? `${v.slice(0, 21)}…` : v)}
+            formatter={(v: unknown) => {
+              const str = typeof v === 'string' ? v : v != null ? String(v) : '';
+              return legendText(str.length > 22 ? `${str.slice(0, 21)}…` : str);
+            }}
           />
         </PieChart>
       </ResponsiveContainer>
