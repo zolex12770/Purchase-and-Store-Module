@@ -195,7 +195,7 @@ export function LiveDataVerifyModal({
                     </Badge>
                   </div>
                   <div style={{ fontSize: 'var(--fs-12)', color: 'var(--text-3)', marginTop: 2 }}>
-                    Source sheet <code className="mono">{report.sourceSheetId || '1Dyj3Ws9gyR2zOe6p6RafQrKUFyLKIFN5h-3XDe9KD9I'}</code> · system of record: SQL database
+                    {report.sourceSheetId ? <>Source sheet <code className="mono">{report.sourceSheetId}</code> · </> : null}system of record: SQL database
                   </div>
                 </div>
               </div>

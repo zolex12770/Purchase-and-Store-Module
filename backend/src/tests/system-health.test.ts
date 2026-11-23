@@ -364,11 +364,17 @@ describe('state rules', () => {
     await inventoryRun('RM', 'SUCCESS', 0);
     expect((await status()).state).toBe('UP_TO_DATE');
 
-    // FG's newest success, 5 minutes old, becomes late with a 1-minute interval (3 x 1).
-    await setSetting('inventory_sync.interval_minutes', 1);
+    // FG's newest success, 35 minutes old, is late with a 10-minute interval (3 x 10) and not with 30.
+    await query(`DELETE FROM inventory_sync_checkpoints WHERE category = 'FG'`);
+    await inventoryRun('FG', 'SUCCESS', 35);
+    await setSetting('inventory_sync.interval_minutes', 10);
     expect((await status()).state).toBe('ATTENTION');
     await setSetting('inventory_sync.interval_minutes', 30);
     expect((await status()).state).toBe('UP_TO_DATE');
+    // An interval the scheduler refuses (outside 10 to 240 minutes) counts as its default, as the scheduler runs it.
+    await setSetting('inventory_sync.interval_minutes', 1);
+    expect((await status()).state).toBe('UP_TO_DATE');
+    await setSetting('inventory_sync.interval_minutes', 30);
 
     await query(`DELETE FROM inventory_sync_checkpoints WHERE category = 'WIP'`);
     expect((await status()).state).toBe('ATTENTION'); // a category never synchronised

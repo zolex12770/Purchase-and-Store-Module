@@ -27,6 +27,17 @@ const PUBLIC_KEYS = new Set([
 /** Settings that must never be changed through this generic endpoint. */
 const PROTECTED_KEYS = new Set(['google_sync.sheet_id']);
 
+/**
+ * Settings the schedulers read: a value outside these rules is refused when saved, so an
+ * administrator is told at once instead of the scheduler silently falling back to its default.
+ */
+const VALUE_RULES: Record<string, { check: (v: unknown) => boolean; rule: string }> = {
+  'google_sync.enabled': { check: (v) => typeof v === 'boolean', rule: 'on or off (true or false)' },
+  'inventory_sync.enabled': { check: (v) => typeof v === 'boolean', rule: 'on or off (true or false)' },
+  'google_sync.interval_minutes': { check: (v) => Number.isInteger(v) && (v as number) >= 5 && (v as number) <= 120, rule: 'a whole number of minutes from 5 to 120' },
+  'inventory_sync.interval_minutes': { check: (v) => Number.isInteger(v) && (v as number) >= 10 && (v as number) <= 240, rule: 'a whole number of minutes from 10 to 240' },
+};
+
 router.get(
   '/',
   asyncHandler(async (req, res) => {
@@ -66,6 +77,10 @@ router.put(
       throw ValidationError(
         `These settings are managed through environment configuration and cannot be edited here: ${blocked.join(', ')}.`,
       );
+    }
+    const invalid = keys.filter((k) => VALUE_RULES[k] && !VALUE_RULES[k]!.check(updates[k]));
+    if (invalid.length > 0) {
+      throw ValidationError(invalid.map((k) => `${k} must be ${VALUE_RULES[k]!.rule}.`).join(' '));
     }
 
     await withTransaction(async (tx) => {

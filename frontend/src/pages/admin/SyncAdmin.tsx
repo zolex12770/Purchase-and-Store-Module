@@ -71,7 +71,8 @@ const TRANSACTIONAL_RULE: Record<string, { label: string; tip: string }> = {
 
 interface SyncStatus {
   enabled: boolean; running: boolean; configured: boolean; mode: string;
-  sheetId: string; notConfiguredReason: string | null;
+  /** Sent only to administrators (sync.admin or system.admin). */
+  sheetId: string | null; notConfiguredReason: string | null;
   lastJob: SyncJobSummary | null;
   unresolvedIssues: number; unresolvedConflicts: number;
   mappings: SheetMapping[];
@@ -301,11 +302,13 @@ export default function SyncAdmin() {
                       <Badge tone={s.configured ? 'success' : 'warning'}>{s.mode}</Badge>
                     </DetailItem>
                   </div>
-                  <div style={{ gridColumn: '1 / -1' }}>
-                    <DetailItem label="Spreadsheet ID" mono>
-                      <span style={{ wordBreak: 'break-all', fontSize: 'var(--text-2xs)' }}>{s.sheetId}</span>
-                    </DetailItem>
-                  </div>
+                  {s.sheetId && (
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <DetailItem label="Spreadsheet ID" mono>
+                        <span style={{ wordBreak: 'break-all', fontSize: 'var(--text-2xs)' }}>{s.sheetId}</span>
+                      </DetailItem>
+                    </div>
+                  )}
                 </DetailGrid>
               </CardBody>
             </Card>

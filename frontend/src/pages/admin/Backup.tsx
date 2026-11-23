@@ -241,14 +241,19 @@ export default function Backup() {
       key: 'actions', header: '', align: 'right', locked: true, width: '134px',
       render: (b) => (
         <div className="row" style={{ gap: 1, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
-          <Button variant="ghost" size="sm" title="Verify checksum" loading={verify.isPending && verify.variables?.id === b.id}
-                  onClick={() => verify.mutate(b)} disabled={!b.fileExists}>
-            <ShieldCheck size={13} />
-          </Button>
-          <Button variant="ghost" size="sm" title="Download" disabled={!b.fileExists}
-                  onClick={() => void download(`/backup/${b.id}/download`, b.filename)}>
-            <Download size={13} />
-          </Button>
+          {(can('backup.create') || can('backup.admin')) && (
+            <Button variant="ghost" size="sm" title="Verify checksum" loading={verify.isPending && verify.variables?.id === b.id}
+                    onClick={() => verify.mutate(b)} disabled={!b.fileExists}>
+              <ShieldCheck size={13} />
+            </Button>
+          )}
+          {/* The file holds the whole database, password hashes included. */}
+          {can('backup.admin') && (
+            <Button variant="ghost" size="sm" title="Download" disabled={!b.fileExists}
+                    onClick={() => void download(`/backup/${b.id}/download`, b.filename)}>
+              <Download size={13} />
+            </Button>
+          )}
           {can('backup.admin') && (
             <Button variant="ghost" size="sm" title="Restore from this backup" disabled={!b.fileExists || b.status === 'CORRUPT'}
                     onClick={() => { setRestoring(b); setConfirmText(''); }}>
