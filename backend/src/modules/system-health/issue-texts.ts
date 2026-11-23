@@ -31,6 +31,10 @@ const TEXTS: Record<string, IssueText | ((sheet: string) => IssueText)> = {
       action: 'Enter each genuine document in the ERP; correct or remove sheet rows that were entered by mistake.',
     };
   },
+  GRN_NUMBER_REUSED: {
+    meaning: "The store sheet and the ERP have each used these GRN numbers for a different receipt: the ERP's GRN of the same number lists other items. Updates from the sheet never create goods receipts, so the sheet's receipt is not in the ERP under that number.",
+    action: "Check each receipt with the store. The ERP's GRN keeps its number, so the sheet's receipt needs its own: if it is genuine, post it through the GRN screen and write the number the ERP gives it into the sheet rows; if the rows were entered by mistake, correct or remove them. The next update reads the rows again.",
+  },
   VALUE_MISMATCH: {
     meaning: 'A quantity or rate in the sheet differs from the same line in the ERP. The ERP kept its own value; the sheet value was not applied.',
     action: 'Compare the line with the original document. If the ERP is wrong (for example a rate of 0), correct it in the ERP; if the sheet is wrong, correct the sheet row.',
@@ -56,8 +60,8 @@ const TEXTS: Record<string, IssueText | ((sheet: string) => IssueText)> = {
     action: `Fill in the missing value in the sheet. ${RUN_AGAIN}`,
   },
   REQUIRED_FIELD_MISSING: {
-    meaning: 'A value that must be filled in is empty in these sheet rows (for example the department of a machine), so the rows were not imported.',
-    action: `Fill in the missing value in the sheet. ${RUN_AGAIN}`,
+    meaning: 'A value that must be filled in is empty in these sheet rows, or a quantity is 0 or less (for example the quantity, item code or document number of an indent or PO line, or the department of a machine), so the rows were not imported.',
+    action: `Fill in the missing value, or the right quantity, in the sheet. ${RUN_AGAIN}`,
   },
   DEPARTMENT_NOT_FOUND: {
     meaning: 'These machines name a department that does not exist in the ERP. A machine is only added under an existing department, so these rows were not imported.',

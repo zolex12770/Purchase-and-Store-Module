@@ -285,6 +285,10 @@ async function resolveVanishedIssues(
   tx: Queryable, sheet: string, current: ErrorRecord[], jobId: number, failedRows: ReadonlySet<number> = new Set(),
 ): Promise<number> {
   const still = new Set(current.map((e) => issueKey(e.code, e.row, e.businessKey)));
+  // The code this run reports a row under, so an issue it now reports under another code
+  // (a GRN line once MISSING_IN_ERP, now GRN_NUMBER_REUSED) is closed as replaced, not as
+  // changed: neither the row nor the ERP record has to have changed for that.
+  const nowReportedAs = new Map(current.map((e) => [`${e.row ?? ''}|${e.businessKey ?? ''}`, e.code]));
   const open = await txQuery<{ id: number; error_code: string; row_number: number | null; business_key: string | null }>(
     tx,
     'SELECT id, error_code, row_number, business_key FROM google_sync_errors WHERE sheet_name = $1 AND resolved_at IS NULL',
@@ -292,12 +296,21 @@ async function resolveVanishedIssues(
   );
   const gone = open
     .filter((o) => !still.has(issueKey(o.error_code, o.row_number, o.business_key)))
-    .filter((o) => o.row_number === null || !failedRows.has(Number(o.row_number)))
-    .map((o) => Number(o.id));
-  if (gone.length > 0) {
+    .filter((o) => o.row_number === null || !failedRows.has(Number(o.row_number)));
+  const byResolution = new Map<string, number[]>();
+  for (const o of gone) {
+    const now = nowReportedAs.get(`${o.row_number ?? ''}|${o.business_key ?? ''}`);
+    const resolution = now && now !== o.error_code
+      ? `Replaced by a ${now} issue from sync run #${jobId}.`
+      : `No longer reported by sync run #${jobId}: the sheet row or the ERP record has changed.`;
+    const ids = byResolution.get(resolution);
+    if (ids) ids.push(Number(o.id));
+    else byResolution.set(resolution, [Number(o.id)]);
+  }
+  for (const [resolution, ids] of byResolution) {
     await tx.query(
       'UPDATE google_sync_errors SET resolved_at = now(), resolution = $2 WHERE id = ANY($1::bigint[])',
-      [gone, `No longer reported by sync run #${jobId}: the sheet row or the ERP record has changed.`],
+      [ids, resolution],
     );
   }
   return gone.length;
@@ -408,12 +421,17 @@ interface RowContext {
   typeIds: Map<string, Set<number>>;
   /** Per document line key (document no + item): see matchSheetLine. */
   tally: Map<string, { newThisRun: boolean; seen: Map<string, number> }>;
-  /** Every row of THIS sheet per document number (code + description): see replacedLines. */
+  /**
+   * Every row of THIS sheet per document number (code + description): see replacedLines.
+   * On the GRN tab keyed by the upper-case GRN number: see grnNumberReused.
+   */
   docRows: Map<string, Array<{ code: string; desc: string }>>;
   /** replacedLines' answer per document, worked out once per run. */
   replaced: Map<string, Array<{ id: number; item_code: string; qty: string }>>;
   /** GRN and Requisition tabs: the quantity per document number + item code, summed over the sheet's rows. */
   sheetTotals: Map<string, number>;
+  /** GRN tab: grnNumberReused's answer per upper-case GRN number, worked out once per run. */
+  reusedGrns: Map<string, ReusedGrn | null>;
   /** Undoes this row's changes to the run's tallies when its savepoint is rolled back (runSyncLocked). */
   undo: Array<() => void>;
 }
@@ -1694,6 +1712,63 @@ async function reconcilePurchaseOrdersPostSync(ctx: { tx: Queryable; outcome: Sh
   await recomputePoStatuses(ctx.tx);
 }
 
+/** The ERP GRN a store-sheet GRN number also names, when it is a different receipt. */
+interface ReusedGrn {
+  grnNo: string;
+  status: string;
+  items: string[];
+}
+
+/**
+ * The ERP's GRN of a sheet GRN number, when it is a DIFFERENT receipt: none of the sheet's
+ * rows under that number matches any line of it (by the resolved item, the code or the
+ * description, as reconcileTransactionalSheet matches a row). The store sheet and the ERP's
+ * GRN screen both continue the register series, so one number can name two receipts: on
+ * 2026-11-22 ZG/CM/230, ZG/PM/467 and ZG/SS/1259 did, and their sheet rows were reported as
+ * missing from the ERP. A GRN that shares an item with the sheet's rows is the same receipt,
+ * and its other rows stay MISSING_IN_ERP. Null when the number is not reused.
+ */
+async function grnNumberReused(ctx: RowContext, grnNo: string): Promise<ReusedGrn | null> {
+  const key = grnNo.toUpperCase();
+  const cached = ctx.reusedGrns.get(key);
+  if (cached !== undefined) return cached;
+  const held = await txQuery<{ grn_no: string; status: string; item_id: number | null; item_code: string | null; item_description: string | null }>(
+    ctx.tx,
+    `SELECT g.grn_no, g.status, gl.item_id, gl.item_code, gl.item_description
+       FROM grn_headers g
+       LEFT JOIN grn_lines gl ON gl.grn_id = g.id
+      WHERE upper(g.grn_no) = upper($1)
+      ORDER BY g.id, gl.line_no`,
+    [grnNo],
+  );
+  let reused: ReusedGrn | null = null;
+  if (held.length > 0) {
+    const lines = held.filter((l) => l.item_code !== null);
+    let shared = false;
+    for (const r of ctx.docRows.get(key) ?? []) {
+      if (!r.code) continue;
+      const it = await findItem(ctx.tx, r.code, r.desc || r.code);
+      const code = r.code.toUpperCase();
+      const text = r.code.toLowerCase();
+      const desc = r.desc.toLowerCase();
+      shared = lines.some((l) => (it !== null && l.item_id !== null && Number(l.item_id) === Number(it.id))
+        || (l.item_code ?? '').toUpperCase() === code
+        || (l.item_description ?? '').toLowerCase() === text
+        || (desc !== '' && (l.item_description ?? '').toLowerCase() === desc));
+      if (shared) break;
+    }
+    if (!shared) {
+      reused = {
+        grnNo: held[0]!.grn_no,
+        status: [...new Set(held.map((l) => l.status))].join(', '),
+        items: [...new Set(lines.map((l) => l.item_code!))],
+      };
+    }
+  }
+  ctx.reusedGrns.set(key, reused);
+  return reused;
+}
+
 /**
  * Transactional sheets (Purchase Indent / Purchase Order / GRN).
  *
@@ -1895,6 +1970,22 @@ async function reconcileTransactionalSheet(
     const sheetQty = ctx.sheetTotals.get(key) ?? Number(qty ?? 0);
     if (!held || Number(held.lines) === 0) {
       ctx.outcome.conflicts += 1;
+      // The ERP may hold this number for another receipt altogether (grnNumberReused).
+      const reused = await grnNumberReused(ctx, grnNo);
+      if (reused) {
+        const erpItems = reused.items.length === 0 ? 'no lines'
+          : reused.items.slice(0, 5).join(', ') + (reused.items.length > 5 ? ` and ${reused.items.length - 5} more` : '');
+        ctx.errors.push({
+          sheet: ctx.sheet, row: ctx.rowNumber, column: 'GRN No',
+          businessKey: `${grnNo} / ${itemCode}`, severity: 'CONFLICT', code: 'GRN_NUMBER_REUSED',
+          message: `GRN ${grnNo} in the store sheet is a different receipt from the ERP's ${reused.grnNo} (different items: `
+            + `this row lists ${itemCode}, the ERP's GRN holds ${erpItems}). One of them needs its own number.`,
+          existing: { grnNo: reused.grnNo, status: reused.status, items: reused.items },
+          // The same shape as a MISSING_IN_ERP line's: the receipt is still one the ERP does not hold.
+          incoming: { grnNo, poNo, itemCode, grnQty: sheetQty },
+        });
+        return;
+      }
       ctx.errors.push({
         sheet: ctx.sheet, row: ctx.rowNumber, column: 'GRN No',
         businessKey: `${grnNo} / ${itemCode}`, severity: 'CONFLICT', code: 'MISSING_IN_ERP',
@@ -2069,15 +2160,18 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
         const docRows: RowContext['docRows'] = new Map();
         const replaced: RowContext['replaced'] = new Map();
         const sheetTotals: RowContext['sheetTotals'] = new Map();
+        const reusedGrns: RowContext['reusedGrns'] = new Map();
         const cell = (row: string[], field: string) => {
           const idx = colIndex.get(field);
           return idx === undefined ? '' : (row[idx] ?? '').trim();
         };
         const docField = mapping.target_entity === 'purchase_indents' ? 'indent_no'
-          : mapping.target_entity === 'purchase_orders' ? 'po_no' : null;
+          : mapping.target_entity === 'purchase_orders' ? 'po_no'
+          : mapping.target_entity === 'grns' ? 'grn_no' : null;
         if (docField) {
           for (const row of dataRows) {
-            const doc = cell(row, docField);
+            // A GRN number is matched whatever its case (reconcileTransactionalSheet).
+            const doc = docField === 'grn_no' ? cell(row, docField).toUpperCase() : cell(row, docField);
             if (!doc) continue;
             const list = docRows.get(doc) ?? [];
             list.push({ code: cell(row, 'item_code'), desc: cell(row, 'item_description') });
@@ -2111,7 +2205,7 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
           const ctx: RowContext = {
             tx, jobId, sheet: mapping.sheet_name, rowNumber: i + 2,
             values, lookups, errors: sheetErrors, outcome, seenKeys, typeIds, tally, docRows, replaced, sheetTotals,
-            undo: [],
+            reusedGrns, undo: [],
           };
 
           // Each row runs under a savepoint. A database error in one row used to abort the
