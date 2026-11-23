@@ -1468,6 +1468,12 @@ async function syncPurchaseOrderRow(ctx: RowContext): Promise<void> {
     return;
   }
   if (!poNo && itemCode) {
+    // The PO tab lists every indent line: one still waiting for its PO has an indent number
+    // and no PO number yet. That is the normal state of the sheet, not a missing field.
+    if ((ctx.values.indent_no ?? '').trim()) {
+      ctx.outcome.skipped += 1;
+      return;
+    }
     ctx.outcome.rejected += 1;
     ctx.errors.push({
       sheet: ctx.sheet, row: ctx.rowNumber, column: 'PO No', businessKey: itemCode,

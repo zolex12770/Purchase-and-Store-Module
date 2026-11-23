@@ -97,6 +97,23 @@ describe('No-Silent-Skips: PO and Indent row validation', () => {
     expect(errors.some((e) => e.error_code === 'REQUIRED_FIELD_MISSING' && e.column_name === 'Indent Qty')).toBe(true);
   });
 
+  it('treats a PO-tab row with an indent number and no PO number as an indent line waiting for its PO, not an error', async () => {
+    const grid = [
+      ['Indent No.', 'Indent Type', 'Date', 'Time', 'PO No', 'PO Type', 'Item Code', 'Item Description', 'Item Specification', 'Indent Qty', 'PO Qty', 'UOM', 'Rate/pc', 'Discount %', 'Final Rate/pc', 'Amount', 'Supplier Name'],
+      ['ZI/SS/9001', 'Consumable', '2026-11-20', '', '', '', 'ITEM-AWAITING-PO', 'Waiting for its PO', '', '5', '', 'NOS', '', '', '', '', ''],
+      ['', '', '', '', '', '', 'ITEM-NO-DOCUMENT', 'Neither indent nor PO number', '', '', '3', 'NOS', '', '', '', '', ''],
+    ];
+
+    const result = await sync('Purchase Order', grid);
+    const sheet = result.sheets.find((s) => s.sheet === 'Purchase Order')!;
+
+    expect(sheet.skipped).toBe(1);
+    expect(sheet.rejected).toBe(1);
+    const errors = await openIssues('Purchase Order');
+    expect(errors.some((e) => e.business_key === 'ITEM-AWAITING-PO')).toBe(false);
+    expect(errors.some((e) => e.error_code === 'REQUIRED_FIELD_MISSING' && e.column_name === 'PO No' && e.business_key === 'ITEM-NO-DOCUMENT')).toBe(true);
+  });
+
   it('cleanly skips completely unpopulated spreadsheet rows', async () => {
     const grid = [
       ['Indent No.', 'Indent Type', 'Date', 'Time', 'PO No', 'PO Type', 'Item Code', 'Item Description', 'Item Specification', 'Indent Qty', 'PO Qty', 'UOM', 'Rate/pc', 'Discount %', 'Final Rate/pc', 'Amount', 'Supplier Name'],
