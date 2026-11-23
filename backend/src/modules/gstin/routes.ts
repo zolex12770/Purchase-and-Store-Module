@@ -46,6 +46,13 @@ const router = Router();
 /** Anyone who works with suppliers or purchase documents may look a GSTIN up and read the register. */
 const VIEW_RIGHTS = ['supplier.view', 'item.view', 'po.view', 'grn.view', 'requisition.view'] as const;
 
+/**
+ * A search sent to an automatic provider can be charged per lookup, so only those who add or correct
+ * suppliers, and administrators, send one. Every other view right gets the format check and the saved
+ * record, and is told that automatic lookup is for users who can add suppliers.
+ */
+const PROVIDER_LOOKUP_RIGHTS = ['supplier.create', 'supplier.edit', 'system.admin'] as const;
+
 /* ── Validation ─────────────────────────────────────────────────────────────── */
 
 const text = (max: number) => z.string().trim().max(max).optional().nullable().transform((v) => v ?? '');
@@ -407,24 +414,36 @@ router.get(
 
     const saved = await queryOne<Json>(`SELECT ${RECORD_COLUMNS} ${RECORD_FROM} WHERE r.gstin = $1`, [check.gstin]);
     const { provider, note } = configuredProvider();
-    // A lookup only reads: whatever the provider answers, nothing saved is changed here.
-    const result = await runLookup(provider, check.gstin);
-    // A found answer is kept on the server (lookup-store.ts) so that a save can say where its
-    // details came from; the browser gets its id, the details and the fetch time, not the raw record.
-    let outcome: Record<string, unknown> = result;
-    if (result.kind === 'FOUND') {
-      const kept = rememberLookup({
-        gstin: check.gstin, providerCode: provider.code, providerName: provider.name, fetchedAt: result.fetchedAt,
-        reference: result.reference, details: result.details, provided: result.provided, raw: result.raw, testData: result.testData,
-      });
-      const { raw: _raw, ...shown } = result;
-      outcome = { ...shown, lookupId: kept.id, expiresAt: new Date(kept.expiresAt).toISOString() };
+    // Without PROVIDER_LOOKUP_RIGHTS nothing is sent to an automatic provider. The portal "provider"
+    // sends nothing anywhere, so it answers every view right as before.
+    const mayFetch = PROVIDER_LOOKUP_RIGHTS.some((p) => req.user!.permissions.has(p));
+    const fetches = provider.automated && mayFetch;
+    let outcome: Record<string, unknown>;
+    if (provider.automated && !mayFetch) {
+      outcome = {
+        kind: 'NOT_PERMITTED',
+        message: 'Automatic lookup is available to users who can add or edit suppliers, so nothing was fetched and no lookup was charged. To check this GSTIN\'s registration, open the official GST portal.',
+      };
+    } else {
+      // A lookup only reads: whatever the provider answers, nothing saved is changed here.
+      const result = await runLookup(provider, check.gstin);
+      // A found answer is kept on the server (lookup-store.ts) so that a save can say where its
+      // details came from; the browser gets its id, the details and the fetch time, not the raw record.
+      outcome = result;
+      if (result.kind === 'FOUND') {
+        const kept = rememberLookup({
+          gstin: check.gstin, providerCode: provider.code, providerName: provider.name, fetchedAt: result.fetchedAt,
+          reference: result.reference, details: result.details, provided: result.provided, raw: result.raw, testData: result.testData,
+        });
+        const { raw: _raw, ...shown } = result;
+        outcome = { ...shown, lookupId: kept.id, expiresAt: new Date(kept.expiresAt).toISOString() };
+      }
     }
 
     sendOk(res, {
       gstin: check.gstin,
       formatValid: true,
-      formatNote: provider.automated
+      formatNote: fetches
         ? 'The number is well formed and its check character matches.'
         : 'The number is well formed and its check character matches. This does not show that it is registered or active: check that on the GST portal.',
       structure: structure.valid ? {
@@ -440,9 +459,12 @@ router.get(
       officialPortal: {
         searchUrl: OFFICIAL_PORTAL_URL,
         portalName: 'Official GST Portal (Search Taxpayer)',
-        instructions: provider.automated
+        instructions: fetches
           ? 'To double-check, or for fields the source does not provide, open the official GST portal, type this GSTIN and the CAPTCHA there.'
-          : 'Open the official GST portal, type this GSTIN and the CAPTCHA, and read the details there. Then choose "Enter details manually" and type what the portal shows.',
+          : provider.automated
+            // Not "enter details manually": without PROVIDER_LOOKUP_RIGHTS this user cannot save a record.
+            ? 'Open the official GST portal, type this GSTIN and the CAPTCHA, and read the details there.'
+            : 'Open the official GST portal, type this GSTIN and the CAPTCHA, and read the details there. Then choose "Enter details manually" and type what the portal shows.',
       },
       savedRecord: saved ? formatRecordRow(saved) : null,
       sourceConfig: { configuredProvider: provider.code, automatedLookupAvailable: provider.automated },

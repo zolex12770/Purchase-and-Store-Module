@@ -52,6 +52,17 @@ const ITEM_SELECT = `
     LEFT JOIN lookups ind ON ind.id = i.indent_type_id
     LEFT JOIN lookups u   ON u.id   = i.uom_id`;
 
+/**
+ * Purchase rates and values — an item's purchase value, its average, range and history of rates,
+ * and what was bought from each supplier — are purchase-order figures. Item Master is open to every
+ * item.view holder, the Viewer and Employee roles the User Master sync gives all staff included, and
+ * those roles must not see purchase orders with their rates and amounts (auth/permissions.ts,
+ * VIEWER). The figures go to whoever may read purchase orders, and to analysts (dashboard.analyze),
+ * whose analysis screens already show them.
+ */
+const seesPurchaseValues = (permissions: Set<string>): boolean =>
+  permissions.has('po.view') || permissions.has('dashboard.analyze');
+
 const SORTABLE: Record<string, string> = {
   itemCode: 'i.item_code',
   itemDescription: 'i.item_description',
@@ -297,6 +308,7 @@ router.get(
     const id = idParam(req);
     const item = await queryOne<Record<string, unknown>>(`${ITEM_SELECT} WHERE i.id = $1 AND i.deleted_at IS NULL`, [id]);
     if (!item) throw NotFoundError('Item');
+    const purchaseValues = seesPurchaseValues(req.user!.permissions);
 
     // "Live quantity" and "pending GRN quantity" the indent screen shows for an item
     // (SRS §10) — derived from the authoritative balance views, never stored. Pending GRN
@@ -356,8 +368,11 @@ router.get(
         // unlike the three figures above, which are always re-derived from
         // the balance views rather than stored.
         liveStockQty: item.live_stock_qty ?? '0',
-        lastPurchaseRate: live?.last_purchase_rate ?? null,
-        lastPurchaseDate: live?.last_purchase_date ?? null,
+        // A purchase-order rate (seesPurchaseValues): left out, not null — null reads as "never bought".
+        ...(purchaseValues ? {
+          lastPurchaseRate: live?.last_purchase_rate ?? null,
+          lastPurchaseDate: live?.last_purchase_date ?? null,
+        } : {}),
       },
     });
   }),
@@ -423,12 +438,13 @@ router.get(
     const { historyLimit } = parsedQuery<z.infer<typeof itemDetailQuerySchema>>(res);
     const item = await queryOne(`${ITEM_SELECT} WHERE i.id = $1 AND i.deleted_at IS NULL`, [id]);
     if (!item) throw NotFoundError('Item');
+    const purchaseValues = seesPurchaseValues(req.user!.permissions);
 
     // pending_qty is the drawers' 'Pending GRN qty': what issued, open orders still have
     // to deliver on their open lines (open_pending_qty, the Pending PO list's rule,
     // migration 031). The raw pending_grn_qty counted a draft, a short-closed order's
     // balance and a closed line's (T3 review follow-up).
-    const [summary] = await query(
+    const [totals] = await query(
       `SELECT COUNT(DISTINCT po_id)::int        AS po_count,
               COALESCE(SUM(po_qty), 0)          AS total_ordered_qty,
               COALESCE(SUM(received_qty), 0)    AS total_received_qty,
@@ -441,38 +457,47 @@ router.get(
         WHERE item_id = $1 AND po_status <> 'CANCELLED'`,
       [id],
     );
+    // Without the right (seesPurchaseValues) the quantities stay and the value and rates are
+    // left out: absent, never a 0 that would read as "bought for nothing".
+    const { total_value: _value, avg_rate: _avg, min_rate: _min, max_rate: _max, ...quantities } = totals ?? {};
+    const summary = purchaseValues ? totals : quantities;
 
     // Rate history drives the item's price-trend chart and rate-variance analysis,
     // and is also the PO side of the Item History modal (Indent -> PO -> GRN). Each
     // row's pending is open_pending_qty (0 unless the order is OPEN or PARTIALLY_RECEIVED
     // and the line open), the summary's rule, so with every order listed the rows add up
     // to its pending_qty; the raw balance is not offered, so no drawer can show a draft's
-    // quantity as pending.
-    const rateHistory = await query(
-      `SELECT b.po_date, b.po_no, b.po_id, b.final_rate, b.rate, b.discount_pct, b.po_qty,
-              b.received_qty, b.open_pending_qty, b.po_status,
-              s.supplier_name, b.supplier_id
-         FROM v_po_line_balance b
-         JOIN suppliers s ON s.id = b.supplier_id
-        WHERE b.item_id = $1 AND b.po_status <> 'CANCELLED'
-        ORDER BY b.po_date DESC, b.po_line_id DESC
-        LIMIT $2`,
-      [id, historyLimit],
-    );
+    // quantity as pending. It and the supplier totals are purchase-order rates and amounts:
+    // empty without the right, as the requisition lists below are without theirs.
+    let rateHistory: unknown[] = [];
+    let suppliers: unknown[] = [];
+    if (purchaseValues) {
+      rateHistory = await query(
+        `SELECT b.po_date, b.po_no, b.po_id, b.final_rate, b.rate, b.discount_pct, b.po_qty,
+                b.received_qty, b.open_pending_qty, b.po_status,
+                s.supplier_name, b.supplier_id
+           FROM v_po_line_balance b
+           JOIN suppliers s ON s.id = b.supplier_id
+          WHERE b.item_id = $1 AND b.po_status <> 'CANCELLED'
+          ORDER BY b.po_date DESC, b.po_line_id DESC
+          LIMIT $2`,
+        [id, historyLimit],
+      );
 
-    const suppliers = await query(
-      `SELECT b.supplier_id, s.supplier_name,
-              COUNT(DISTINCT b.po_id)::int AS po_count,
-              SUM(b.po_qty)  AS total_qty,
-              SUM(b.amount)  AS total_value,
-              AVG(b.final_rate) AS avg_rate
-         FROM v_po_line_balance b
-         JOIN suppliers s ON s.id = b.supplier_id
-        WHERE b.item_id = $1 AND b.po_status <> 'CANCELLED'
-        GROUP BY b.supplier_id, s.supplier_name
-        ORDER BY SUM(b.amount) DESC`,
-      [id],
-    );
+      suppliers = await query(
+        `SELECT b.supplier_id, s.supplier_name,
+                COUNT(DISTINCT b.po_id)::int AS po_count,
+                SUM(b.po_qty)  AS total_qty,
+                SUM(b.amount)  AS total_value,
+                AVG(b.final_rate) AS avg_rate
+           FROM v_po_line_balance b
+           JOIN suppliers s ON s.id = b.supplier_id
+          WHERE b.item_id = $1 AND b.po_status <> 'CANCELLED'
+          GROUP BY b.supplier_id, s.supplier_name
+          ORDER BY SUM(b.amount) DESC`,
+        [id],
+      );
+    }
 
     // The indent side of Indent -> PO -> GRN: every indent line this item is
     // still (or was ever) requested on, not only the currently-eligible ones —
