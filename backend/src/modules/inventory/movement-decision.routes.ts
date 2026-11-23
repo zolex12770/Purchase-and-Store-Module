@@ -8,23 +8,36 @@
  * 4. GET /inventory/movement-decisions/audits/:itemCode — Audit change history
  * 5. GET /inventory/movement-decisions/export — Excel / CSV export preserving source spreadsheet columns
  * 6. POST /inventory/movement-decisions/import-preview & import-commit — Controlled decision import
+ * 7. POST /inventory/movement-decisions/:itemCode/approve & reject — System Admin verdict on a scrap proposal
+ *
+ * Who may do what: inventory.view reads, inventory.adjust sets and imports decisions, and only
+ * system.admin approves or rejects a scrap proposal. No route here writes stock: a decision, a
+ * scrap proposal and its approval change the decision tables and the audit trail only.
  */
-import { Router, type Request, type Response } from 'express';
+import { Router, type Request, type RequestHandler, type Response } from 'express';
+import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { z } from 'zod';
 import ExcelJS from 'exceljs';
 import multer from 'multer';
-import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder } from '../../db/index.js';
+import { query, queryOne, withTransaction, txQuery, txQueryOne, getDatabase, SqlBuilder, type Queryable } from '../../db/index.js';
 import {
-  asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery, parsedQuery,
+  asyncHandler, sendOk, sendPage, validateBody, validateQuery, parsedQuery,
   offsetOf, EXPORT_ROW_CAP, refuseTruncatedExport,
 } from '../../core/http.js';
-import { ValidationError, NotFoundError, ConflictError } from '../../core/errors.js';
+import { ValidationError, NotFoundError, ConflictError, BusinessRuleError } from '../../core/errors.js';
 import { requireAnyPermission, requirePermission } from '../../auth/middleware.js';
-import { auditIn, audit, actorFrom } from '../../core/audit.js';
+import { auditIn, audit, actorFrom, type AuditActor } from '../../core/audit.js';
+import { toDateOnly } from '../../domain/numbering.js';
 
-const upload = multer({ limits: { fileSize: 10 * 1024 * 1024 } }); // 10MB limit
+const UPLOAD_LIMIT_MB = 10;
+const upload = multer({ limits: { fileSize: UPLOAD_LIMIT_MB * 1024 * 1024, files: 1 } });
 
 export const movementDecisionRouter = Router();
+
+const CATEGORY_CODES = ['RM', 'FG', 'TRADING', 'WIP', 'GENERAL'] as const;
+const DECISION_CODES = ['PENDING', 'KEEP_IN_STOCK', 'BOOKED_IN_ORDER', 'CONSUME_TRANSFER', 'SCRAP_PROPOSAL', 'REVIEW_REQUIRED'] as const;
+type Decision = (typeof DECISION_CODES)[number];
 
 /* ── Validation Schemas ─────────────────────────────────────────────────────── */
 
@@ -53,18 +66,33 @@ export const filterSchema = z.object({
   sortDir: z.enum(['asc', 'desc']).default('desc'),
 });
 
+/**
+ * A decision as the workspace sets it. The owner is the signed-in user and the approval follows
+ * from the decision (a scrap proposal waits for a System Admin, anything else needs no approval):
+ * a body that names either (decisionOwnerName, approvalStatus, as the 2026-10-28 build accepted)
+ * is not read.
+ */
 const updateDecisionSchema = z.object({
-  category: z.enum(['RM', 'FG', 'TRADING', 'WIP', 'GENERAL']),
-  decisionStatus: z.enum(['PENDING', 'KEEP_IN_STOCK', 'BOOKED_IN_ORDER', 'CONSUME_TRANSFER', 'SCRAP_PROPOSAL', 'REVIEW_REQUIRED']),
-  reviewWeek: z.string().optional().default(''),
+  category: z.enum(CATEGORY_CODES),
+  decisionStatus: z.enum(DECISION_CODES),
+  reviewWeek: z.string().trim().max(50, 'The review week can be at most 50 characters.').optional().default(''),
   planDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   actualDecisionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
-  linkedSoNo: z.string().optional().default(''),
+  linkedSoNo: z.string().trim().optional().default(''),
   bookedQty: z.coerce.number().min(0).default(0),
-  remarks: z.string().optional().default(''),
-  reason: z.string().optional().default(''),
-  decisionOwnerName: z.string().optional(),
-  approvalStatus: z.enum(['PENDING', 'APPROVED', 'REJECTED', 'NOT_REQUIRED']).optional(),
+  remarks: z.string().trim().optional().default(''),
+  reason: z.string().trim().min(1, 'Give the reason for this decision; it is kept in the item’s history.').max(1000),
+});
+
+/** A System Admin's verdict on a scrap proposal. A rejection needs its reason; an approval may add a note. */
+const approvalSchema = z.object({
+  category: z.enum(CATEGORY_CODES),
+  reason: z.string().trim().max(1000).optional().default(''),
+  /** The proposal's last save as the approver saw it: a proposal changed since is not decided blind. */
+  decisionUpdatedAt: z.string().optional(),
+});
+const rejectionSchema = approvalSchema.extend({
+  reason: z.string().trim().min(1, 'Give the reason for rejecting this scrap proposal.').max(1000),
 });
 
 const exportQuerySchema = filterSchema.extend({
@@ -486,12 +514,17 @@ movementDecisionRouter.get(
     });
 
     const stamp = new Date().toISOString().slice(0, 10);
+    // PGlite hands a DATE back as a Date object: String(date).slice(0, 10) wrote "Thu Nov 20".
+    const day = (v: unknown, none = '') => (v ? toDateOnly(v) : none);
 
     /* ── CSV Export ── */
     if (q.format === 'csv') {
-      const csvGuard = (s: any) => {
+      // Text a spreadsheet would run as a formula is kept as text, as in the GSTIN export
+      // (gstin/routes.ts): an item description or remark starting with = + - @ was a live formula.
+      const csvGuard = (s: unknown) => {
         if (s === null || s === undefined) return '';
-        const str = String(s).trim();
+        const raw = String(s).trim();
+        const str = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
         return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
       };
 
@@ -543,8 +576,8 @@ movementDecisionRouter.get(
           csvGuard(r.movement_status),
           csvGuard(r.decision_status),
           csvGuard(r.review_week),
-          csvGuard(r.plan_date ? String(r.plan_date).slice(0, 10) : ''),
-          csvGuard(r.actual_decision_date ? String(r.actual_decision_date).slice(0, 10) : ''),
+          csvGuard(day(r.plan_date)),
+          csvGuard(day(r.actual_decision_date)),
           csvGuard(r.linked_so_no ? `SO: ${r.linked_so_no} (Qty: ${r.booked_qty}) ${r.remarks}` : r.remarks),
           r.record_id,
           csvGuard(r.category),
@@ -554,7 +587,7 @@ movementDecisionRouter.get(
           r.valuation_rate,
           r.age_weeks,
           r.age_months,
-          csvGuard(r.last_movement_date ? String(r.last_movement_date).slice(0, 10) : 'None'),
+          csvGuard(day(r.last_movement_date, 'None')),
           csvGuard(r.last_movement_type || 'None'),
           r.last_movement_qty || '',
           csvGuard(r.ageing_verification_status),
@@ -636,8 +669,8 @@ movementDecisionRouter.get(
         movement_status: r.movement_status,
         decision_status: r.decision_status,
         review_week: r.review_week,
-        plan_date: r.plan_date ? String(r.plan_date).slice(0, 10) : '',
-        actual_date: r.actual_decision_date ? String(r.actual_decision_date).slice(0, 10) : '',
+        plan_date: day(r.plan_date),
+        actual_date: day(r.actual_decision_date),
         remarks: r.linked_so_no ? `SO: ${r.linked_so_no} (Qty: ${r.booked_qty}) ${r.remarks}` : r.remarks,
         record_id: Number(r.record_id),
         category: r.category,
@@ -647,7 +680,7 @@ movementDecisionRouter.get(
         valuation_rate: Number(r.valuation_rate),
         age_weeks: Number(r.age_weeks),
         age_months: Number(r.age_months),
-        last_movement_date: r.last_movement_date ? String(r.last_movement_date).slice(0, 10) : 'None',
+        last_movement_date: day(r.last_movement_date, 'None'),
         last_movement_type: r.last_movement_type || 'None',
         last_movement_qty: r.last_movement_qty ? Number(r.last_movement_qty) : '',
         ageing_source: r.ageing_verification_status,
@@ -665,341 +698,598 @@ movementDecisionRouter.get(
   }),
 );
 
-/* ── 6. POST /inventory/movement-decisions/import-preview ──────────────────── */
+/* ── Decisions: the rules and the one way a decision is saved ──────────────── */
+
+const DECISION_LABEL: Record<Decision, string> = {
+  PENDING: 'Pending Review',
+  KEEP_IN_STOCK: 'Keep in Stock',
+  BOOKED_IN_ORDER: 'Booked in Open Order',
+  CONSUME_TRANSFER: 'Use / Consume / Transfer',
+  SCRAP_PROPOSAL: 'Scrap Proposal',
+  REVIEW_REQUIRED: 'Review Required',
+};
+
+/** The fields of a decision a person sets; the owner and the approval are the server's. */
+interface DecisionFields {
+  decisionStatus: Decision;
+  reviewWeek: string;
+  planDate: string | null;
+  actualDecisionDate: string | null;
+  linkedSoNo: string;
+  bookedQty: number;
+  remarks: string;
+}
+
+/** A scrap proposal waits for a System Admin's approval; no other decision needs one. */
+const approvalFor = (decision: Decision) => (decision === 'SCRAP_PROPOSAL' ? 'PENDING' : 'NOT_REQUIRED');
+
+/**
+ * The rules every saved decision meets, set on screen or imported. A booking names its Sales Order
+ * and a quantity above zero, and books no more than the live stock (when the register shows any, as
+ * the workspace always allowed). Returns why the decision cannot be saved, or null.
+ */
+function decisionProblem(d: Pick<DecisionFields, 'decisionStatus' | 'linkedSoNo' | 'bookedQty'>, liveQty: number): string | null {
+  if (d.decisionStatus !== 'BOOKED_IN_ORDER') return null;
+  if (!d.linkedSoNo) return 'Booked in Open Order needs the Sales Order No. the stock is booked against.';
+  if (!(d.bookedQty > 0)) return 'Booked in Open Order needs a booked quantity above zero.';
+  if (liveQty > 0 && d.bookedQty > liveQty) {
+    return `The booked quantity (${d.bookedQty}) is more than the live stock (${liveQty}).`;
+  }
+  return null;
+}
+
+/**
+ * Saves an item's decision with its history row. Only the decision tables are written: live stock,
+ * the ledger and every balance stay as they are, a scrap proposal included. The owner is the signed-in
+ * user, and a changed decision leaves any earlier approval behind (a scrap proposal waits again).
+ */
+async function saveDecision(
+  tx: Queryable,
+  item: { itemId: number; itemCode: string; category: string },
+  d: DecisionFields,
+  actor: AuditActor,
+  reason: string,
+  source: 'WORKSPACE' | 'IMPORT',
+): Promise<{ decisionId: number; previousStatus: string | null }> {
+  const existing = await txQueryOne<{
+    id: number | string; decision_status: string; remarks: string | null; linked_so_no: string | null;
+    booked_qty: string | number | null; plan_date: unknown;
+  }>(
+    tx,
+    `SELECT id, decision_status, remarks, linked_so_no, booked_qty, plan_date
+       FROM inventory_stock_decisions WHERE item_code = $1 AND category = $2 FOR UPDATE`,
+    [item.itemCode, item.category],
+  );
+  const values = [
+    d.decisionStatus, d.reviewWeek || null, d.planDate, d.actualDecisionDate, d.linkedSoNo || null,
+    d.bookedQty, d.remarks, actor.userId ?? null, actor.name ?? null, approvalFor(d.decisionStatus),
+  ];
+
+  let decisionId: number;
+  if (existing) {
+    decisionId = Number(existing.id);
+    await txQuery(
+      tx,
+      `UPDATE inventory_stock_decisions
+          SET decision_status = $1, review_week = $2, plan_date = $3, actual_decision_date = $4,
+              linked_so_no = $5, booked_qty = $6, remarks = $7,
+              decision_owner_id = $8, decision_owner_name = $9, approval_status = $10,
+              approved_by = NULL, approved_by_name = NULL, approved_at = NULL,
+              updated_by = $8, updated_at = now()
+        WHERE id = $11`,
+      [...values, decisionId],
+    );
+  } else {
+    const ins = await txQueryOne<{ id: number | string }>(
+      tx,
+      `INSERT INTO inventory_stock_decisions (
+         decision_status, review_week, plan_date, actual_decision_date, linked_so_no, booked_qty, remarks,
+         decision_owner_id, decision_owner_name, approval_status, item_id, item_code, category,
+         created_by, updated_by
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $8, $8)
+       RETURNING id`,
+      [...values, item.itemId, item.itemCode, item.category],
+    );
+    decisionId = Number(ins!.id);
+  }
+
+  await txQuery(
+    tx,
+    `INSERT INTO inventory_stock_decision_audits (
+       decision_id, item_id, item_code, category,
+       previous_status, new_status,
+       previous_remarks, new_remarks,
+       previous_so_no, new_so_no,
+       previous_booked_qty, new_booked_qty,
+       previous_plan_date, new_plan_date,
+       action_type, reason,
+       changed_by, changed_by_name
+     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+    [
+      decisionId, item.itemId, item.itemCode, item.category,
+      existing?.decision_status ?? null, d.decisionStatus,
+      existing ? existing.remarks : null, d.remarks,
+      existing ? existing.linked_so_no : null, d.linkedSoNo || null,
+      existing ? Number(existing.booked_qty ?? 0) : null, d.bookedQty,
+      existing?.plan_date ? toDateOnly(existing.plan_date) : null, d.planDate,
+      source === 'IMPORT' ? 'IMPORT' : existing ? 'UPDATE' : 'CREATE', reason,
+      actor.userId ?? null, actor.name ?? null,
+    ],
+  );
+  return { decisionId, previousStatus: existing?.decision_status ?? null };
+}
+
+/* ── 6. Import: one set of rules for the preview and the commit ────────────── */
+
+/*
+ * checkImport checks a file twice: for the preview, and again inside the commit's transaction on the
+ * rows the preview returned, which come back with its fingerprint. The 2026-10-28 build committed the
+ * browser's copy of the preview rows after checking only their shape and the booked quantity: a row
+ * without a category took the code's first category, the Sales Order rule was never checked, two rows
+ * for one item both saved, and an item with no purchase item aborted the whole import.
+ */
+
+/** Letters and digits only, in lower case: how a column header or a decision word is compared. */
+const wordKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** Every way a sheet writes a decision: the screen's words, the export's codes and short forms. */
+const DECISION_WORDS = new Map<string, Decision>([
+  ...DECISION_CODES.map((c) => [wordKey(c), c] as const),
+  ...DECISION_CODES.map((c) => [wordKey(DECISION_LABEL[c]), c] as const),
+  ['pending', 'PENDING'], ['keep', 'KEEP_IN_STOCK'], ['booked', 'BOOKED_IN_ORDER'],
+  ['bookedinorder', 'BOOKED_IN_ORDER'], ['consume', 'CONSUME_TRANSFER'], ['consumetransfer', 'CONSUME_TRANSFER'],
+  ['scrap', 'SCRAP_PROPOSAL'], ['review', 'REVIEW_REQUIRED'],
+]);
+
+/** The columns the import reads, by header (compared as wordKey); the export's own names come first. */
+const IMPORT_COLUMNS = {
+  itemCode: ['itemcode'],
+  category: ['category'],
+  recordId: ['recordid'],
+  decisionStatus: ['decisionstatus', 'decision'],
+  reviewWeek: ['week', 'reviewweek'],
+  planDate: ['plandate'],
+  actualDecisionDate: ['actualdate', 'actualdecisiondate'],
+  linkedSoNo: ['linkedsono', 'sono', 'salesorderno'],
+  bookedQty: ['bookedqty'],
+  remarks: ['remarkssonoandqty', 'remarks'],
+} as const;
+type ImportField = keyof typeof IMPORT_COLUMNS;
+const IMPORT_FIELDS = Object.keys(IMPORT_COLUMNS) as ImportField[];
+
+/** One row as the file (or the preview) gives it, before any rule: every field as text. */
+type ImportInput = { rowNumber: number } & Record<ImportField, string>;
+
+/** A row that passes every rule and changes its item's decision: what the preview lists and the commit saves. */
+export interface ImportRow extends DecisionFields {
+  rowNumber: number;
+  /** The inventory record (Record ID) the row updates. */
+  recordId: number;
+  itemCode: string;
+  category: string;
+  /** When the item's decision was last saved (null: it has none yet). The commit refuses if it moved. */
+  decisionUpdatedAt: string | null;
+}
+
+type RowCheck =
+  | { kind: 'row'; key: string; itemId: number; row: ImportRow; unchanged: boolean }
+  | { kind: 'rejected' | 'skipped'; key: string | null; reason: string };
+
+interface RowNote { rowNumber: number; itemCode: string; reason: string }
+
+interface InventoryTarget {
+  id: number | string;
+  item_id: number | string | null;
+  item_code: string;
+  category: string;
+  live_stock_qty: string | number;
+}
+
+interface SavedDecision {
+  item_code: string;
+  category: string;
+  decision_status: string;
+  review_week: string | null;
+  plan_date: unknown;
+  actual_decision_date: unknown;
+  linked_so_no: string | null;
+  booked_qty: string | number | null;
+  remarks: string | null;
+  updated_at: unknown;
+}
+
+const targetKey = (code: string, category: string) => `${code}\u0000${category}`;
+const isoOf = (v: unknown) => new Date(v as string).toISOString();
+
+/** A cell as the text a person sees: a date as YYYY-MM-DD, a formula as its result, rich text joined. */
+function cellText(v: unknown): string {
+  if (v === null || v === undefined) return '';
+  if (v instanceof Date) return Number.isNaN(v.getTime()) ? '' : v.toISOString().slice(0, 10);
+  if (typeof v === 'object') {
+    const o = v as { richText?: Array<{ text?: string }>; result?: unknown; text?: unknown };
+    if (Array.isArray(o.richText)) return o.richText.map((p) => p.text ?? '').join('').trim();
+    if ('result' in o) return cellText(o.result);
+    if ('text' in o) return cellText(o.text);
+    return '';
+  }
+  const s = String(v).trim();
+  // The CSV export keeps formula-like text behind a ' (csvGuard); read back, it is the text itself.
+  return /^'[=+\-@]/.test(s) ? s.slice(1) : s;
+}
+
+/** A date as YYYY-MM-DD from YYYY-MM-DD or a day-first DD-MM-YYYY / DD/MM/YYYY. Undefined: not a date. */
+function dateCell(text: string): string | null | undefined {
+  if (!text) return null;
+  const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(text);
+  const dayFirst = iso ? null : /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/.exec(text);
+  if (!iso && !dayFirst) return undefined;
+  const [y, m, d] = iso ? [iso[1], iso[2], iso[3]].map(Number) : [dayFirst![3], dayFirst![2], dayFirst![1]].map(Number);
+  const date = new Date(Date.UTC(y, m - 1, d));
+  if (y < 1900 || y > 2100 || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return undefined;
+  return date.toISOString().slice(0, 10);
+}
+
+/** A quantity: empty is zero, and Indian digit grouping (1,23,456.5) is read. Undefined: not zero or more. */
+function qtyCell(text: string): number | undefined {
+  if (!text) return 0;
+  const n = Number(text.replace(/,/g, ''));
+  // NUMERIC(18, 4): the figure as the table keeps it, so a re-import compares like with like.
+  return Number.isFinite(n) && n >= 0 && n < 1e14 ? Math.round(n * 1e4) / 1e4 : undefined;
+}
+
+/**
+ * The export writes "SO: <no.> (Qty: <qty>) " before a booking's remarks (the sheet's "Remarks (SO No.
+ * and Qty)" column); read back, the remarks are what follows. A round trip through the export added
+ * the prefix once more each time.
+ */
+function remarksOf(text: string, linkedSoNo: string): string {
+  if (!linkedSoNo) return text;
+  const prefix = `SO: ${linkedSoNo} (Qty: `;
+  let rest = text;
+  while (rest.startsWith(prefix)) {
+    const qtyEnd = /^[0-9.,]*\)\s*/.exec(rest.slice(prefix.length));
+    if (!qtyEnd) break;
+    rest = rest.slice(prefix.length + qtyEnd[0].length);
+  }
+  return rest;
+}
+
+/** Whether a row leaves the saved decision as it is (with none saved yet: a bare Pending Review row). */
+function sameAsSaved(d: DecisionFields, saved: SavedDecision | null): boolean {
+  if (!saved) {
+    return d.decisionStatus === 'PENDING' && !d.reviewWeek && !d.planDate && !d.actualDecisionDate
+      && !d.linkedSoNo && d.bookedQty === 0 && !d.remarks;
+  }
+  return saved.decision_status === d.decisionStatus
+    && (saved.review_week ?? '') === d.reviewWeek
+    && (saved.plan_date ? toDateOnly(saved.plan_date) : null) === d.planDate
+    && (saved.actual_decision_date ? toDateOnly(saved.actual_decision_date) : null) === d.actualDecisionDate
+    && (saved.linked_so_no ?? '') === d.linkedSoNo
+    && Number(saved.booked_qty ?? 0) === d.bookedQty
+    && (saved.remarks ?? '') === d.remarks;
+}
+
+/** One row against the register: the item it names, then the decision's own rules. */
+function checkRow(input: ImportInput, candidates: InventoryTarget[], savedOf: Map<string, SavedDecision>): RowCheck {
+  const code = input.itemCode;
+  const reject = (key: string | null, reason: string): RowCheck => ({ kind: 'rejected', key, reason });
+  if (!code) return reject(null, 'The Item Code is empty.');
+  const category = input.category.toUpperCase();
+  if (category && !(CATEGORY_CODES as readonly string[]).includes(category)) {
+    return reject(null, `Category "${input.category}" is not one of RM, FG, TRADING, WIP or GENERAL.`);
+  }
+  const recordId = input.recordId ? Number(input.recordId) : null;
+  if (recordId !== null && !(Number.isInteger(recordId) && recordId > 0)) {
+    return reject(null, `Record ID "${input.recordId}" is not a record number from the register.`);
+  }
+
+  // The item: by code and category. A code in several categories needs its category (or its Record ID):
+  // the 2026-10-28 build took whichever category the database returned first.
+  let target: InventoryTarget | undefined;
+  if (category) {
+    target = candidates.find((c) => c.category === category);
+    if (!target) return reject(null, `Item ${code} is not in the ${category} stock register.`);
+  } else if (recordId !== null) {
+    target = candidates.find((c) => Number(c.id) === recordId);
+    if (!target) return reject(null, `Record ID ${recordId} is not item ${code}. Correct the Record ID, or clear it and fill in the Category.`);
+  } else if (candidates.length === 0) {
+    return reject(null, `Item ${code} is not in the stock register.`);
+  } else if (candidates.length > 1) {
+    const categories = candidates.map((c) => c.category).sort().join(', ');
+    return reject(null, `Item ${code} is in more than one category (${categories}). Fill in the Category column.`);
+  } else {
+    target = candidates[0];
+  }
+  const key = targetKey(target.item_code, target.category);
+  if (recordId !== null && Number(target.id) !== recordId) {
+    return reject(key, `Record ID ${recordId} is not item ${code} in ${target.category}. Correct the Record ID or clear it.`);
+  }
+  if (target.item_id === null || target.item_id === undefined) {
+    return {
+      kind: 'skipped', key,
+      reason: `Item ${code} (${target.category}) is not linked to a purchase item, so it cannot hold a decision yet. Link it in the Item Master; this row was left out.`,
+    };
+  }
+
+  if (!input.decisionStatus) {
+    return reject(key, 'The Decision Status is empty. Write the decision, or Pending Review to leave the item undecided.');
+  }
+  const decisionStatus = DECISION_WORDS.get(wordKey(input.decisionStatus));
+  if (!decisionStatus) {
+    return reject(key, `Decision Status "${input.decisionStatus}" is not one of: ${Object.values(DECISION_LABEL).join(', ')}.`);
+  }
+  const planDate = dateCell(input.planDate);
+  if (planDate === undefined) return reject(key, `Plan Date "${input.planDate}" is not a date. Write it as YYYY-MM-DD or DD-MM-YYYY.`);
+  const actualDecisionDate = dateCell(input.actualDecisionDate);
+  if (actualDecisionDate === undefined) {
+    return reject(key, `Actual Date "${input.actualDecisionDate}" is not a date. Write it as YYYY-MM-DD or DD-MM-YYYY.`);
+  }
+  if (input.reviewWeek.length > 50) return reject(key, 'The Week can be at most 50 characters.');
+  const bookedQty = qtyCell(input.bookedQty);
+  if (bookedQty === undefined) return reject(key, `Booked Qty "${input.bookedQty}" is not a quantity of zero or more.`);
+
+  const fields: DecisionFields = {
+    decisionStatus, reviewWeek: input.reviewWeek, planDate, actualDecisionDate,
+    linkedSoNo: input.linkedSoNo, bookedQty, remarks: remarksOf(input.remarks, input.linkedSoNo),
+  };
+  const problem = decisionProblem(fields, Number(target.live_stock_qty));
+  if (problem) return reject(key, problem);
+
+  const saved = savedOf.get(key) ?? null;
+  return {
+    kind: 'row', key, itemId: Number(target.item_id), unchanged: sameAsSaved(fields, saved),
+    row: {
+      rowNumber: input.rowNumber, recordId: Number(target.id), itemCode: target.item_code, category: target.category,
+      ...fields, decisionUpdatedAt: saved ? isoOf(saved.updated_at) : null,
+    },
+  };
+}
+
+/**
+ * Checks import rows against the register and the saved decisions; one result per row, in order.
+ * The preview and the commit both call it — the commit inside its transaction with the decisions
+ * locked — so a row is saved only if it passes the very rules the preview showed.
+ */
+async function checkImport(db: Queryable, inputs: ImportInput[], lock = false): Promise<RowCheck[]> {
+  const codes = [...new Set(inputs.map((i) => i.itemCode).filter(Boolean))];
+  const targets = codes.length === 0 ? [] : await txQuery<InventoryTarget>(
+    db,
+    `SELECT id, item_id, item_code, category, live_stock_qty
+       FROM inventory_items
+      WHERE item_code = ANY($1::text[]) AND deleted_at IS NULL`,
+    [codes],
+  );
+  const saved = codes.length === 0 ? [] : await txQuery<SavedDecision>(
+    db,
+    `SELECT item_code, category, decision_status, review_week, plan_date, actual_decision_date,
+            linked_so_no, booked_qty, remarks, updated_at
+       FROM inventory_stock_decisions
+      WHERE item_code = ANY($1::text[])${lock ? ' FOR UPDATE' : ''}`,
+    [codes],
+  );
+  const targetsOf = new Map<string, InventoryTarget[]>();
+  for (const t of targets) targetsOf.set(t.item_code, [...(targetsOf.get(t.item_code) ?? []), t]);
+  const savedOf = new Map(saved.map((d) => [targetKey(d.item_code, d.category), d]));
+
+  const checks = inputs.map((input) => checkRow(input, targetsOf.get(input.itemCode) ?? [], savedOf));
+
+  // Two rows for one item: neither is saved, as nothing says which of them was meant.
+  const rowsOf = new Map<string, number[]>();
+  checks.forEach((c, i) => {
+    if (c.key) rowsOf.set(c.key, [...(rowsOf.get(c.key) ?? []), i]);
+  });
+  for (const [key, at] of rowsOf) {
+    if (at.length < 2) continue;
+    const list = at.map((i) => inputs[i].rowNumber).join(', ');
+    for (const i of at) {
+      checks[i] = { kind: 'rejected', key, reason: `This item and category are in the file more than once (rows ${list}). Keep one row for each item.` };
+    }
+  }
+  return checks;
+}
+
+/** The preview's fingerprint: the rows it would save, each with its decision's last save, as one value. */
+export function importFingerprint(rows: ReadonlyArray<Partial<Record<keyof ImportRow, unknown>>>): string {
+  const canonical = rows
+    .map((r) => [
+      Number(r.rowNumber), Number(r.recordId), String(r.itemCode ?? ''), String(r.category ?? ''),
+      String(r.decisionStatus ?? ''), String(r.reviewWeek ?? ''), r.planDate ?? null, r.actualDecisionDate ?? null,
+      String(r.linkedSoNo ?? ''), Number(r.bookedQty ?? 0), String(r.remarks ?? ''), r.decisionUpdatedAt ?? null,
+    ])
+    .sort((a, b) => Number(a[0]) - Number(b[0]));
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+/** The item rows of an uploaded register: the first sheet of a workbook, or a CSV file. */
+async function readImportFile(file: Express.Multer.File): Promise<ImportInput[]> {
+  const wb = new ExcelJS.Workbook();
+  const isCsv = /\.csv$/i.test(file.originalname) || /csv/i.test(file.mimetype);
+  let ws: ExcelJS.Worksheet | undefined;
+  try {
+    if (isCsv) {
+      // Every cell as written: the reader's own conversion turns a code such as 1E5 into a number.
+      ws = await wb.csv.read(Readable.from([file.buffer]), { map: (v: unknown) => v });
+    } else {
+      await wb.xlsx.load(file.buffer as unknown as ArrayBuffer);
+      ws = wb.worksheets[0];
+    }
+  } catch {
+    throw ValidationError('This file could not be read. Choose an Excel workbook (.xlsx) or a CSV file, such as the register’s export.');
+  }
+  if (!ws) throw ValidationError('The workbook has no sheet to import.');
+
+  const columns: Partial<Record<ImportField, number>> = {};
+  ws.getRow(1).eachCell((cell, colNumber) => {
+    const header = wordKey(cellText(cell.value));
+    for (const field of IMPORT_FIELDS) {
+      if (columns[field] === undefined && (IMPORT_COLUMNS[field] as readonly string[]).includes(header)) columns[field] = colNumber;
+    }
+  });
+  if (!columns.itemCode || !columns.decisionStatus) {
+    throw ValidationError('The first row of the file needs the Item Code and Decision Status columns. Start from the register’s export.');
+  }
+
+  const inputs: ImportInput[] = [];
+  ws.eachRow((row, rowNumber) => {
+    if (rowNumber === 1) return;
+    const input = { rowNumber } as ImportInput;
+    for (const field of IMPORT_FIELDS) {
+      const col = columns[field];
+      input[field] = col ? cellText(row.getCell(col).value) : '';
+    }
+    // A row with nothing in the columns read here (a note, a total) is not an item row.
+    if (IMPORT_FIELDS.some((f) => input[f] !== '')) inputs.push(input);
+  });
+  return inputs;
+}
+
+/**
+ * Reads the uploaded file. A body that ends before its file does is the upload's fault, not the
+ * server's: it answered 500 "Unexpected end of form" (production log, 2026-10-28).
+ */
+const readUpload: RequestHandler = (req, res, next) => {
+  upload.single('file')(req, res, (err?: unknown) => {
+    if (!err) {
+      next();
+    } else if (err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
+      next(ValidationError(`The file is larger than ${UPLOAD_LIMIT_MB} MB. Split it into smaller files.`));
+    } else if (err instanceof multer.MulterError) {
+      next(ValidationError('Send one Excel or CSV file to check.'));
+    } else {
+      next(ValidationError('The file did not arrive completely. Choose it again and retry.'));
+    }
+  });
+};
+
+/* ── 6a. POST /inventory/movement-decisions/import-preview ─────────────────── */
 
 movementDecisionRouter.post(
   '/import-preview',
-  requireAnyPermission('inventory.adjust', 'inventory.view'),
-  upload.single('file'),
+  requirePermission('inventory.adjust'),
+  readUpload,
   asyncHandler(async (req: Request, res: Response) => {
-    let rowsToParse: any[] = [];
+    if (!req.file) throw ValidationError('Choose the Excel or CSV file to check.');
+    const inputs = await readImportFile(req.file);
+    if (inputs.length === 0) throw ValidationError('The file has no item rows below its header row.');
+    const checks = await checkImport(await getDatabase(), inputs);
 
-    // Support multipart file upload or JSON body with base64 / rows
-    if (req.file) {
-      const wb = new ExcelJS.Workbook();
-      await (wb.xlsx as any).load(req.file.buffer);
-      const ws = wb.worksheets[0];
-      if (!ws) throw ValidationError('Uploaded Excel spreadsheet has no worksheets.');
-
-      const headers: string[] = [];
-      ws.getRow(1).eachCell((cell, colNumber) => {
-        headers[colNumber] = String(cell.value || '').trim();
-      });
-
-      ws.eachRow((row, rowNumber) => {
-        if (rowNumber === 1) return;
-        const rowData: Record<string, any> = { _rowNumber: rowNumber };
-        row.eachCell((cell, colNumber) => {
-          const h = headers[colNumber];
-          if (h) rowData[h] = cell.value;
-        });
-        rowsToParse.push(rowData);
-      });
-    } else if (req.body.rows && Array.isArray(req.body.rows)) {
-      rowsToParse = req.body.rows;
-    } else if (req.body.base64) {
-      const buf = Buffer.from(req.body.base64, 'base64');
-      const wb = new ExcelJS.Workbook();
-      await (wb.xlsx as any).load(buf);
-      const ws = wb.worksheets[0];
-      if (!ws) throw ValidationError('Uploaded spreadsheet has no worksheets.');
-
-      const headers: string[] = [];
-      ws.getRow(1).eachCell((cell, colNumber) => {
-        headers[colNumber] = String(cell.value || '').trim();
-      });
-
-      ws.eachRow((row, rowNumber) => {
-        if (rowNumber === 1) return;
-        const rowData: Record<string, any> = { _rowNumber: rowNumber };
-        row.eachCell((cell, colNumber) => {
-          const h = headers[colNumber];
-          if (h) rowData[h] = cell.value;
-        });
-        rowsToParse.push(rowData);
-      });
-    } else {
-      throw ValidationError('Please provide an Excel file or rows payload for import preview.');
-    }
-
-    if (rowsToParse.length === 0) {
-      throw ValidationError('No data rows found in uploaded file.');
-    }
-
-    // Process & validate rows
-    const validRows: any[] = [];
-    const rejectedRows: Array<{ rowNumber: number; itemCode: string; reason: string }> = [];
-
-    const validDecisions = new Set(['KEEP_IN_STOCK', 'BOOKED_IN_ORDER', 'CONSUME_TRANSFER', 'SCRAP_PROPOSAL', 'REVIEW_REQUIRED', 'PENDING']);
-
-    for (let idx = 0; idx < rowsToParse.length; idx++) {
-      const r = rowsToParse[idx];
-      const rowNum = r._rowNumber || idx + 2;
-
-      // Extract fields flexibly
-      const itemCode = String(r['Item Code'] || r.item_code || r.itemCode || '').trim();
-      const category = String(r['Category'] || r.category || '').trim().toUpperCase();
-      const recordId = r['Record ID'] || r.record_id || r.recordId || null;
-
-      if (!itemCode) {
-        rejectedRows.push({ rowNumber: rowNum, itemCode: '', reason: 'Missing Item Code.' });
-        continue;
+    const rows: ImportRow[] = [];
+    const rejectedRows: RowNote[] = [];
+    const skippedRows: RowNote[] = [];
+    let unchanged = 0;
+    checks.forEach((c, i) => {
+      if (c.kind === 'row') {
+        if (c.unchanged) unchanged += 1;
+        else rows.push(c.row);
+      } else {
+        (c.kind === 'skipped' ? skippedRows : rejectedRows).push({ rowNumber: inputs[i].rowNumber, itemCode: inputs[i].itemCode, reason: c.reason });
       }
-
-      // Normalized decision status
-      let rawStatus = String(r['Decision Status'] || r.decision_status || r.status || '').trim().toUpperCase().replace(/\s+/g, '_');
-      if (rawStatus === 'KEEP_IN_STOCK' || rawStatus === 'KEEP') rawStatus = 'KEEP_IN_STOCK';
-      else if (rawStatus === 'BOOKED_IN_OPEN_ORDER' || rawStatus === 'BOOKED_IN_ORDER' || rawStatus === 'BOOKED') rawStatus = 'BOOKED_IN_ORDER';
-      else if (rawStatus === 'USE_/_CONSUME_/_TRANSFER' || rawStatus === 'CONSUME_TRANSFER' || rawStatus === 'CONSUME') rawStatus = 'CONSUME_TRANSFER';
-      else if (rawStatus === 'SCRAP_PROPOSAL' || rawStatus === 'SCRAP') rawStatus = 'SCRAP_PROPOSAL';
-      else if (rawStatus === 'REVIEW_REQUIRED' || rawStatus === 'REVIEW') rawStatus = 'REVIEW_REQUIRED';
-      else if (rawStatus === 'PENDING') rawStatus = 'PENDING';
-
-      if (rawStatus && !validDecisions.has(rawStatus)) {
-        rejectedRows.push({ rowNumber: rowNum, itemCode, reason: `Invalid Decision Status "${rawStatus}". Must be one of: Keep in Stock, Booked in Open Order, Consume / Transfer, Scrap Proposal, Review Required.` });
-        continue;
-      }
-
-      // Check linked SO & booked qty
-      const linkedSoNo = String(r['Linked SO No.'] || r.linked_so_no || r.so_no || '').trim();
-      const bookedQty = Number(r['Booked Qty'] || r.booked_qty || 0);
-
-      if (rawStatus === 'BOOKED_IN_ORDER') {
-        if (!linkedSoNo) {
-          rejectedRows.push({ rowNumber: rowNum, itemCode, reason: 'Linked SO No. is required when decision is "Booked in Open Order".' });
-          continue;
-        }
-        if (bookedQty <= 0) {
-          rejectedRows.push({ rowNumber: rowNum, itemCode, reason: 'Booked Qty must be > 0 when decision is "Booked in Open Order".' });
-          continue;
-        }
-      }
-
-      const reviewWeek = String(r['Week'] || r.review_week || r.week || '').trim();
-      const planDate = r['Plan Date'] || r.plan_date || null;
-      const actualDate = r['Actual Date'] || r.actual_decision_date || null;
-      const remarks = String(r['Remarks (SO No. and Qty)'] || r.remarks || '').trim();
-
-      validRows.push({
-        rowNumber: rowNum,
-        recordId,
-        itemCode,
-        category: category || null,
-        decisionStatus: rawStatus || 'PENDING',
-        reviewWeek,
-        planDate: planDate ? String(planDate).slice(0, 10) : null,
-        actualDecisionDate: actualDate ? String(actualDate).slice(0, 10) : null,
-        linkedSoNo,
-        bookedQty,
-        remarks,
-      });
-    }
+    });
 
     sendOk(res, {
-      totalRows: rowsToParse.length,
-      validRowsCount: validRows.length,
+      totalRows: inputs.length,
+      validRowsCount: rows.length + unchanged,
+      changedRowsCount: rows.length,
+      unchangedRowsCount: unchanged,
       rejectedRowsCount: rejectedRows.length,
+      skippedRowsCount: skippedRows.length,
       rejectedRows,
-      preview: validRows.slice(0, 50),
+      skippedRows,
+      // Every row the commit would save, with the fingerprint it must come back with (the 2026-10-28
+      // screen committed the first 50 rows it was shown).
+      rows,
+      fingerprint: importFingerprint(rows),
     });
   }),
 );
 
-/* ── 7. POST /inventory/movement-decisions/import-commit ───────────────────── */
+/* ── 6b. POST /inventory/movement-decisions/import-commit ──────────────────── */
+
+const importCommitSchema = z.object({
+  // Each row as the preview returned it. Only the shape is read here: checkImport checks every rule again.
+  rows: z.array(z.object({
+    rowNumber: z.coerce.number().int().min(1),
+    recordId: z.union([z.number(), z.string()]).nullable().optional(),
+    itemCode: z.string().nullable().optional(),
+    category: z.string().nullable().optional(),
+    decisionStatus: z.string().nullable().optional(),
+    reviewWeek: z.string().nullable().optional(),
+    planDate: z.string().nullable().optional(),
+    actualDecisionDate: z.string().nullable().optional(),
+    linkedSoNo: z.string().nullable().optional(),
+    bookedQty: z.union([z.number(), z.string()]).nullable().optional(),
+    remarks: z.string().nullable().optional(),
+    decisionUpdatedAt: z.string().nullable().optional(),
+  })).min(1, 'There is nothing to import.'),
+  fingerprint: z.string().min(1),
+  reason: z.string().trim().min(1, 'Give the reason for this import; it is kept in each item’s history.').max(1000),
+});
+type CommitRow = z.infer<typeof importCommitSchema>['rows'][number];
+
+const inputOf = (r: CommitRow): ImportInput => ({
+  rowNumber: r.rowNumber,
+  recordId: r.recordId === null || r.recordId === undefined ? '' : String(r.recordId).trim(),
+  itemCode: (r.itemCode ?? '').trim(),
+  category: (r.category ?? '').trim(),
+  decisionStatus: (r.decisionStatus ?? '').trim(),
+  reviewWeek: (r.reviewWeek ?? '').trim(),
+  planDate: (r.planDate ?? '').trim(),
+  actualDecisionDate: (r.actualDecisionDate ?? '').trim(),
+  linkedSoNo: (r.linkedSoNo ?? '').trim(),
+  bookedQty: r.bookedQty === null || r.bookedQty === undefined ? '' : String(r.bookedQty).trim(),
+  remarks: (r.remarks ?? '').trim(),
+});
 
 movementDecisionRouter.post(
   '/import-commit',
   requirePermission('inventory.adjust'),
-  validateBody(z.object({
-    rows: z.array(z.object({
-      recordId: z.coerce.number().optional().nullable(),
-      itemCode: z.string().min(1),
-      category: z.string().optional().nullable(),
-      decisionStatus: z.enum(['PENDING', 'KEEP_IN_STOCK', 'BOOKED_IN_ORDER', 'CONSUME_TRANSFER', 'SCRAP_PROPOSAL', 'REVIEW_REQUIRED']),
-      reviewWeek: z.string().optional().default(''),
-      planDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
-      actualDecisionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
-      linkedSoNo: z.string().optional().default(''),
-      bookedQty: z.coerce.number().min(0).default(0),
-      remarks: z.string().optional().default(''),
-    })).min(1),
-    reason: z.string().optional().default('Controlled Excel decision import'),
-  })),
+  validateBody(importCommitSchema),
   asyncHandler(async (req: Request, res: Response) => {
-    const { rows, reason } = req.body;
+    const { rows, fingerprint, reason } = req.body as z.infer<typeof importCommitSchema>;
     const actor = actorFrom(req);
+    if (importFingerprint(rows) !== fingerprint) {
+      throw ConflictError('These rows are not the ones the preview checked, so nothing was imported. Check the file again, then import.');
+    }
 
-    const committed: any[] = [];
-    const skipped: any[] = [];
+    const result = await withTransaction(async (tx) => {
+      const inputs = rows.map(inputOf);
+      const checks = await checkImport(tx, inputs, true);
+      const rowLabel = (i: number) => `Row ${inputs[i].rowNumber}${inputs[i].itemCode ? ` (${inputs[i].itemCode})` : ''}`;
 
-    await withTransaction(async (tx) => {
-      for (const r of rows) {
-        // Find matching inventory item
-        let invItem: { id: number; item_id: number; item_code: string; category: string; live_stock_qty: string } | null = null;
-
-        if (r.recordId) {
-          invItem = await txQueryOne(
-            tx,
-            `SELECT id, item_id, item_code, category, live_stock_qty FROM inventory_items WHERE id = $1 AND deleted_at IS NULL`,
-            [r.recordId],
-          );
-        }
-
-        if (!invItem && r.category) {
-          invItem = await txQueryOne(
-            tx,
-            `SELECT id, item_id, item_code, category, live_stock_qty FROM inventory_items WHERE item_code = $1 AND category = $2 AND deleted_at IS NULL`,
-            [r.itemCode, r.category],
-          );
-        }
-
-        if (!invItem) {
-          invItem = await txQueryOne(
-            tx,
-            `SELECT id, item_id, item_code, category, live_stock_qty FROM inventory_items WHERE item_code = $1 AND deleted_at IS NULL LIMIT 1`,
-            [r.itemCode],
-          );
-        }
-
-        if (!invItem) {
-          skipped.push({ itemCode: r.itemCode, reason: 'Item not found in inventory items register.' });
-          continue;
-        }
-
-        const category = invItem.category;
-        const liveQty = Number(invItem.live_stock_qty);
-
-        if (r.decisionStatus === 'BOOKED_IN_ORDER' && r.bookedQty > liveQty && liveQty > 0) {
-          skipped.push({ itemCode: r.itemCode, reason: `Booked qty (${r.bookedQty}) exceeds live stock (${liveQty}).` });
-          continue;
-        }
-
-        // Fetch existing decision
-        const existing = await txQueryOne<{ id: number; decision_status: string }>(
-          tx,
-          `SELECT id, decision_status FROM inventory_stock_decisions WHERE item_code = $1 AND category = $2`,
-          [invItem.item_code, category],
+      const failed = checks.flatMap((c, i) => (
+        c.kind === 'rejected' ? [{ field: `row ${inputs[i].rowNumber}`, message: `${rowLabel(i)}: ${c.reason}` }] : []
+      ));
+      if (failed.length > 0) {
+        throw ValidationError(
+          `${failed.length === 1 ? 'A row no longer passes' : `${failed.length} rows no longer pass`} the checks, so nothing was imported. Check the file again.`,
+          failed,
         );
+      }
+      // A decision saved by someone else since the preview: importing would overwrite what nobody reviewed.
+      const moved = checks.flatMap((c, i) => (
+        c.kind === 'row' && (c.row.decisionUpdatedAt !== (rows[i].decisionUpdatedAt ?? null) || c.row.recordId !== Number(rows[i].recordId))
+          ? [inputs[i].rowNumber] : []
+      ));
+      if (moved.length > 0) {
+        throw ConflictError(
+          `The decision on ${moved.length === 1 ? 'row' : 'rows'} ${moved.join(', ')} was changed after the preview, so nothing was imported. ` +
+            'Check the file again to see the latest decisions, then import.',
+          { rows: moved },
+        );
+      }
 
-        let decisionId: number;
-        const approvalStatus = r.decisionStatus === 'SCRAP_PROPOSAL' ? 'PENDING' : 'NOT_REQUIRED';
-
-        if (existing) {
-          decisionId = existing.id;
-          await txQuery(
-            tx,
-            `UPDATE inventory_stock_decisions
-             SET decision_status = $1,
-                 review_week = $2,
-                 plan_date = $3,
-                 actual_decision_date = $4,
-                 linked_so_no = $5,
-                 booked_qty = $6,
-                 remarks = $7,
-                 decision_owner_id = $8,
-                 decision_owner_name = $9,
-                 approval_status = $10,
-                 updated_by = $8,
-                 updated_at = now()
-             WHERE id = $11`,
-            [
-              r.decisionStatus,
-              r.reviewWeek || null,
-              r.planDate || null,
-              r.actualDecisionDate || null,
-              r.linkedSoNo || null,
-              r.bookedQty,
-              r.remarks || '',
-              actor.userId ?? null,
-              actor.name,
-              approvalStatus,
-              decisionId,
-            ],
-          );
-
-          await txQuery(
-            tx,
-            `INSERT INTO inventory_stock_decision_audits (
-               decision_id, item_id, item_code, category,
-               previous_status, new_status,
-               new_remarks, new_so_no, new_booked_qty, new_plan_date,
-               action_type, reason, changed_by, changed_by_name
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-            [
-              decisionId,
-              invItem.item_id,
-              invItem.item_code,
-              category,
-              existing.decision_status,
-              r.decisionStatus,
-              r.remarks,
-              r.linkedSoNo,
-              r.bookedQty,
-              r.planDate,
-              'IMPORT',
-              reason,
-              actor.userId ?? null,
-              actor.name,
-            ],
-          );
-        } else {
-          const ins = await txQueryOne<{ id: number }>(
-            tx,
-            `INSERT INTO inventory_stock_decisions (
-               item_id, item_code, category, decision_status,
-               review_week, plan_date, actual_decision_date,
-               linked_so_no, booked_qty, remarks,
-               decision_owner_id, decision_owner_name,
-               approval_status, created_by, updated_by
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
-             RETURNING id`,
-            [
-              invItem.item_id,
-              invItem.item_code,
-              category,
-              r.decisionStatus,
-              r.reviewWeek || null,
-              r.planDate || null,
-              r.actualDecisionDate || null,
-              r.linkedSoNo || null,
-              r.bookedQty,
-              r.remarks || '',
-              actor.userId ?? null,
-              actor.name,
-              approvalStatus,
-              actor.userId ?? null,
-            ],
-          );
-          decisionId = ins!.id;
-
-          await txQuery(
-            tx,
-            `INSERT INTO inventory_stock_decision_audits (
-               decision_id, item_id, item_code, category,
-               previous_status, new_status,
-               new_remarks, new_so_no, new_booked_qty, new_plan_date,
-               action_type, reason, changed_by, changed_by_name
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
-            [
-              decisionId,
-              invItem.item_id,
-              invItem.item_code,
-              category,
-              null,
-              r.decisionStatus,
-              r.remarks,
-              r.linkedSoNo,
-              r.bookedQty,
-              r.planDate,
-              'IMPORT',
-              reason,
-              actor.userId ?? null,
-              actor.name,
-            ],
-          );
+      let committed = 0;
+      let unchanged = 0;
+      const skipped: RowNote[] = [];
+      for (const [i, c] of checks.entries()) {
+        if (c.kind === 'skipped') {
+          skipped.push({ rowNumber: inputs[i].rowNumber, itemCode: inputs[i].itemCode, reason: c.reason });
+        } else if (c.kind === 'row' && c.unchanged) {
+          unchanged += 1;
+        } else if (c.kind === 'row') {
+          await saveDecision(tx, { itemId: c.itemId, itemCode: c.row.itemCode, category: c.row.category }, c.row, actor, reason, 'IMPORT');
+          committed += 1;
         }
-
-        committed.push({ itemCode: invItem.item_code, category, decisionStatus: r.decisionStatus });
       }
 
       await auditIn(tx, {
@@ -1007,234 +1297,156 @@ movementDecisionRouter.post(
         action: 'IMPORT',
         entity: 'inventory_decisions',
         entityLabel: 'Stock Movement & Decision Import',
-        message: `Committed ${committed.length} decision updates from Excel import. Skipped ${skipped.length} invalid items. Live stock quantities untouched.`,
+        after: { committed, unchanged, skipped: skipped.map((s) => s.rowNumber) },
+        message: `Imported ${committed} decision change(s) from a file; ${unchanged} row(s) matched the saved decision` +
+          `${skipped.length > 0 ? ` and ${skipped.length} row(s) were left out (item not linked to a purchase item)` : ''}. ` +
+          `Reason: ${reason}. No stock was moved.`,
       });
+      return { committed, unchanged, skipped };
     });
 
     sendOk(res, {
-      committedCount: committed.length,
-      skippedCount: skipped.length,
-      skipped,
+      committedCount: result.committed,
+      unchangedCount: result.unchanged,
+      skippedCount: result.skipped.length,
+      skipped: result.skipped,
     });
   }),
+);
+
+/* ── 7. POST /inventory/movement-decisions/:itemCode/approve | reject ──────── */
+
+/**
+ * A System Admin's verdict on a scrap proposal waiting for approval, recorded with who decided, when
+ * and why in the decision's history and the audit trail. Approving moves no stock either: it records
+ * that the scrap may go ahead; a physical write-off is its own approved stock adjustment.
+ */
+function decideScrapProposal(verdict: 'APPROVED' | 'REJECTED') {
+  return asyncHandler(async (req: Request, res: Response) => {
+    const itemCode = req.params.itemCode.trim();
+    const body = req.body as z.infer<typeof approvalSchema>;
+    const actor = actorFrom(req);
+    const approve = verdict === 'APPROVED';
+
+    const result = await withTransaction(async (tx) => {
+      const d = await txQueryOne<{
+        id: number | string; item_id: number | string; decision_status: string; approval_status: string; updated_at: unknown;
+      }>(
+        tx,
+        `SELECT id, item_id, decision_status, approval_status, updated_at
+           FROM inventory_stock_decisions WHERE item_code = $1 AND category = $2 FOR UPDATE`,
+        [itemCode, body.category],
+      );
+      if (!d || d.decision_status !== 'SCRAP_PROPOSAL' || d.approval_status !== 'PENDING') {
+        throw ConflictError(`Item ${itemCode} (${body.category}) has no scrap proposal waiting for approval.`);
+      }
+      if (body.decisionUpdatedAt && new Date(body.decisionUpdatedAt).getTime() !== new Date(d.updated_at as string).getTime()) {
+        throw ConflictError('This scrap proposal was changed after you opened it. Refresh the list and check it again.');
+      }
+      const decisionId = Number(d.id);
+      await txQuery(
+        tx,
+        `UPDATE inventory_stock_decisions
+            SET approval_status = $1, approved_by = $2, approved_by_name = $3, approved_at = now(),
+                updated_by = $2, updated_at = now()
+          WHERE id = $4`,
+        [verdict, actor.userId ?? null, actor.name ?? null, decisionId],
+      );
+      await txQuery(
+        tx,
+        `INSERT INTO inventory_stock_decision_audits (
+           decision_id, item_id, item_code, category, previous_status, new_status,
+           action_type, reason, changed_by, changed_by_name
+         ) VALUES ($1, $2, $3, $4, 'SCRAP_PROPOSAL', 'SCRAP_PROPOSAL', $5, $6, $7, $8)`,
+        [decisionId, d.item_id, itemCode, body.category, approve ? 'APPROVE' : 'REJECT', body.reason || null, actor.userId ?? null, actor.name ?? null],
+      );
+      await auditIn(tx, {
+        actor,
+        action: approve ? 'APPROVE' : 'REJECT',
+        entity: 'inventory_decision',
+        entityId: decisionId,
+        entityLabel: `${itemCode} (${body.category})`,
+        before: { approvalStatus: 'PENDING' },
+        after: { approvalStatus: verdict },
+        message: `${approve ? 'Approved' : 'Rejected'} the scrap proposal for item ${itemCode} (${body.category})` +
+          `${body.reason ? `. Reason: ${body.reason}` : ''}. No stock was moved.`,
+      });
+      return { decisionId, itemCode, category: body.category, approvalStatus: verdict };
+    });
+    sendOk(res, result);
+  });
+}
+
+movementDecisionRouter.post(
+  '/:itemCode/approve',
+  requirePermission('system.admin'),
+  validateBody(approvalSchema),
+  decideScrapProposal('APPROVED'),
+);
+
+movementDecisionRouter.post(
+  '/:itemCode/reject',
+  requirePermission('system.admin'),
+  validateBody(rejectionSchema),
+  decideScrapProposal('REJECTED'),
 );
 
 /* ── 8. POST /inventory/movement-decisions/:itemCode ───────────────────────── */
 
 movementDecisionRouter.post(
   '/:itemCode',
-  requireAnyPermission('inventory.adjust', 'inventory.view'),
+  requirePermission('inventory.adjust'),
   validateBody(updateDecisionSchema),
   asyncHandler(async (req: Request, res: Response) => {
     const itemCode = req.params.itemCode.trim();
     const body = req.body as z.infer<typeof updateDecisionSchema>;
     const actor = actorFrom(req);
 
-    // Verify item exists in inventory_items
-    const invItem = await queryOne<{
-      id: number;
-      item_id: number;
-      item_code: string;
-      category: string;
-      live_stock_qty: string;
-    }>(
-      `SELECT id, item_id, item_code, category, live_stock_qty
-       FROM inventory_items
-       WHERE item_code = $1 AND category = $2 AND deleted_at IS NULL`,
-      [itemCode, body.category],
-    );
-
-    if (!invItem) {
-      throw NotFoundError(`Inventory item "${itemCode}" with category "${body.category}" was not found.`);
-    }
-
-    const liveQty = Number(invItem.live_stock_qty);
-
-    // Business validation for BOOKED_IN_ORDER
-    if (body.decisionStatus === 'BOOKED_IN_ORDER') {
-      if (!body.linkedSoNo || !body.linkedSoNo.trim()) {
-        throw ValidationError('Linked Sales Order No. is required when decision is "Booked in Open Order".');
-      }
-      if (body.bookedQty <= 0) {
-        throw ValidationError('Booked quantity must be greater than zero when decision is "Booked in Open Order".');
-      }
-      if (body.bookedQty > liveQty && liveQty > 0) {
-        throw ValidationError(`Booked quantity (${body.bookedQty}) cannot exceed live stock quantity (${liveQty}).`);
-      }
-    }
-
-    // Safety rule for SCRAP_PROPOSAL:
-    // "Scrap Proposal must never directly delete stock, alter live quantity or create an unapproved adjustment."
-    // We enforce this at the code level: SCRAP_PROPOSAL only sets decision_status = 'SCRAP_PROPOSAL' and approval_status = 'PENDING',
-    // stock quantities are NEVER updated.
-
     const result = await withTransaction(async (tx) => {
-      // Fetch existing decision if any
-      const existing = await txQueryOne<{
-        id: number;
-        decision_status: string;
-        review_week: string;
-        plan_date: string | null;
-        actual_decision_date: string | null;
-        linked_so_no: string | null;
-        booked_qty: string;
-        remarks: string;
-        decision_owner_name: string | null;
-        approval_status: string;
-      }>(
+      const invItem = await txQueryOne<{ item_id: number | string | null; live_stock_qty: string | number }>(
         tx,
-        `SELECT * FROM inventory_stock_decisions WHERE item_code = $1 AND category = $2`,
+        `SELECT item_id, live_stock_qty
+           FROM inventory_items
+          WHERE item_code = $1 AND category = $2 AND deleted_at IS NULL`,
         [itemCode, body.category],
       );
-
-      const ownerName = body.decisionOwnerName || actor.name || 'Store / Purchase Team';
-      const approvalStatus = body.decisionStatus === 'SCRAP_PROPOSAL' ? 'PENDING' : (body.approvalStatus || 'NOT_REQUIRED');
-
-      let decisionId: number;
-
-      if (existing) {
-        decisionId = existing.id;
-        await txQuery(
-          tx,
-          `UPDATE inventory_stock_decisions
-           SET decision_status = $1,
-               review_week = $2,
-               plan_date = $3,
-               actual_decision_date = $4,
-               linked_so_no = $5,
-               booked_qty = $6,
-               remarks = $7,
-               decision_owner_id = $8,
-               decision_owner_name = $9,
-               approval_status = $10,
-               updated_by = $8,
-               updated_at = now()
-           WHERE id = $11`,
-          [
-            body.decisionStatus,
-            body.reviewWeek || null,
-            body.planDate || null,
-            body.actualDecisionDate || null,
-            body.linkedSoNo || null,
-            body.bookedQty,
-            body.remarks || '',
-            actor.userId ?? null,
-            ownerName,
-            approvalStatus,
-            decisionId,
-          ],
-        );
-
-        // Audit log entry
-        await txQuery(
-          tx,
-          `INSERT INTO inventory_stock_decision_audits (
-             decision_id, item_id, item_code, category,
-             previous_status, new_status,
-             previous_remarks, new_remarks,
-             previous_so_no, new_so_no,
-             previous_booked_qty, new_booked_qty,
-             previous_plan_date, new_plan_date,
-             action_type, reason,
-             changed_by, changed_by_name
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
-          [
-            decisionId,
-            invItem.item_id,
-            itemCode,
-            body.category,
-            existing.decision_status,
-            body.decisionStatus,
-            existing.remarks,
-            body.remarks,
-            existing.linked_so_no,
-            body.linkedSoNo,
-            Number(existing.booked_qty),
-            body.bookedQty,
-            existing.plan_date,
-            body.planDate,
-            'UPDATE',
-            body.reason || 'Decision updated via workspace',
-            actor.userId ?? null,
-            actor.name,
-          ],
-        );
-      } else {
-        const ins = await txQueryOne<{ id: number }>(
-          tx,
-          `INSERT INTO inventory_stock_decisions (
-             item_id, item_code, category, decision_status,
-             review_week, plan_date, actual_decision_date,
-             linked_so_no, booked_qty, remarks,
-             decision_owner_id, decision_owner_name,
-             approval_status, created_by, updated_by
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)
-           RETURNING id`,
-          [
-            invItem.item_id,
-            itemCode,
-            body.category,
-            body.decisionStatus,
-            body.reviewWeek || null,
-            body.planDate || null,
-            body.actualDecisionDate || null,
-            body.linkedSoNo || null,
-            body.bookedQty,
-            body.remarks || '',
-            actor.userId ?? null,
-            ownerName,
-            approvalStatus,
-            actor.userId ?? null,
-          ],
-        );
-        decisionId = ins!.id;
-
-        // Audit log entry
-        await txQuery(
-          tx,
-          `INSERT INTO inventory_stock_decision_audits (
-             decision_id, item_id, item_code, category,
-             previous_status, new_status,
-             previous_remarks, new_remarks,
-             previous_so_no, new_so_no,
-             previous_booked_qty, new_booked_qty,
-             previous_plan_date, new_plan_date,
-             action_type, reason,
-             changed_by, changed_by_name
-           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
-          [
-            decisionId,
-            invItem.item_id,
-            itemCode,
-            body.category,
-            null,
-            body.decisionStatus,
-            null,
-            body.remarks,
-            null,
-            body.linkedSoNo,
-            0,
-            body.bookedQty,
-            null,
-            body.planDate,
-            'CREATE',
-            body.reason || 'Initial decision set via workspace',
-            actor.userId ?? null,
-            actor.name,
-          ],
+      if (!invItem) throw NotFoundError(`Item ${itemCode} in the ${body.category} stock register`);
+      if (invItem.item_id === null) {
+        throw BusinessRuleError(
+          `Item ${itemCode} (${body.category}) is not linked to a purchase item, so it cannot hold a decision yet. Link it in the Item Master first.`,
         );
       }
 
+      const fields: DecisionFields = {
+        decisionStatus: body.decisionStatus,
+        reviewWeek: body.reviewWeek,
+        planDate: body.planDate ?? null,
+        actualDecisionDate: body.actualDecisionDate ?? null,
+        linkedSoNo: body.linkedSoNo,
+        bookedQty: body.bookedQty,
+        remarks: body.remarks,
+      };
+      const problem = decisionProblem(fields, Number(invItem.live_stock_qty));
+      if (problem) throw ValidationError(problem);
+
+      // A scrap proposal records a recommendation only: saveDecision writes no stock, ledger or balance.
+      const saved = await saveDecision(
+        tx, { itemId: Number(invItem.item_id), itemCode, category: body.category }, fields, actor, body.reason, 'WORKSPACE',
+      );
+      const approvalStatus = approvalFor(body.decisionStatus);
       await auditIn(tx, {
         actor,
-        action: 'UPDATE',
+        action: saved.previousStatus === null ? 'CREATE' : 'UPDATE',
         entity: 'inventory_decision',
-        entityId: decisionId,
+        entityId: saved.decisionId,
         entityLabel: `${itemCode} (${body.category})`,
-        message: `Set stock decision to "${body.decisionStatus}" for item ${itemCode} (${body.category}). Linked SO: ${body.linkedSoNo || 'None'}, Booked Qty: ${body.bookedQty}. Reason: ${body.reason || 'N/A'}. Live stock unmodified.`,
+        before: saved.previousStatus === null ? undefined : { decisionStatus: saved.previousStatus },
+        after: { decisionStatus: body.decisionStatus, approvalStatus, linkedSoNo: body.linkedSoNo || null, bookedQty: body.bookedQty },
+        message: `Set the stock decision of item ${itemCode} (${body.category}) to ${DECISION_LABEL[body.decisionStatus]}` +
+          `${approvalStatus === 'PENDING' ? ', waiting for System Admin approval' : ''}. Reason: ${body.reason}. No stock was moved.`,
       });
 
-      return { decisionId, itemCode, category: body.category, decisionStatus: body.decisionStatus };
+      return { decisionId: saved.decisionId, itemCode, category: body.category, decisionStatus: body.decisionStatus, approvalStatus };
     });
 
     sendOk(res, result);
