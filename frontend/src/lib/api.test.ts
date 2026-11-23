@@ -136,7 +136,7 @@ describe('uploadFile', () => {
     setAccessToken('old-token');
     const signedOut = vi.fn();
     setUnauthenticatedHandler(signedOut);
-    const fetchMock = vi.fn(async () => expired());
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => expired());
     vi.stubGlobal('fetch', fetchMock);
 
     const err = await uploadFile('/io/import/items/preview', file()).catch((e: unknown) => e);
