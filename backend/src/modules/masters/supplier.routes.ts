@@ -8,6 +8,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { query, queryOne, withTransaction, txQueryOne, SqlBuilder } from '../../db/index.js';
+import type { Queryable } from '../../db/driver.js';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
   parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvIdArray,
@@ -297,12 +298,23 @@ const supplierSchema = z.object({
   qualityPersonEmail: z.string().trim().max(200).default(''),
 });
 
-async function generateSupplierCode(): Promise<string> {
-  const row = await queryOne<{ max_num: string | null }>(
-    `SELECT MAX(CAST(substring(supplier_code FROM 'SUP-([0-9]+)$') AS INTEGER)) AS max_num
+/**
+ * The next free SUP-#### code, worked out inside the saving transaction with the suppliers table
+ * locked (as the Excel import does), so two suppliers saved at once never get the same code; a code
+ * already in use in any letter case is passed over.
+ */
+async function generateSupplierCode(tx: Queryable): Promise<string> {
+  await tx.query('LOCK TABLE suppliers IN SHARE ROW EXCLUSIVE MODE');
+  const row = await txQueryOne<{ max_num: string | null }>(
+    tx,
+    `SELECT MAX(CAST(substring(supplier_code FROM 'SUP-([0-9]+)$') AS BIGINT)) AS max_num
        FROM suppliers WHERE supplier_code ~ '^SUP-[0-9]+$'`,
   );
-  return `SUP-${String(Number(row?.max_num ?? 0) + 1).padStart(4, '0')}`;
+  for (let n = Number(row?.max_num ?? 0) + 1; ; n += 1) {
+    const code = `SUP-${String(n).padStart(4, '0')}`;
+    const used = await txQueryOne(tx, 'SELECT 1 FROM suppliers WHERE upper(supplier_code) = $1 AND deleted_at IS NULL', [code]);
+    if (!used) return code;
+  }
 }
 
 router.post(
@@ -312,11 +324,10 @@ router.post(
   asyncHandler(async (req, res) => {
     await ensureSupplierColumns();
     const body = req.body as z.infer<typeof supplierSchema>;
-    const code = body.supplierCode && body.supplierCode.length > 0
-      ? body.supplierCode
-      : await generateSupplierCode();
+    let code = body.supplierCode && body.supplierCode.length > 0 ? body.supplierCode : '';
 
     const created = await withTransaction(async (tx) => {
+      if (!code) code = await generateSupplierCode(tx);
       const row = await txQueryOne<{ id: number }>(
         tx,
         `INSERT INTO suppliers
