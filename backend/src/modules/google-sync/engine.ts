@@ -21,7 +21,8 @@ import { audit, SYSTEM_ACTOR, type AuditActor } from '../../core/audit.js';
 import { IntegrationError, NotConfiguredError, ConflictError } from '../../core/errors.js';
 import { googleKeyFile, googleKeyFileProblem, GOOGLE_KEY_FILE_NOT_FOUND } from '../../config/google.js';
 import { analyseStaleTables } from '../../db/statistics.js';
-import { parseNumericInput, toRate } from '../../domain/money.js';
+import { parseNumericInput, toRate, dec, toQty } from '../../domain/money.js';
+import { nextMln } from '../../domain/stock.js';
 
 export interface SyncOptions {
   trigger: 'MANUAL' | 'SCHEDULED' | 'STARTUP';
@@ -1257,11 +1258,11 @@ async function erpIssuedNumber(ctx: RowContext, kind: 'INDENT' | 'PO', docNo: st
   return issued.get(`${kind}|${normalizeDocNo(docNo)}`) ?? null;
 }
 
-function refuseErpNumber(ctx: RowContext, kind: 'Indent' | 'PO', sheetNo: string, erpNo: string, column: string, about: string): void {
+function refuseErpNumber(ctx: RowContext, kind: 'Indent' | 'PO' | 'GRN', sheetNo: string, erpNo: string, column: string, about: string): void {
   ctx.outcome.conflicts += 1;
   ctx.errors.push({
     sheet: ctx.sheet, row: ctx.rowNumber, column, businessKey: about, severity: 'CONFLICT',
-    code: kind === 'Indent' ? 'INDENT_NUMBER_ISSUED_BY_ERP' : 'PO_NUMBER_ISSUED_BY_ERP',
+    code: kind === 'Indent' ? 'INDENT_NUMBER_ISSUED_BY_ERP' : kind === 'PO' ? 'PO_NUMBER_ISSUED_BY_ERP' : 'GRN_NUMBER_ISSUED_BY_ERP',
     message: `${kind} number ${sheetNo} was already issued by the ERP (${erpNo}). Since the cutover the ERP issues these numbers, `
       + 'so this sheet row was not imported, merged or linked. Enter the document in the ERP, or give the sheet row its own number.',
     existing: { erpNumber: erpNo },
@@ -1657,6 +1658,217 @@ async function syncPurchaseOrderRow(ctx: RowContext): Promise<void> {
         AND (gh.remarks LIKE '%' || $4 || '%' OR gh.challan_no LIKE '%' || $4 || '%')`,
     [poLineId, item.id, itemCode, poNo],
   );
+
+  ctx.outcome.inserted += 1;
+}
+
+async function syncGrnRow(ctx: RowContext): Promise<void> {
+  const grnNo = (ctx.values.grn_no ?? '').trim();
+  const poNo = (ctx.values.po_no ?? '').trim();
+  const itemCode = (ctx.values.item_code ?? '').trim();
+  const sheetDesc = (ctx.values.item_description ?? '').trim();
+  const qty = parseNumericInput(ctx.values.grn_qty);
+  const rate = parseNumericInput(ctx.values.rate) ?? 0;
+
+  if (!grnNo && !itemCode) {
+    ctx.outcome.skipped += 1;
+    return;
+  }
+  if (!grnNo || !itemCode || qty === null || Number(qty) <= 0) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet,
+      row: ctx.rowNumber,
+      column: !grnNo ? 'GRN No' : !itemCode ? 'Item Code' : 'Recieved Qty',
+      businessKey: `${grnNo || 'No GRN'} / ${itemCode || 'No Item'}`,
+      severity: 'WARNING',
+      code: 'REQUIRED_FIELD_MISSING',
+      message: `GRN row ${ctx.rowNumber}: missing required field (${!grnNo ? 'GRN No' : !itemCode ? 'Item Code' : 'Quantity'}).`,
+    });
+    return;
+  }
+
+  // 1. Resolve or create header
+  let header = await txQueryOne<{ id: number; status: string; grn_no: string; grn_date: string; supplier_id: number; created_by: number | null }>(
+    ctx.tx,
+    'SELECT id, status, grn_no, grn_date::text AS grn_date, supplier_id, created_by FROM grn_headers WHERE upper(grn_no) = upper($1)',
+    [grnNo],
+  );
+
+  if (header?.created_by != null) {
+    refuseErpNumber(ctx, 'GRN', grnNo, grnNo, 'GRN No', `${grnNo} / ${itemCode}`);
+    return;
+  }
+
+  const rawDate = ctx.values.date || ctx.values.source_date || '';
+  const grnDate = parseSheetDate(rawDate) || '2026-10-13';
+  const rawTime = (ctx.values.time || ctx.values.source_time || '').trim();
+
+  if (!header) {
+    const suppName = (ctx.values.supplier_name ?? '').trim() || (ctx.values.supplier ?? '').trim();
+    const supplierId = await resolveOrCreateSupplier(ctx.tx, suppName, '');
+    const grnTypeName = (ctx.values.grn_type ?? '').trim() || 'Standard';
+    const grnTypeId = await ensureLookup(ctx.tx, ctx.lookups, 'GRN_TYPE', grnTypeName);
+    const invoiceNo = (ctx.values.bill_no ?? '').trim() || (ctx.values.invoice_no ?? '').trim();
+    const rawBillDate = ctx.values.bill_date || ctx.values.invoice_date || '';
+    const invoiceDate = rawBillDate ? parseSheetDate(rawBillDate) : null;
+    const vehicleNo = (ctx.values.vehicle_no ?? '').trim();
+    const remarks = (ctx.values.remarks ?? '').trim() || 'Imported from Google Sheets source';
+
+    const insH = await txQueryOne<{ id: number }>(
+      ctx.tx,
+      `INSERT INTO grn_headers
+         (grn_no, grn_date, grn_time, supplier_id, grn_type_id, invoice_no, invoice_date, vehicle_no, remarks, status, posted_at, qc_status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'POSTED', $10, 'NOT_APPLICABLE')
+       RETURNING id`,
+      [grnNo, grnDate, rawTime, supplierId, grnTypeId, invoiceNo, invoiceDate, vehicleNo, remarks, `${grnDate}T00:00:00.000Z`],
+    );
+    header = {
+      id: Number(insH!.id),
+      status: 'POSTED',
+      grn_no: grnNo,
+      grn_date: grnDate,
+      supplier_id: supplierId,
+      created_by: null,
+    };
+  }
+
+  // 2. Resolve Item
+  const known = await findItem(ctx.tx, itemCode, sheetDesc || itemCode);
+  const uomRaw = (ctx.values.uom ?? '').trim() || 'NOS';
+  const uomId = looksLikeUnit(uomRaw) ? await ensureLookup(ctx.tx, ctx.lookups, 'UOM', uomRaw) : null;
+  const itObj = known ?? await resolveOrCreateItem(ctx.tx, itemCode, sheetDesc || itemCode, uomId);
+  const itemId = itObj.id;
+  const itCode = 'itemCode' in itObj ? itObj.itemCode : itObj.item_code;
+  const itDesc = 'itemDescription' in itObj ? itObj.itemDescription : itObj.item_description;
+
+  // Check if line exists on this GRN
+  const existingLine = await txQueryOne<{ id: number; grn_qty: string }>(
+    ctx.tx,
+    `SELECT gl.id, gl.grn_qty
+       FROM grn_lines gl
+      WHERE gl.grn_id = $1
+        AND (gl.item_id = $2 OR upper(gl.item_code) = upper($3))`,
+    [header.id, itemId, itemCode],
+  );
+
+  if (existingLine) {
+    const sheetQty = Number(qty);
+    const erpQty = Number(existingLine.grn_qty);
+    if (Math.abs(erpQty - sheetQty) > 0.0001) {
+      ctx.outcome.conflicts += 1;
+      ctx.errors.push({
+        sheet: ctx.sheet, row: ctx.rowNumber, column: 'Recieved Qty',
+        businessKey: `${grnNo} / ${itemCode}`, severity: 'CONFLICT', code: 'QTY_MISMATCH',
+        message: `GRN ${grnNo} line ${itemCode}: the sheet records ${sheetQty} received but the ERP holds ${erpQty}. The ERP value has been kept.`,
+        existing: { receivedQty: erpQty },
+        incoming: { grnQty: sheetQty },
+      });
+    } else {
+      ctx.outcome.skipped += 1;
+    }
+    return;
+  }
+
+  // 3. Resolve PO Line if poNo provided
+  let poLineId: number | null = null;
+  if (poNo && poNo !== '-' && poNo !== 'N/A') {
+    const poLine = await txQueryOne<{ id: number; po_id: number }>(
+      ctx.tx,
+      `SELECT pol.id, pol.po_id
+         FROM purchase_order_lines pol
+         JOIN purchase_order_headers poh ON poh.id = pol.po_id
+        WHERE upper(poh.po_no) = upper($1)
+          AND (pol.item_id = $2 OR upper(pol.item_code) = upper($3))
+        LIMIT 1`,
+      [poNo, itemId, itemCode],
+    );
+    if (poLine) {
+      poLineId = poLine.id;
+      await ctx.tx.query('UPDATE grn_headers SET po_id = COALESCE(po_id, $2) WHERE id = $1', [header.id, poLine.po_id]);
+    }
+  }
+
+  // 4. Line Number
+  const nextLineNo = (await txQueryOne<{ n: number }>(
+    ctx.tx,
+    'SELECT COALESCE(MAX(line_no), 0) + 1 AS n FROM grn_lines WHERE grn_id = $1',
+    [header.id],
+  ))?.n ?? 1;
+
+  // 5. QC requirement check
+  const itemRow = await txQueryOne<{ qc_required: boolean }>(
+    ctx.tx,
+    'SELECT qc_required FROM items WHERE id = $1',
+    [itemId],
+  );
+  const isQcRequired = Boolean(itemRow?.qc_required);
+
+  // 6. Insert Line
+  const insL = await txQueryOne<{ id: number }>(
+    ctx.tx,
+    `INSERT INTO grn_lines
+       (grn_id, line_no, po_line_id, item_id, item_code, item_description, grn_qty, invoice_qty, uom_id, rate,
+        accepted_qty, rejected_qty, qc_required, remarks)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $9, $10, $11, $12, $13)
+     RETURNING id`,
+    [
+      header.id, nextLineNo, poLineId, itemId, itCode, itDesc,
+      toQty(qty), uomId, rate,
+      isQcRequired ? null : toQty(qty),
+      isQcRequired ? null : 0,
+      isQcRequired,
+      (ctx.values.remarks ?? '').trim(),
+    ],
+  );
+  const lineId = Number(insL!.id);
+
+  // 7. Postings: QC Inspection vs Stock Inward
+  if (isQcRequired) {
+    const suppRow = await txQueryOne<{ supplier_name: string }>(
+      ctx.tx,
+      'SELECT supplier_name FROM suppliers WHERE id = $1',
+      [header.supplier_id],
+    );
+    await ctx.tx.query(
+      `INSERT INTO qc_inspections
+         (grn_id, grn_line_id, grn_no, item_id, item_code, item_name, supplier_id, supplier_name,
+          received_qty, accepted_qty, rejected_qty, uom_id, uom_code, status, remarks)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 0, $10, COALESCE((SELECT code FROM lookups WHERE id = $10), ''), 'PENDING_QC', 'Awaiting quality inspection')`,
+      [
+        header.id, lineId, grnNo, itemId, itCode, itDesc,
+        header.supplier_id, suppRow?.supplier_name ?? '', toQty(qty), uomId,
+      ],
+    );
+    await ctx.tx.query("UPDATE grn_headers SET qc_status = 'PENDING_QC', updated_at = now() WHERE id = $1", [header.id]);
+  } else {
+    const mlnNo = await nextMln(ctx.tx);
+    await ctx.tx.query(
+      `INSERT INTO grn_line_mlns
+         (mln_no, grn_line_id, grn_id, item_id, sr_no, qty, uom_id, issued_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [mlnNo, lineId, header.id, itemId, nextLineNo, toQty(qty), uomId, `${grnDate}T00:00:00.000Z`],
+    );
+
+    const itemLocked = await txQueryOne<{ live_stock_qty: string }>(
+      ctx.tx,
+      'SELECT live_stock_qty FROM items WHERE id = $1 FOR UPDATE',
+      [itemId],
+    );
+    const newBal = toQty(dec(itemLocked?.live_stock_qty ?? 0).plus(dec(qty)));
+    await ctx.tx.query('UPDATE items SET live_stock_qty = $2, updated_at = now() WHERE id = $1', [itemId, newBal]);
+
+    await ctx.tx.query(
+      `INSERT INTO stock_ledger
+         (item_id, txn_type, reference_type, reference_id, reference_no, grn_line_id, mln_no, po_line_id,
+          supplier_id, inward_qty, outward_qty, balance_qty, uom_id, txn_date, created_at)
+       VALUES ($1, 'GRN_INWARD', 'GRN', $2, $3, $4, $5, $6, $7, $8, 0, $9, $10, $11, $12)`,
+      [
+        itemId, header.id, grnNo, lineId, mlnNo, poLineId,
+        header.supplier_id, toQty(qty), newBal, uomId, grnDate, `${grnDate}T00:00:00.000Z`,
+      ],
+    );
+  }
 
   ctx.outcome.inserted += 1;
 }
@@ -2140,7 +2352,9 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
               await syncPurchaseIndentRow(ctx);
             } else if (target === 'purchase_orders') {
               await syncPurchaseOrderRow(ctx);
-            } else if (target === 'grns' || target === 'requisitions') {
+            } else if (target === 'grns') {
+              await syncGrnRow(ctx);
+            } else if (target === 'requisitions') {
               await reconcileTransactionalSheet(ctx, target);
             } else {
               outcome.skipped += 1;
@@ -2172,7 +2386,7 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
         if (mapping.target_entity === 'items') {
           await reconcileItemsMaster({ tx, seenKeys, outcome });
         }
-        if (mapping.target_entity === 'purchase_orders') {
+        if (mapping.target_entity === 'purchase_orders' || mapping.target_entity === 'grns') {
           await reconcilePurchaseOrdersPostSync({ tx, outcome });
         }
 

@@ -221,45 +221,49 @@
   /* ══════════════ 3. SEMANTIC ROLES (light | dark) ══════════════ */
 
   /* Layered warm surfaces. Dark is selected warm charcoal, not an inversion. */
-  --bg-canvas:        var(--if-light, var(--stone-75)) var(--if-dark, #141210);
+  --bg-canvas:        var(--if-light, #f7f4ed) var(--if-dark, #141210);   /* Pearl / Ivory canvas */
   --surface-1:        var(--if-light, #ffffff) var(--if-dark, #1e1b18);   /* cards, tables, inputs */
-  --surface-2:        var(--if-light, var(--stone-25)) var(--if-dark, #24211d);   /* table header, card header, footers */
-  --surface-sunken:   var(--if-light, #f6f3ee) var(--if-dark, #191714);   /* read-only fields, wells, segmented track */
-  --surface-zebra:    var(--if-light, #faf8f4) var(--if-dark, #211e1a);   /* muted text on it 6.60 */
-  --surface-hover:    var(--if-light, #f3f1fb) var(--if-dark, #2a2638);   /* row hover, iris 4 %: muted text 6.27 */
-  --surface-selected: var(--if-light, var(--iris-50)) var(--if-dark, #2c2748);
+  --surface-2:        var(--if-light, #faf7f2) var(--if-dark, #24211d);   /* table header, card header, footers */
+  --surface-sunken:   var(--if-light, #f4efe7) var(--if-dark, #191714);   /* read-only fields, wells, segmented track */
+  --surface-zebra:    var(--if-light, #fdfbf7) var(--if-dark, #211e1a);   /* muted text on it 6.60 */
+  --surface-hover:    var(--if-light, #faf5ec) var(--if-dark, #2a251e);   /* row hover, gold tint */
+  --surface-selected: var(--if-light, var(--gold-50)) var(--if-dark, #2c2518);
   --surface-inverse:  var(--if-light, var(--stone-900)) var(--if-dark, #f3efe8);
   --surface-raised:   var(--if-light, #ffffff) var(--if-dark, #24211d);   /* popovers that are not glass */
 
-  --border-subtle:  var(--if-light, var(--stone-150)) var(--if-dark, #2c2823);
-  --border:         var(--if-light, var(--stone-200)) var(--if-dark, #3a352f);
-  --border-strong:  var(--if-light, var(--stone-300)) var(--if-dark, #4a443d);
-  --border-control: var(--if-light, var(--stone-450)) var(--if-dark, #7a7268);   /* inputs, selects, checkboxes ≥ 3:1 (dark 3.62) */
-  --border-hairline: var(--if-light, var(--stone-100)) var(--if-dark, #27241f);  /* vertical table rules */
+  --border-subtle:  var(--if-light, #ebe5db) var(--if-dark, #2c2823);
+  --border:         var(--if-light, #ded7cb) var(--if-dark, #3a352f);
+  --border-strong:  var(--if-light, #c7beaf) var(--if-dark, #4a443d);
+  --border-control: var(--if-light, #9e9384) var(--if-dark, #7a7268);   /* inputs, selects, checkboxes ≥ 3:1 (dark 3.62) */
+  --border-hairline: var(--if-light, #f0eae0) var(--if-dark, #27241f);  /* vertical table rules */
   /* A translucent wash for ghost hovers, so it reads on any surface. */
   --hover-wash: var(--if-light, rgb(28 26 23 / .06)) var(--if-dark, rgb(255 255 255 / .07));
   --press-wash: var(--if-light, rgb(28 26 23 / .10)) var(--if-dark, rgb(255 255 255 / .11));
 
-  --text-1: var(--if-light, var(--stone-900)) var(--if-dark, #f3efe8);   /* primary: 17.36 | 14.96 */
-  --text-2: var(--if-light, var(--stone-700)) var(--if-dark, #d6cfc4);   /* secondary: 10.26 | 11.09 */
-  --text-3: var(--if-light, var(--stone-600)) var(--if-dark, #b3aa9e);   /* muted, body copy minimum: 7.00 | 7.48 */
-  --text-4: var(--if-light, var(--stone-500)) var(--if-dark, #a0978b);   /* subtle, ≥ 12 px: 5.56 | 5.93 */
+  --text-1: var(--if-light, #1a1918) var(--if-dark, #f3efe8);   /* primary charcoal: 17.5+ | 14.96 */
+  --text-2: var(--if-light, #3c3833) var(--if-dark, #d6cfc4);   /* secondary charcoal: 10.26 | 11.09 */
+  --text-3: var(--if-light, #58524b) var(--if-dark, #b3aa9e);   /* muted charcoal: 7.00 | 7.48 */
+  --text-4: var(--if-light, #766f65) var(--if-dark, #a0978b);   /* subtle, ≥ 12 px: 5.56 | 5.93 */
   --text-disabled: var(--if-light, var(--stone-400)) var(--if-dark, #6f675d);
   --text-on-accent: #ffffff;
-  --text-link: var(--if-light, var(--iris-600)) var(--if-dark, #a99ff5);  /* 6.92 | 7.32 */
+  --text-link: var(--if-light, var(--gold-700)) var(--if-dark, #d4af37);
   --text-inverse: var(--if-light, #ffffff) var(--if-dark, var(--stone-900));
   /* Tooltip text on --surface-inverse: 15.15 | 15.15; its muted key 10.46 | 6.11. */
   --text-on-inverse: var(--if-light, #f3efe8) var(--if-dark, var(--stone-900));
   --text-on-inverse-muted: var(--if-light, #cfc8bd) var(--if-dark, var(--stone-600));
 
-  --accent:          var(--if-light, var(--iris-600)) var(--if-dark, var(--iris-500));   /* white on it 6.92 | 4.86 */
-  /* Dark hovers DOWN to iris-600: the lighter iris-400 the spec suggested
-     leaves white button text at 3.44:1. */
-  --accent-hover:    var(--if-light, var(--iris-700)) var(--if-dark, var(--iris-600));   /* white on it 8.93 | 6.92 */
-  --accent-subtle:   var(--if-light, var(--iris-50)) var(--if-dark, #2c2748);
-  --accent-subtle-2: var(--if-light, var(--iris-100)) var(--if-dark, #372f63);
-  --accent-border:   var(--if-light, var(--iris-200)) var(--if-dark, #4e4590);
-  --accent-text:     var(--if-light, var(--iris-700)) var(--if-dark, #c4bcf8);           /* text on --accent-subtle: 8.0 | 8.7 */
+  /* Champagne Gold Accent */
+  --accent:          var(--if-light, var(--gold-600)) var(--if-dark, var(--gold-400));
+  --accent-hover:    var(--if-light, var(--gold-700)) var(--if-dark, var(--gold-300));
+  --accent-subtle:   var(--if-light, var(--gold-50)) var(--if-dark, #2a2316);
+  --accent-subtle-2: var(--if-light, var(--gold-100)) var(--if-dark, #3a311d);
+  --accent-border:   var(--if-light, var(--gold-200)) var(--if-dark, #544426);
+  --accent-text:     var(--if-light, var(--gold-800)) var(--if-dark, #e7d7ad);
+
+  /* Soft Rose / Blush Highlights */
+  --highlight-rose:        var(--if-light, var(--rose-50)) var(--if-dark, #2d181b);
+  --highlight-rose-border: var(--if-light, var(--rose-200)) var(--if-dark, #59292e);
+  --highlight-rose-text:   var(--if-light, var(--rose-700)) var(--if-dark, #fad2d4);
 
   /* Money and quantity semantics (text). Coral is for shortages and negative
      stock only — never an ordinary outward issue. Zero is subtle, never coloured. */
