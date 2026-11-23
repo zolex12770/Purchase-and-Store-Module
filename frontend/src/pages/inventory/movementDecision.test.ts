@@ -58,6 +58,21 @@ describe('the decision form (2026-10-28: a pending item opened as Keep in Stock)
     const ok = decisionRequest({ ...form, linkedSo: ' SO/1 ', bookedQty: '40' }, row());
     expect('body' in ok && ok.body).toMatchObject({ linkedSoNo: 'SO/1', bookedQty: 40 });
   });
+
+  // 2026-11-23: the Sales Order No. and quantity are hidden once the decision moves away from Booked,
+  // but what they still held was sent, so the item went on counting as booked.
+  it('sends no booking for a decision changed away from Booked in Open Order', () => {
+    const booked = row({ decision_status: 'BOOKED_IN_ORDER', linked_so_no: 'SO/0683/26-27', booked_qty: '10.0000' });
+    const form = initialDecisionForm(booked, '2026-11-23');
+    expect(form).toMatchObject({ linkedSo: 'SO/0683/26-27', bookedQty: '10' });
+    for (const decision of ['KEEP_IN_STOCK', 'CONSUME_TRANSFER', 'SCRAP_PROPOSAL', 'REVIEW_REQUIRED'] as const) {
+      const r = decisionRequest({ ...form, decision, reason: 'Order cancelled' }, booked);
+      expect('body' in r && r.body, decision).toMatchObject({ decisionStatus: decision, linkedSoNo: '', bookedQty: 0 });
+    }
+    // Back to Booked, the booking the form still holds is sent again.
+    const again = decisionRequest({ ...form, decision: 'BOOKED_IN_ORDER', reason: 'Order confirmed' }, booked);
+    expect('body' in again && again.body).toMatchObject({ linkedSoNo: 'SO/0683/26-27', bookedQty: 10 });
+  });
 });
 
 describe('words for what the server keeps as codes', () => {

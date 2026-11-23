@@ -219,6 +219,15 @@ export function toKolkataEndOfDay(dateStr: string): string {
 }
 
 /**
+ * Today's date in India as YYYY-MM-DD. `new Date().toISOString().slice(0, 10)` is the UTC date,
+ * which is still yesterday until 05:30 IST. India keeps no daylight saving, so the fixed offset
+ * is exact.
+ */
+export function kolkataToday(now: Date = new Date()): string {
+  return new Date(now.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+}
+
+/**
  * `Content-Disposition` for a download named after a document number.
  *
  * The PO register import of 2026-10-16 brought 2,003 purchase orders numbered

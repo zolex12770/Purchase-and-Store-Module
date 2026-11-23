@@ -23,7 +23,7 @@ import multer from 'multer';
 import { query, queryOne, withTransaction, txQuery, txQueryOne, getDatabase, SqlBuilder, type Queryable } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendPage, validateBody, validateQuery, parsedQuery,
-  offsetOf, EXPORT_ROW_CAP, refuseTruncatedExport,
+  offsetOf, EXPORT_ROW_CAP, refuseTruncatedExport, kolkataToday,
 } from '../../core/http.js';
 import { ValidationError, NotFoundError, ConflictError, BusinessRuleError } from '../../core/errors.js';
 import { requireAnyPermission, requirePermission } from '../../auth/middleware.js';
@@ -219,9 +219,11 @@ function buildMovementCTE(asOfDate: string): string {
         COALESCE(isd.review_week, '') AS review_week,
         isd.plan_date,
         isd.actual_decision_date,
-        COALESCE(isd.linked_so_no, '') AS linked_so_no,
-        COALESCE(isd.booked_qty, 0) AS booked_qty,
-        CASE WHEN COALESCE(isd.booked_qty, 0) > 0 THEN 'BOOKED' ELSE 'UNBOOKED' END AS demand_status,
+        -- A booking counts only on a Booked in Open Order decision: a Sales Order No. or quantity
+        -- left on any other decision is not a booking (the screen once saved the ones it had hidden).
+        CASE WHEN isd.decision_status = 'BOOKED_IN_ORDER' THEN COALESCE(isd.linked_so_no, '') ELSE '' END AS linked_so_no,
+        CASE WHEN isd.decision_status = 'BOOKED_IN_ORDER' THEN COALESCE(isd.booked_qty, 0) ELSE 0 END AS booked_qty,
+        CASE WHEN isd.decision_status = 'BOOKED_IN_ORDER' AND COALESCE(isd.booked_qty, 0) > 0 THEN 'BOOKED' ELSE 'UNBOOKED' END AS demand_status,
         COALESCE(isd.remarks, '') AS remarks,
         COALESCE(isd.decision_owner_name, '') AS decision_owner_name,
         COALESCE(isd.approval_status, 'NOT_REQUIRED') AS approval_status,
@@ -300,7 +302,7 @@ movementDecisionRouter.get(
   validateQuery(filterSchema),
   asyncHandler(async (_req: Request, res: Response) => {
     const q = parsedQuery<z.infer<typeof filterSchema>>(res);
-    const asOfDate = q.asOfDate || new Date().toISOString().slice(0, 10);
+    const asOfDate = q.asOfDate || kolkataToday();
     const cte = buildMovementCTE(asOfDate);
 
     const b = new SqlBuilder();
@@ -345,7 +347,7 @@ movementDecisionRouter.get(
   validateQuery(filterSchema),
   asyncHandler(async (_req: Request, res: Response) => {
     const q = parsedQuery<z.infer<typeof filterSchema>>(res);
-    const asOfDate = q.asOfDate || new Date().toISOString().slice(0, 10);
+    const asOfDate = q.asOfDate || kolkataToday();
     const cte = buildMovementCTE(asOfDate);
 
     const b = new SqlBuilder();
@@ -473,7 +475,7 @@ movementDecisionRouter.get(
   validateQuery(exportQuerySchema),
   asyncHandler(async (req: Request, res: Response) => {
     const q = parsedQuery<z.infer<typeof exportQuerySchema>>(res);
-    const asOfDate = q.asOfDate || new Date().toISOString().slice(0, 10);
+    const asOfDate = q.asOfDate || kolkataToday();
     const cte = buildMovementCTE(asOfDate);
 
     // Apply presets if specified
@@ -513,7 +515,7 @@ movementDecisionRouter.get(
       message: `Exported ${rows.length} rows as ${q.format.toUpperCase()} (preset: ${q.preset}, category: ${q.category})`,
     });
 
-    const stamp = new Date().toISOString().slice(0, 10);
+    const stamp = kolkataToday();
     // PGlite hands a DATE back as a Date object: String(date).slice(0, 10) wrote "Thu Nov 20".
     const day = (v: unknown, none = '') => (v ? toDateOnly(v) : none);
 
@@ -722,6 +724,9 @@ interface DecisionFields {
 
 /** A scrap proposal waits for a System Admin's approval; no other decision needs one. */
 const approvalFor = (decision: Decision) => (decision === 'SCRAP_PROPOSAL' ? 'PENDING' : 'NOT_REQUIRED');
+
+/** A booking (a Sales Order No. and a booked quantity) belongs to Booked in Open Order only. */
+const isBooking = (decision: string | null | undefined) => decision === 'BOOKED_IN_ORDER';
 
 /**
  * The rules every saved decision meets, set on screen or imported. A booking names its Sales Order
@@ -960,12 +965,14 @@ function sameAsSaved(d: DecisionFields, saved: SavedDecision | null): boolean {
     return d.decisionStatus === 'PENDING' && !d.reviewWeek && !d.planDate && !d.actualDecisionDate
       && !d.linkedSoNo && d.bookedQty === 0 && !d.remarks;
   }
+  // The saved booking as the register shows it: none on a decision that is not a booking.
+  const booked = isBooking(saved.decision_status);
   return saved.decision_status === d.decisionStatus
     && (saved.review_week ?? '') === d.reviewWeek
     && (saved.plan_date ? toDateOnly(saved.plan_date) : null) === d.planDate
     && (saved.actual_decision_date ? toDateOnly(saved.actual_decision_date) : null) === d.actualDecisionDate
-    && (saved.linked_so_no ?? '') === d.linkedSoNo
-    && Number(saved.booked_qty ?? 0) === d.bookedQty
+    && (booked ? saved.linked_so_no ?? '' : '') === d.linkedSoNo
+    && (booked ? Number(saved.booked_qty ?? 0) : 0) === d.bookedQty
     && (saved.remarks ?? '') === d.remarks;
 }
 
@@ -1027,6 +1034,15 @@ function checkRow(input: ImportInput, candidates: InventoryTarget[], savedOf: Ma
   if (input.reviewWeek.length > 50) return reject(key, 'The Week can be at most 50 characters.');
   const bookedQty = qtyCell(input.bookedQty);
   if (bookedQty === undefined) return reject(key, `Booked Qty "${input.bookedQty}" is not a quantity of zero or more.`);
+  // A booking on any other decision could mean the decision is wrong or the booking is left over;
+  // the file does not say which, so the row is refused rather than one of them dropped.
+  if (!isBooking(decisionStatus) && (input.linkedSoNo || bookedQty > 0)) {
+    return reject(
+      key,
+      `The row books stock (Sales Order No. or Booked Qty) but its decision is ${DECISION_LABEL[decisionStatus]}. `
+        + 'Only Booked in Open Order holds a booking: clear the Sales Order No. and Booked Qty, or set the decision to Booked in Open Order.',
+    );
+  }
 
   const fields: DecisionFields = {
     decisionStatus, reviewWeek: input.reviewWeek, planDate, actualDecisionDate,
@@ -1417,13 +1433,17 @@ movementDecisionRouter.post(
         );
       }
 
+      // Only Booked in Open Order holds a booking. The screen hides the Sales Order No. and quantity
+      // for every other decision but sent what they held, so an item changed away from Booked went
+      // on counting as booked: the decision chosen is what was meant, and the hidden values are not.
+      const booking = isBooking(body.decisionStatus);
       const fields: DecisionFields = {
         decisionStatus: body.decisionStatus,
         reviewWeek: body.reviewWeek,
         planDate: body.planDate ?? null,
         actualDecisionDate: body.actualDecisionDate ?? null,
-        linkedSoNo: body.linkedSoNo,
-        bookedQty: body.bookedQty,
+        linkedSoNo: booking ? body.linkedSoNo : '',
+        bookedQty: booking ? body.bookedQty : 0,
         remarks: body.remarks,
       };
       const problem = decisionProblem(fields, Number(invItem.live_stock_qty));
@@ -1441,7 +1461,7 @@ movementDecisionRouter.post(
         entityId: saved.decisionId,
         entityLabel: `${itemCode} (${body.category})`,
         before: saved.previousStatus === null ? undefined : { decisionStatus: saved.previousStatus },
-        after: { decisionStatus: body.decisionStatus, approvalStatus, linkedSoNo: body.linkedSoNo || null, bookedQty: body.bookedQty },
+        after: { decisionStatus: body.decisionStatus, approvalStatus, linkedSoNo: fields.linkedSoNo || null, bookedQty: fields.bookedQty },
         message: `Set the stock decision of item ${itemCode} (${body.category}) to ${DECISION_LABEL[body.decisionStatus]}` +
           `${approvalStatus === 'PENDING' ? ', waiting for System Admin approval' : ''}. Reason: ${body.reason}. No stock was moved.`,
       });

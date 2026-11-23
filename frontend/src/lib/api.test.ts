@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { ApiError, api } from './api';
+import { ApiError, api, getAccessToken, resetRefreshState, setAccessToken, setUnauthenticatedHandler, uploadFile } from './api';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -94,5 +94,66 @@ describe('a submission sent with an idempotency key', () => {
     expect(keyed.message).toMatch(/^Cannot reach the server\. Check the network connection, then press the button again: it will not be saved twice\./);
     const plain = await api.post('/grn', {}).catch((e: unknown) => e) as ApiError;
     expect(plain.message).toBe('Cannot reach the server. Check the network connection; if it persists, ask the administrator to check that the ERP is running.');
+  });
+});
+
+// Decisions follow-up (2026-11-23): an upload made after the access token ran out failed with
+// "sign in again", while every other call on the screen refreshed the session once and carried on.
+describe('uploadFile', () => {
+  const file = () => new File(['Item Code,Decision\nRM-1,KEEP\n'], 'decisions.csv', { type: 'text/csv' });
+  const answer = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+  const expired = () => answer(401, { error: { code: 'UNAUTHORIZED', message: 'Your session has expired.' } });
+
+  afterEach(() => {
+    setAccessToken(null);
+    setUnauthenticatedHandler(null);
+    resetRefreshState();
+  });
+
+  it('refreshes an expired session once and sends the same file again with the new token', async () => {
+    resetRefreshState();
+    setAccessToken('old-token');
+    const calls: [string, string | null, string | null][] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      const auth = (init.headers as Record<string, string> | undefined)?.Authorization ?? null;
+      const sent = init.body instanceof FormData ? (init.body.get('file') as File | null)?.name ?? null : null;
+      calls.push([url, auth, sent]);
+      if (url.endsWith('/auth/refresh')) return answer(200, { data: { accessToken: 'new-token', user: { id: 'u1' } } });
+      return auth === 'Bearer old-token' ? expired() : answer(200, { data: { rows: 3 } });
+    }));
+
+    await expect(uploadFile<{ rows: number }>('/inventory/movement-decisions/import-preview', file())).resolves.toEqual({ rows: 3 });
+    expect(calls).toEqual([
+      ['/api/v1/inventory/movement-decisions/import-preview', 'Bearer old-token', 'decisions.csv'],
+      ['/api/v1/auth/refresh', null, null],
+      ['/api/v1/inventory/movement-decisions/import-preview', 'Bearer new-token', 'decisions.csv'],
+    ]);
+  });
+
+  it('ends the session once, without trying again, when the session cannot be refreshed', async () => {
+    resetRefreshState();
+    setAccessToken('old-token');
+    const signedOut = vi.fn();
+    setUnauthenticatedHandler(signedOut);
+    const fetchMock = vi.fn(async () => expired());
+    vi.stubGlobal('fetch', fetchMock);
+
+    const err = await uploadFile('/io/import/items/preview', file()).catch((e: unknown) => e);
+    expect(shown(err)).toEqual({ isApiError: true, status: 401, code: 'UNAUTHORIZED' });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/v1/io/import/items/preview', '/api/v1/auth/refresh']);
+    expect(signedOut).toHaveBeenCalledTimes(1);
+    expect(getAccessToken()).toBeNull();
+  });
+
+  it('passes any other refusal on unchanged, without a refresh', async () => {
+    resetRefreshState();
+    setAccessToken('token');
+    const fetchMock = vi.fn(async () => answer(403, { error: { code: 'FORBIDDEN', message: 'You do not have permission.' } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const err = await uploadFile('/inventory/movement-decisions/import-preview', file()).catch((e: unknown) => e);
+    expect(shown(err)).toEqual({ isApiError: true, status: 403, code: 'FORBIDDEN' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

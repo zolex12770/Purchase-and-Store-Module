@@ -19,7 +19,7 @@
  *   7. The CSV export keeps formula-like text as text and writes its dates as YYYY-MM-DD, and a
  *      re-import of the export changes nothing.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import ExcelJS from 'exceljs';
 import type { Express } from 'express';
@@ -329,6 +329,7 @@ describe('the decision import', () => {
       [{ ...base, rowNumber: 10, recordId: recA, itemCode: 'TMD-A', category: 'GENERAL', decisionStatus: 'MAYBE' }, 'is not one of'],
       [{ ...base, rowNumber: 11, recordId: null, itemCode: 'TMD-NOPE', category: 'GENERAL', decisionStatus: 'KEEP_IN_STOCK' }, 'not in the GENERAL stock register'],
       [{ ...base, rowNumber: 12, recordId: recC, itemCode: 'TMD-A', category: 'GENERAL', decisionStatus: 'KEEP_IN_STOCK' }, `Record ID ${recC} is not item TMD-A`],
+      [{ ...base, rowNumber: 13, recordId: recA, itemCode: 'TMD-A', category: 'GENERAL', decisionStatus: 'KEEP_IN_STOCK', linkedSoNo: 'SO/2', bookedQty: 1 }, 'Only Booked in Open Order holds a booking'],
     ];
     for (const [row, reason] of cases) {
       const r = await commit({ rows: [row], fingerprint: fingerprintOf([row]), reason: 'Forged rows' });
@@ -462,6 +463,109 @@ describe('the decision export', () => {
       expect(p.status, JSON.stringify(p.body)).toBe(200);
       // RM is booked with its Sales Order in the remarks column; FG has no decision yet.
       expect(p.body.data).toMatchObject({ totalRows: 2, unchangedRowsCount: 2, changedRowsCount: 0, rejectedRowsCount: 0 });
+    }
+  });
+});
+
+/* ── 7. A booking belongs to Booked in Open Order only ───────────────────────── */
+
+const listRow = async (code: string, extra = '') => (await get(`${BASE}?search=${code}${extra}`)).body.data as Row[];
+const exportOf = (code: string) => request(app).get(api(`${BASE}/export?format=csv&search=${code}`)).set(auth(adminToken))
+  .buffer(true).parse((res, cb) => {
+    const parts: Buffer[] = [];
+    res.on('data', (c: Buffer) => parts.push(c));
+    res.on('end', () => cb(null, Buffer.concat(parts)));
+  });
+
+// 2026-11-23: the screen hid the Sales Order No. and quantity once the decision moved away from Booked,
+// but still sent what they held, so the item went on counting as booked.
+describe('a booking belongs to Booked in Open Order only', () => {
+  it('a decision changed away from Booked is saved without the booking the screen still sent, and stops counting as booked', async () => {
+    await mkStock('TMD-K', [['GENERAL', 25]]);
+    expect((await decide('TMD-K', { decisionStatus: 'BOOKED_IN_ORDER', linkedSoNo: 'SO/0701/26-27', bookedQty: 6 })).status).toBe(200);
+    const booked = (await listRow('TMD-K'))[0];
+    expect(booked).toMatchObject({ demand_status: 'BOOKED', linked_so_no: 'SO/0701/26-27' });
+    expect(Number(booked.booked_qty)).toBe(6);
+
+    // The body the screen sent: Keep in Stock, with the hidden booking still in it.
+    const r = await decide('TMD-K', { decisionStatus: 'KEEP_IN_STOCK', linkedSoNo: 'SO/0701/26-27', bookedQty: 6 });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    const saved = await decisionOf('TMD-K');
+    expect(saved).toMatchObject({ decision_status: 'KEEP_IN_STOCK', linked_so_no: null });
+    expect(Number(saved!.booked_qty)).toBe(0);
+    const kept = (await listRow('TMD-K'))[0];
+    expect(kept).toMatchObject({ demand_status: 'UNBOOKED', linked_so_no: '' });
+    expect(Number(kept.booked_qty)).toBe(0);
+    expect(await listRow('TMD-K', '&demandStatus=BOOKED')).toEqual([]);
+
+    // The history shows the booking released.
+    const last = (await query<{ previous_so_no: string | null; new_so_no: string | null; previous_booked_qty: string; new_booked_qty: string }>(
+      `SELECT previous_so_no, new_so_no, previous_booked_qty::text, new_booked_qty::text
+         FROM inventory_stock_decision_audits WHERE item_code = 'TMD-K' ORDER BY id DESC LIMIT 1`,
+    ))[0]!;
+    expect(last).toMatchObject({ previous_so_no: 'SO/0701/26-27', new_so_no: null });
+    expect([Number(last.previous_booked_qty), Number(last.new_booked_qty)]).toEqual([6, 0]);
+  });
+
+  it('counts a booking left on any other decision as no booking, and a re-import of the export leaves the row alone', async () => {
+    await mkStock('TMD-L', [['GENERAL', 8]]);
+    expect((await decide('TMD-L', { decisionStatus: 'REVIEW_REQUIRED' })).status).toBe(200);
+    // A row as the screen saved it before the fix: Review Required, still carrying a Sales Order No. and quantity.
+    await query(`UPDATE inventory_stock_decisions SET linked_so_no = 'SO/OLD', booked_qty = 3 WHERE item_code = 'TMD-L'`);
+
+    const row = (await listRow('TMD-L'))[0];
+    expect(row).toMatchObject({ decision_status: 'REVIEW_REQUIRED', demand_status: 'UNBOOKED', linked_so_no: '' });
+    expect(Number(row.booked_qty)).toBe(0);
+    expect(await listRow('TMD-L', '&demandStatus=BOOKED')).toEqual([]);
+    const demand = (await get(`${BASE}/summary?search=TMD-L`)).body.data.kpis.demand;
+    expect(demand).toMatchObject({ bookedItemsCount: 0, totalBookedQty: 0, unbookedItemsCount: 1 });
+
+    const exported = await exportOf('TMD-L');
+    expect(exported.status).toBe(200);
+    const p = await preview(exported.body as Buffer, storeToken, 'export.csv');
+    expect(p.status, JSON.stringify(p.body)).toBe(200);
+    expect(p.body.data).toMatchObject({ totalRows: 1, unchangedRowsCount: 1, changedRowsCount: 0, rejectedRowsCount: 0 });
+  });
+
+  it('refuses an import row that books stock on another decision, saying how to correct it', async () => {
+    await mkStock('TMD-M', [['GENERAL', 9]]);
+    await mkStock('TMD-N', [['GENERAL', 9]]);
+    const p = await preview(await sheet([
+      { 'Item Code': 'TMD-M', 'Decision Status': 'Keep in Stock', 'Linked SO No.': 'SO/0702/26-27', 'Booked Qty': 4 },
+      { 'Item Code': 'TMD-N', 'Decision Status': 'Scrap Proposal', 'Booked Qty': 2 },
+    ]));
+    expect(p.status, JSON.stringify(p.body)).toBe(200);
+    expect(p.body.data).toMatchObject({ totalRows: 2, changedRowsCount: 0, rejectedRowsCount: 2 });
+    expect(p.body.data.rejectedRows.map((r: Row) => r.rowNumber)).toEqual([2, 3]);
+    expect(p.body.data.rejectedRows[0].reason).toContain('its decision is Keep in Stock');
+    expect(p.body.data.rejectedRows[1].reason).toContain('its decision is Scrap Proposal');
+    expect(p.body.data.rejectedRows[0].reason).toContain('clear the Sales Order No. and Booked Qty, or set the decision to Booked in Open Order');
+    expect(await decisionOf('TMD-M')).toBeUndefined();
+    expect(await decisionOf('TMD-N')).toBeUndefined();
+  });
+});
+
+describe('the as-of date', () => {
+  it('defaults to the date in India, not the UTC date (which is still yesterday until 05:30 IST)', async () => {
+    const { kolkataToday } = await import('../core/http.js');
+    expect(kolkataToday(new Date('2026-11-22T18:29:59.999Z'))).toBe('2026-11-22');
+    expect(kolkataToday(new Date('2026-11-22T18:30:00.000Z'))).toBe('2026-11-23');
+    expect(kolkataToday(new Date('2026-11-23T12:00:00.000Z'))).toBe('2026-11-23');
+
+    // 01:30 IST two days ago, when India is a day ahead of UTC. (Earlier than the sign-in, so the session holds.)
+    const at = new Date(Date.now() - 2 * 86_400_000);
+    at.setUTCHours(20, 0, 0, 0);
+    vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true, now: at });
+    try {
+      for (const path of [`${BASE}/summary?search=TMD-A`, `${BASE}?search=TMD-A`]) {
+        const r = await get(path);
+        expect(r.status, JSON.stringify(r.body)).toBe(200);
+        const asOf = path.includes('/summary') ? r.body.data.asOfDate : r.body.meta.asOfDate;
+        expect(asOf, path).toBe(kolkataToday(at));
+        expect(asOf, path).not.toBe(at.toISOString().slice(0, 10));
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

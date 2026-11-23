@@ -138,8 +138,11 @@ export function decisionRequest(
   if (!form.decision) return { error: 'Choose a decision.' };
   const reason = form.reason.trim();
   if (!reason) return { error: 'Give the reason for this decision; it is kept in the item’s history.' };
-  const bookedQty = form.bookedQty.trim() ? Number(form.bookedQty) : 0;
-  if (form.decision === 'BOOKED_IN_ORDER') {
+  // Only Booked in Open Order holds a booking. The Sales Order No. and quantity are hidden for every
+  // other decision, and what they still held was sent: an item changed away from Booked stayed booked.
+  const booking = form.decision === 'BOOKED_IN_ORDER';
+  const bookedQty = booking && form.bookedQty.trim() ? Number(form.bookedQty) : 0;
+  if (booking) {
     if (!form.linkedSo.trim()) return { error: 'Booked in Open Order needs the Sales Order No. the stock is booked against.' };
     if (!(bookedQty > 0)) return { error: 'Booked in Open Order needs a booked quantity above zero.' };
     const live = Number(row.live_stock_qty);
@@ -152,7 +155,7 @@ export function decisionRequest(
       reviewWeek: form.reviewWeek.trim(),
       planDate: form.planDate || null,
       actualDecisionDate: form.actualDate || null,
-      linkedSoNo: form.linkedSo.trim(),
+      linkedSoNo: booking ? form.linkedSo.trim() : '',
       bookedQty: Number.isFinite(bookedQty) ? bookedQty : 0,
       remarks: form.remarks.trim(),
       reason,
