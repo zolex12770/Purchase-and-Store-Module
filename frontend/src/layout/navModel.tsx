@@ -93,7 +93,7 @@ const INVENTORY_TAB = {
 export const NAV: NavEntry[] = [
   // Everyone's landing page: the work waiting for them. No permission — it
   // shows only the cards the signed-in user may act on.
-  { to: '/home', label: 'My work', icon: <Home size={16} />, hue: 'var(--module-dashboard)' },
+  { to: '/home', label: 'My work', icon: <Home size={16} />, hue: 'var(--module-home)' },
   { to: '/dashboard', label: 'Management analysis', icon: <LayoutDashboard size={16} />, permission: 'dashboard.view', hue: 'var(--module-dashboard)' },
   {
     label: 'Masters', icon: <Database size={16} />, base: '/masters', hue: 'var(--module-master)',
@@ -108,7 +108,7 @@ export const NAV: NavEntry[] = [
     to: '/gstin-lookup',
     label: 'GSTIN Lookup',
     icon: <ShieldCheck size={16} />,
-    hue: 'var(--module-master)',
+    hue: 'var(--module-gstin)',
     ...SCREEN_ACCESS['/gstin-lookup'],
   },
   {
@@ -138,7 +138,7 @@ export const NAV: NavEntry[] = [
     ],
   },
   // A group with one child is just a link.
-  { to: '/qc', label: 'Quality control', icon: <ShieldCheck size={16} />, permission: 'qc.view', hue: 'var(--module-grn)' },
+  { to: '/qc', label: 'Quality control', icon: <ShieldCheck size={16} />, permission: 'qc.view', hue: 'var(--module-qc)' },
   {
     label: 'Requisition', icon: <PackageCheck size={16} />, base: '/requisitions', hue: 'var(--module-requisition)',
     items: [

@@ -3,29 +3,24 @@
     <!-- Deep burnt orange / dark electric orange gradient -->
     <linearGradient id="darkElectricOrange" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#c2410c"/>
-      <stop offset="45%" stop-color="#b43403"/>
+      <stop offset="40%" stop-color="#b43403"/>
       <stop offset="100%" stop-color="#7c2d12"/>
     </linearGradient>
-    <filter id="boltShadow" x="-10%" y="-10%" width="130%" height="130%">
-      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000000" flood-opacity="0.45"/>
-    </filter>
   </defs>
 
   <!-- Dark burnt orange rounded badge -->
   <rect width="64" height="64" rx="14" fill="url(#darkElectricOrange)"/>
   
   <!-- Subtle inner edge highlight -->
-  <rect x="1" y="1" width="62" height="62" rx="13" fill="none" stroke="rgba(255, 255, 255, 0.2)" stroke-width="1.5"/>
-  <rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="rgba(0, 0, 0, 0.25)" stroke-width="1"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="12.5" fill="none" stroke="rgba(255, 255, 255, 0.24)" stroke-width="1.5"/>
 
-  <!-- High-contrast crisp electric lightning bolt -->
+  <!-- High-contrast, bold, thick pure white electric lightning bolt -->
   <polygon
-    points="36,7 17,34 32,34 26,57 47,27 33,27"
+    points="38,4 14,33 32,33 25,60 50,27 33,27"
     fill="#ffffff"
     stroke="#ffffff"
-    stroke-width="1.5"
+    stroke-width="2.5"
     stroke-linejoin="round"
     stroke-linecap="round"
-    filter="url(#boltShadow)"
   />
 </svg>

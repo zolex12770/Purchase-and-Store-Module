@@ -48,11 +48,11 @@ function formatValue(value: string | number, unit: MetricValue['unit']): string 
 
 /** Family rail + icon. An inverse metric (pending, overdue, rejection) takes the pending family. */
 const FAMILY: Record<MetricValue['unit'], { rail: string; icon: ReactNode }> = {
-  currency: { rail: 'var(--grad-neutral)', icon: <IndianRupee size={16} /> },
-  quantity: { rail: 'var(--grad-info)', icon: <Package size={16} /> },
-  count:    { rail: 'var(--grad-neutral)', icon: <Hash size={16} /> },
-  days:     { rail: 'var(--grad-info)', icon: <Clock size={16} /> },
-  percent:  { rail: 'var(--grad-positive)', icon: <Percent size={16} /> },
+  currency: { rail: 'linear-gradient(90deg, #c5a059 0%, #d4af37 50%, #e5c158 100%)', icon: <IndianRupee size={16} /> },
+  quantity: { rail: 'linear-gradient(90deg, #0284c7 0%, #0ea5e9 100%)', icon: <Package size={16} /> },
+  count:    { rail: 'linear-gradient(90deg, #c2410c 0%, #ea580c 100%)', icon: <Hash size={16} /> },
+  days:     { rail: 'linear-gradient(90deg, #0d9488 0%, #14b8a6 100%)', icon: <Clock size={16} /> },
+  percent:  { rail: 'linear-gradient(90deg, #059669 0%, #10b981 100%)', icon: <Percent size={16} /> },
 };
 
 function MetricTooltip({ metric }: { metric: MetricValue }) {

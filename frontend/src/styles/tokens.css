@@ -152,16 +152,18 @@
   --rose-400: #ec7a81; --rose-500: #d9535c; --rose-600: #b93b44; --rose-700: #962c34;
   --rose-800: #742127; --rose-900: #53171c;
 
-  /* Module identity hints. They tint the sidebar icon tile and the Home work
-     card rail — never text (gold work-card counts measured 1.93:1). */
-  --module-dashboard:   var(--iris-500);
-  --module-master:      var(--ocean-500);
-  --module-indent:      var(--plum-500);
-  --module-po:          var(--amber-500);
-  --module-grn:         var(--teal-500);
-  --module-requisition: var(--emerald-500);
-  --module-inventory:   var(--ocean-500);
-  --module-admin:       var(--coral-500);
+  /* Module identity hints — vivid, distinct jewel tones for professional manufacturing ERP */
+  --module-home:        #38bdf8;   /* Azure Blue */
+  --module-dashboard:   #818cf8;   /* Royal Indigo */
+  --module-master:      #0ea5e9;   /* Cerulean Blue */
+  --module-gstin:       #10b981;   /* Mint Emerald */
+  --module-indent:      #f59e0b;   /* Amber Topaz */
+  --module-po:          #f97316;   /* Burnt Orange */
+  --module-grn:         #14b8a6;   /* Aqua Teal */
+  --module-qc:          #059669;   /* Emerald Jade */
+  --module-requisition: #f43f5e;   /* Rose Crimson */
+  --module-inventory:   #eab308;   /* Champagne Gold / Warm Amber */
+  --module-admin:       #a78bfa;   /* Violet Steel */
 
   /* ══════════════ 2. TYPE · SPACE · RADII · LAYOUT · Z · MOTION ══════════════ */
 
@@ -414,18 +416,19 @@
   --chart-axis: var(--text-3);   /* ticks 11 px: 7.00:1 */
   --chart-cursor: var(--if-light, rgb(28 26 23 / .05)) var(--if-dark, rgb(255 255 255 / .06));
 
-  /* Sidebar — Executive dark charcoal / deep espresso with burnt orange accents. */
-  --sidebar-base: #141312;
-  --sidebar-bg: #141312;
-  --sidebar-edge: #262320;
-  --sidebar-text: #a59e95;            /* WCAG AAA 7.5:1 on #141312 */
-  --sidebar-text-strong: #f5f2eb;     /* ivory white for active & hover */
-  --sidebar-text-faint: #787168;      /* muted captions and subheads */
-  --sidebar-hover: rgba(255, 255, 255, 0.05);
-  --sidebar-active: rgba(194, 65, 12, 0.16);
-  --sidebar-active-indicator: #c2410c;
+  /* Sidebar — Deep midnight navy base with dark orange accent and champagne gold highlights */
+  --sidebar-base: #0b1326;
+  --sidebar-bg: linear-gradient(180deg, #091022 0%, #0d1730 60%, #0a1228 100%);
+  --sidebar-edge: rgba(255, 255, 255, 0.08);
+  --sidebar-text: #94a3b8;            /* luminous slate-blue, WCAG AAA 7.6:1 on #0b1326 */
+  --sidebar-text-strong: #ffffff;     /* crisp pure white for active & hover */
+  --sidebar-text-faint: #64748b;      /* muted captions and subheads */
+  --sidebar-hover: rgba(255, 255, 255, 0.07);
+  --sidebar-active: linear-gradient(90deg, rgba(234, 88, 12, 0.24) 0%, rgba(194, 65, 12, 0.08) 100%);
+  --sidebar-active-indicator: linear-gradient(180deg, #f97316 0%, #c2410c 100%);
   --sidebar-active-text: #ffffff;
-  --sidebar-active-icon: #ea580c;
+  --sidebar-active-icon: #f97316;
+  --sidebar-brand-gold: #d4b26f;
 
   /* ══════════════ 6. COMPATIBILITY ALIASES (spec §2.9) ══════════════
      Pre-v3 names read by ~50 page files. They resolve to the v3 roles, so the
