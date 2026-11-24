@@ -16,6 +16,12 @@ import {
 import { NotFoundError, ConflictError } from '../../core/errors.js';
 import { requirePermission } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
+import {
+  listExceptions, getException, planCorrection, applyCorrection,
+  confirmNewSupplier, dismissException, previewStrongProposals,
+  applyStrongProposals, scanSupplierMapping, verifySupplierMapping,
+  exceptionListSchema, type ExceptionListQuery,
+} from './supplier-mapping.js';
 
 const router = Router();
 
@@ -31,6 +37,7 @@ const SORTABLE: Record<string, string> = {
 /** The list's query; its Export accepts exactly the same (io/datasets.ts). */
 export const listSchema = listQuerySchema.extend({
   isActive: z.enum(['true', 'false']).optional(),
+  verificationStatus: z.enum(['VERIFIED', 'UNVERIFIED', 'MERGED']).optional(),
   state: z.string().trim().max(100).optional(),
   city: z.string().trim().max(100).optional(),
 });
@@ -40,6 +47,7 @@ export function buildSupplierFilter(q: z.infer<typeof listSchema>): SqlBuilder {
   const b = new SqlBuilder();
   b.addRaw('s.deleted_at IS NULL');
   if (q.isActive) b.addRaw(`s.is_active = ${q.isActive === 'true' ? 'TRUE' : 'FALSE'}`);
+  if (q.verificationStatus) b.add('s.verification_status = ?', q.verificationStatus);
   b.add('lower(s.state) = lower(?)', q.state);
   b.add('lower(s.city) = lower(?)', q.city);
   if (q.search) {
@@ -111,7 +119,7 @@ router.get(
     const rows = await query(
       `SELECT s.id, s.supplier_code, s.supplier_name, s.address, s.state, s.city, s.country,
               s.mobile_no, s.email, s.gst_no, s.payment_terms, s.currency_code,
-              s.contact_person, s.pin_code, s.is_active,
+              s.contact_person, s.pin_code, s.is_active, s.verification_status, s.origin,
               s.gst_return_type, s.account_group, s.quality_person_name, s.quality_person_mobile, s.quality_person_email,
               s.created_at, s.updated_at,
               COALESCE(p.po_count, 0)::int   AS po_count,
@@ -182,6 +190,7 @@ router.get(
     const s = await queryOne<Record<string, unknown>>(
       `SELECT id, supplier_code, supplier_name, address, state, city, country,
               mobile_no, email, gst_no, payment_terms, currency_code, contact_person, pin_code, is_active,
+              verification_status, origin,
               gst_return_type, account_group, quality_person_name, quality_person_mobile, quality_person_email
          FROM suppliers WHERE id = $1 AND deleted_at IS NULL`,
       [id],
@@ -205,6 +214,8 @@ router.get(
       contactPerson: s.contact_person,
       pinCode: s.pin_code,
       isActive: s.is_active,
+      verificationStatus: s.verification_status,
+      origin: s.origin,
       gstReturnType: s.gst_return_type,
       gst_return_type: s.gst_return_type,
       accountGroup: s.account_group,
@@ -216,6 +227,189 @@ router.get(
       qualityPersonEmail: s.quality_person_email,
       quality_person_email: s.quality_person_email,
     });
+  }),
+);
+
+/* ── Supplier mapping exceptions (WP-SUP) ──────────────────────────────────── */
+
+router.get(
+  '/exceptions/unverified-count',
+  requirePermission('supplier.view'),
+  asyncHandler(async (_req, res) => {
+    const unverified = await queryOne<{ n: string }>(
+      "SELECT COUNT(*)::int AS n FROM suppliers WHERE verification_status = 'UNVERIFIED' AND deleted_at IS NULL",
+    );
+    const openExceptions = await queryOne<{ n: string }>(
+      "SELECT COUNT(*)::int AS n FROM supplier_mapping_exceptions WHERE status = 'OPEN'",
+    );
+    sendOk(res, {
+      unverifiedSuppliers: Number(unverified?.n ?? 0),
+      openExceptions: Number(openExceptions?.n ?? 0),
+    });
+  }),
+);
+
+router.get(
+  '/exceptions/preview-proposals',
+  requirePermission('supplier.view'),
+  asyncHandler(async (_req, res) => {
+    const result = await withTransaction((tx) => previewStrongProposals(tx));
+    sendOk(res, result);
+  }),
+);
+
+router.post(
+  '/exceptions/apply-proposals',
+  requirePermission('supplier.approve'),
+  validateBody(z.object({
+    exceptionIds: z.array(z.coerce.number().int().positive()).min(1),
+    selectionHash: z.string().trim().min(1),
+    note: z.string().trim().max(500).default('Strong proposals applied'),
+  })),
+  asyncHandler(async (req, res) => {
+    const body = req.body as { exceptionIds: number[]; selectionHash: string; note: string };
+    const actor = actorFrom(req);
+    const result = await withTransaction((tx) =>
+      applyStrongProposals(tx, body, actor, req.user!.id),
+    );
+    sendOk(res, result);
+  }),
+);
+
+router.get(
+  '/exceptions/verify',
+  requirePermission('supplier.view'),
+  asyncHandler(async (_req, res) => {
+    const result = await verifySupplierMapping();
+    sendOk(res, result);
+  }),
+);
+
+router.post(
+  '/exceptions/scan',
+  requirePermission('supplier.approve'),
+  asyncHandler(async (req, res) => {
+    const actor = actorFrom(req);
+    const result = await scanSupplierMapping({ dryRun: false, reader: null, actor });
+    sendOk(res, result);
+  }),
+);
+
+router.get(
+  '/exceptions',
+  requirePermission('supplier.view'),
+  validateQuery(exceptionListSchema),
+  asyncHandler(async (_req, res) => {
+    const q = parsedQuery<ExceptionListQuery>(res);
+    const result = await listExceptions(q);
+    sendPage(res, result.rows, result.total, q.page, q.pageSize, {
+      statusCounts: result.totals.byStatus,
+      totals: result.totals,
+    });
+  }),
+);
+
+router.get(
+  '/exceptions/:id',
+  requirePermission('supplier.view'),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const doc = await getException(id);
+    if (!doc) throw NotFoundError('Supplier exception');
+    sendOk(res, doc);
+  }),
+);
+
+router.post(
+  '/exceptions/:id/plan',
+  requirePermission('supplier.view'),
+  validateBody(z.object({
+    targetSupplierId: z.coerce.number().int().positive(),
+    expectedOriginalSupplierId: z.coerce.number().int().positive(),
+  })),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const { targetSupplierId, expectedOriginalSupplierId } = req.body as {
+      targetSupplierId: number; expectedOriginalSupplierId: number;
+    };
+    const plan = await withTransaction((tx) =>
+      planCorrection(tx, id, targetSupplierId, expectedOriginalSupplierId),
+    );
+    sendOk(res, plan);
+  }),
+);
+
+router.post(
+  '/exceptions/:id/correct',
+  requirePermission('supplier.approve'),
+  validateBody(z.object({
+    targetSupplierId: z.coerce.number().int().positive(),
+    expectedOriginalSupplierId: z.coerce.number().int().positive(),
+    note: z.string().trim().min(1, 'Reason or note is required for correction.').max(500),
+  })),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const { targetSupplierId, expectedOriginalSupplierId, note } = req.body as {
+      targetSupplierId: number; expectedOriginalSupplierId: number; note: string;
+    };
+    const actor = actorFrom(req);
+    const result = await withTransaction(async (tx) => {
+      const plan = await planCorrection(tx, id, targetSupplierId, expectedOriginalSupplierId);
+      return applyCorrection(tx, plan, note, actor, req.user!.id);
+    });
+    sendOk(res, result);
+  }),
+);
+
+router.post(
+  '/exceptions/:id/confirm-new',
+  requirePermission('supplier.approve'),
+  validateBody(z.object({
+    supplierName: z.string().trim().min(1, 'Company name is required.').max(200),
+    address: z.string().trim().default(''),
+    state: z.string().trim().default(''),
+    city: z.string().trim().default(''),
+    country: z.string().trim().default('India'),
+    mobileNo: z.string().trim().default(''),
+    email: z.string().trim().default(''),
+    gstNo: z.string().trim().default(''),
+    gstExemptReason: z.string().trim().optional(),
+    paymentTerms: z.string().trim().default(''),
+    currencyCode: z.string().trim().default('INR'),
+    contactPerson: z.string().trim().default(''),
+    pinCode: z.string().trim().default(''),
+    notes: z.string().trim().default(''),
+    gstReturnType: z.string().trim().default(''),
+    accountGroup: z.string().trim().default(''),
+    qualityPersonName: z.string().trim().default(''),
+    qualityPersonMobile: z.string().trim().default(''),
+    qualityPersonEmail: z.string().trim().default(''),
+    note: z.string().trim().min(1, 'Confirmation note is required.').max(500),
+  })),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const actor = actorFrom(req);
+    const result = await withTransaction((tx) =>
+      confirmNewSupplier(tx, id, req.body, actor, req.user!.id, generateSupplierCode),
+    );
+    sendOk(res, result);
+  }),
+);
+
+router.post(
+  '/exceptions/:id/dismiss',
+  requirePermission('supplier.approve'),
+  validateBody(z.object({
+    note: z.string().trim().min(1, 'Dismissal reason is required.').max(500),
+  })),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const { note } = req.body as { note: string };
+    const actor = actorFrom(req);
+    const result = await withTransaction((tx) =>
+      dismissException(tx, id, note, actor, req.user!.id),
+    );
+    sendOk(res, result);
   }),
 );
 

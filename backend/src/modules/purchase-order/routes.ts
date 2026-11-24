@@ -42,6 +42,7 @@ import {
 import { toQty, toRate, toNumeric, dec, lineAmount } from '../../domain/money.js';
 import { loadCompanySettings } from '../../domain/company.js';
 import { itemLineScope } from '../../domain/item-scope.js';
+import { assertSupplierUsable } from '../masters/supplier-mapping.js';
 
 const router = Router();
 
@@ -822,12 +823,7 @@ router.post(
     const hasSources = body.lines.some((l) => l.sources.length > 0);
 
     const id = await withTransaction(async (tx) => {
-      const supplier = await txQueryOne<{
-        id: number; supplier_name: string; payment_terms: string; currency_code: string;
-        is_active: boolean;
-      }>(tx, 'SELECT * FROM suppliers WHERE id = $1 AND deleted_at IS NULL', [body.supplierId]);
-      if (!supplier) throw ValidationError('The selected supplier does not exist.', [{ field: 'supplierId', message: 'Not found.' }]);
-      if (!supplier.is_active) throw BusinessRuleError(`${supplier.supplier_name} is inactive and cannot receive purchase orders.`);
+      const supplier = await assertSupplierUsable(tx, body.supplierId, 'for a purchase order');
 
       let effectivePoTypeId = body.poTypeId ?? null;
       if (hasSources) {
@@ -924,8 +920,8 @@ router.put(
     const body = req.body as PoBody;
     const userId = req.user!.id;
 
-    const before = await queryOne<{ po_no: string; status: PoStatus }>(
-      'SELECT po_no, status FROM purchase_order_headers WHERE id = $1', [id],
+    const before = await queryOne<{ po_no: string; status: PoStatus; supplier_id: number }>(
+      'SELECT po_no, status, supplier_id FROM purchase_order_headers WHERE id = $1', [id],
     );
     if (!before) throw NotFoundError('Purchase order');
     assertPoEditable(before.status, before.po_no);
@@ -938,6 +934,10 @@ router.put(
     await withTransaction(async (tx) => {
       // Lock the header so no GRN can post against it mid-edit.
       await tx.query('SELECT id FROM purchase_order_headers WHERE id = $1 FOR UPDATE', [id]);
+
+      if (body.supplierId !== before.supplier_id || issuing) {
+        await assertSupplierUsable(tx, body.supplierId, issuing ? 'to issue a purchase order' : 'for a purchase order');
+      }
 
       const hasSources = body.lines.some((l) => l.sources.length > 0);
 
@@ -1069,10 +1069,11 @@ router.post(
   asyncHandler(async (req, res) => {
     const id = idParam(req);
     const result = await withTransaction(async (tx) => {
-      const po = await txQueryOne<{ po_no: string; status: PoStatus }>(
-        tx, 'SELECT po_no, status FROM purchase_order_headers WHERE id = $1 FOR UPDATE', [id],
+      const po = await txQueryOne<{ po_no: string; status: PoStatus; supplier_id: number }>(
+        tx, 'SELECT po_no, status, supplier_id FROM purchase_order_headers WHERE id = $1 FOR UPDATE', [id],
       );
       if (!po) throw NotFoundError('Purchase order');
+      await assertSupplierUsable(tx, po.supplier_id, 'to issue a purchase order');
       // Issue is the DRAFT -> OPEN step and nothing else. The transition table
       // also allows "back to OPEN" from PARTIALLY_RECEIVED / COMPLETED /
       // SHORT_CLOSED, but those exist for the SYSTEM (a cancelled GRN lowering
