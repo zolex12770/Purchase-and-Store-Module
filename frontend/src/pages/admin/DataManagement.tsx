@@ -20,6 +20,7 @@ import { api } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { LinkStoreGrnsPanel } from './LinkStoreGrnsPanel';
+import { IntegrityPanel } from './IntegrityPanel';
 import { PageHeader } from '../../layout/AppShell';
 import {
   Button, Card, CardBody, CardHeader, Input, Select, Badge, LoadingBlock,
@@ -600,6 +601,9 @@ export default function DataManagement() {
           )}
         </CardBody>
       </Card>
+
+      {/* Read-only data integrity report (WP-INTEG): runs on request, changes nothing. */}
+      <IntegrityPanel />
 
       {/* Repair: link the store's imported GRNs to their POs (the API is Super Admin only). */}
       {isSuperAdmin && <LinkStoreGrnsPanel />}

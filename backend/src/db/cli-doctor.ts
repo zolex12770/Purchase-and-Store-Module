@@ -1,62 +1,44 @@
 /**
- * CLI: diagnose the database. `npm run db:doctor`
+ * CLI: diagnose the database. `npm run db:doctor` (`-- --json` prints only the
+ * integrity report, as JSON — the same object GET /admin/data-management/integrity returns).
  *
  * Answers the two questions an operator actually has when something looks wrong:
  * "can the database be opened?" and "is the data self-consistent?" — and, when
  * the answer is no, says exactly what to do next.
+ *
+ * The integrity checks are the shared registry of domain/integrity-checks.ts, so the
+ * doctor and the Data Management integrity report always count the same thing. The
+ * eight ADR-005 invariants (marked `invariant`) decide the exit code, as before; every
+ * other check is printed as a finding to review.
  */
 import fs from 'node:fs';
-import path from 'node:path';
 import { ensureStorageDirs, env, paths } from '../config/env.js';
-import { getDatabase, closeDatabase, databaseLabel, inspectDirectoryLock } from './driver.js';
+import { getDatabase, closeDatabase, databaseLabel, inspectDirectoryLock, type Database } from './driver.js';
 import { query } from './index.js';
+import { runIntegrityChecks, type IntegrityReport } from '../domain/integrity-checks.js';
+
+/** `--json`: print only the integrity report as JSON (machine-readable). */
+const JSON_MODE = process.argv.includes('--json');
 
 /* Plain console output: this is a diagnostic tool, not application logging. */
-const ok = (m: string) => console.log(`  \x1b[32m✓\x1b[0m ${m}`);
-const bad = (m: string) => console.log(`  \x1b[31m✗\x1b[0m ${m}`);
-const info = (m: string) => console.log(`    ${m}`);
-
-/** Invariants that must hold in a healthy database (ADR-005). */
-const INTEGRITY_CHECKS: [string, string][] = [
-  ['No indent line is over-ordered',
-   'SELECT COUNT(*)::int AS n FROM v_indent_line_balance WHERE ordered_qty > indent_qty'],
-  ['No PO line is over-received',
-   'SELECT COUNT(*)::int AS n FROM v_po_line_balance WHERE received_qty > po_qty'],
-  ['No negative pending quantities',
-   `SELECT (SELECT COUNT(*) FROM v_indent_line_balance WHERE pending_qty < 0)
-         + (SELECT COUNT(*) FROM v_po_line_balance WHERE pending_grn_qty < 0) AS n`],
-  ['Stored PO status matches the derived status',
-   'SELECT COUNT(*)::int AS n FROM v_po_header_balance WHERE status <> derived_status'],
-  ['Generated money columns are consistent',
-   `SELECT COUNT(*)::int AS n FROM purchase_order_lines
-     WHERE final_rate <> round(rate * (1 - discount_pct/100), 4)
-        OR amount <> round(po_qty * round(rate * (1 - discount_pct/100), 4), 2)`],
-  ['Every rejected indent carries a reason',
-   `SELECT COUNT(*)::int AS n FROM purchase_indent_headers
-     WHERE status = 'REJECTED' AND (rejection_reason IS NULL OR trim(rejection_reason) = '')`],
-  ['Every PO source points at an approved indent',
-   `SELECT COUNT(*)::int AS n FROM po_indent_sources pis
-      JOIN purchase_indent_headers ih ON ih.id = pis.indent_id
-     WHERE ih.status NOT IN ('APPROVED','CLOSED')`],
-  ['At least one active Super Admin exists',
-   `SELECT CASE WHEN COUNT(*) = 0 THEN 1 ELSE 0 END AS n
-      FROM users u JOIN user_roles ur ON ur.user_id = u.id
-      JOIN roles r ON r.id = ur.role_id
-     WHERE r.code = 'SUPER_ADMIN' AND u.is_active AND u.deleted_at IS NULL`],
-];
+const out = (m: string) => { if (!JSON_MODE) console.log(m); };
+const ok = (m: string) => out(`  \x1b[32m✓\x1b[0m ${m}`);
+const bad = (m: string) => out(`  \x1b[31m✗\x1b[0m ${m}`);
+const warn = (m: string) => out(`  \x1b[33m!\x1b[0m ${m}`);
+const info = (m: string) => out(`    ${m}`);
 
 async function main(): Promise<void> {
   ensureStorageDirs();
 
-  console.log('\nZOLEX database doctor');
-  console.log('─'.repeat(60));
-  console.log(`Driver   : ${env.DB_DRIVER}`);
-  console.log(`Location : ${databaseLabel()}`);
-  console.log(`Backups  : ${paths.backups}`);
-  console.log('─'.repeat(60));
+  out('\nZOLEX database doctor');
+  out('─'.repeat(60));
+  out(`Driver   : ${env.DB_DRIVER}`);
+  out(`Location : ${databaseLabel()}`);
+  out(`Backups  : ${paths.backups}`);
+  out('─'.repeat(60));
 
   /* ── Storage ──────────────────────────────────────────────────────────── */
-  console.log('\nStorage');
+  out('\nStorage');
   if (env.DB_DRIVER === 'pglite') {
     const exists = fs.existsSync(paths.database);
     exists ? ok(`Data directory exists: ${paths.database}`) : bad('Data directory does not exist yet');
@@ -85,13 +67,15 @@ async function main(): Promise<void> {
   else bad('No backups exist — create one from Admin → Backup & Restore');
 
   /* ── Connectivity ─────────────────────────────────────────────────────── */
-  console.log('\nConnectivity');
+  out('\nConnectivity');
+  let db: Database;
   try {
-    await getDatabase();
+    db = await getDatabase();
     ok('Database opens successfully');
   } catch (err) {
     bad('Database CANNOT be opened');
-    console.log(`\n${err instanceof Error ? err.message : String(err)}\n`);
+    // Always shown, also in --json mode: the caller must learn why there is no report.
+    console.error(`\n${err instanceof Error ? err.message : String(err)}\n`);
     process.exit(1);
   }
 
@@ -108,7 +92,7 @@ async function main(): Promise<void> {
   }
 
   /* ── Volumes ──────────────────────────────────────────────────────────── */
-  console.log('\nRecord counts');
+  out('\nRecord counts');
   for (const t of ['users', 'suppliers', 'items', 'purchase_indent_headers',
     'purchase_order_headers', 'grn_headers', 'audit_logs']) {
     try {
@@ -120,25 +104,38 @@ async function main(): Promise<void> {
   }
 
   /* ── Integrity ────────────────────────────────────────────────────────── */
-  console.log('\nData integrity');
+  // A check that could not run is a failure too: the doctor would otherwise claim
+  // something it did not verify.
+  const report: IntegrityReport = await runIntegrityChecks(db);
+  if (JSON_MODE) process.stdout.write(`${JSON.stringify(report)}\n`);
+
   let failures = 0;
-  for (const [label, sql] of INTEGRITY_CHECKS) {
-    try {
-      const rows = await query<{ n: number }>(sql);
-      const n = Number(rows[0]?.n ?? 0);
-      if (n === 0) ok(label);
-      else { bad(`${label} — ${n} violation(s)`); failures++; }
-    } catch (err) {
-      bad(`${label} — check could not run: ${err instanceof Error ? err.message.split('\n')[0] : String(err)}`);
+  out('\nData integrity — invariants (ADR-005)');
+  for (const r of report.checks.filter((c) => c.invariant)) {
+    if (r.status === 'OK') ok(r.label);
+    else if (r.status === 'ERROR') { bad(`${r.label} — ${r.note}`); failures++; }
+    else {
+      bad(`${r.label} — ${r.count} violation(s), e.g. ${r.samples.map((x) => x.docNo).join(', ')}`);
       failures++;
     }
   }
 
-  console.log('\n' + '─'.repeat(60));
+  out('\nData integrity — findings to review (Admin → Data Management → Data integrity)');
+  for (const r of report.checks.filter((c) => !c.invariant && c.status !== 'NOT_VERIFIED')) {
+    if (r.status === 'OK') ok(`${r.code}: ${r.label}`);
+    else if (r.status === 'FINDINGS') {
+      warn(`${r.code}: ${r.label} — ${r.count} ${r.unit}, e.g. ${r.samples.slice(0, 3).map((x) => x.docNo).join(', ')}`);
+    } else { bad(`${r.code}: ${r.label} — ${r.note}`); failures++; }
+  }
+
+  out('\nNot verified here (needs the Google sheets)');
+  for (const r of report.checks.filter((c) => c.status === 'NOT_VERIFIED')) info(`${r.label}: ${r.note}`);
+
+  out('\n' + '─'.repeat(60));
   if (failures === 0) {
-    console.log('\x1b[32mAll checks passed. The database is healthy.\x1b[0m\n');
+    out(`\x1b[32mAll invariants hold.\x1b[0m ${report.summary.withFindings} finding(s) to review.\n`);
   } else {
-    console.log(`\x1b[31m${failures} check(s) failed.\x1b[0m Investigate before relying on reports.\n`);
+    out(`\x1b[31m${failures} check(s) failed.\x1b[0m Investigate before relying on reports.\n`);
   }
 
   await closeDatabase();
