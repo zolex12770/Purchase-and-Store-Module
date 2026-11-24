@@ -84,6 +84,7 @@ interface PoLineDraft {
   itemCode: string;
   itemDescription: string;
   itemSpecification: string;
+  hsnCode: string;
   indentQty: string | null;
   poQty: string;
   uomId: number | null;
@@ -138,10 +139,14 @@ interface PoPayload {
   paymentTerms: string;
   issue: boolean;
   deliveryDate: string | null;
+  additionalExpectedDate?: string | null;
   remarks: string;
+  freightGstPct?: number;
+  packingGstPct?: number;
+  insuranceGstPct?: number;
   lines: {
     id?: number; itemId: number | null; poQty: string; uomId: number | null; rate: string; discountPct: string; gstPct: string;
-    itemSpecification: string; remarks: string; deliveryDate: string | null; sources: { indentLineId: number; consumedQty: string }[];
+    itemSpecification: string; remarks: string; deliveryDate: string | null; hsnCode?: string; sources: { indentLineId: number; consumedQty: string }[];
   }[];
   discount: Charge;
   freight: Charge;
@@ -159,7 +164,7 @@ const byIndentAge = (a: EligibleLine, b: EligibleLine) =>
 const newLine = (): PoLineDraft => ({
   uid: `L${Date.now()}${Math.round(performance.now() * 1000) % 1000}`,
   id: null, receivedQty: '0',
-  itemId: null, itemCode: '', itemDescription: '', itemSpecification: '',
+  itemId: null, itemCode: '', itemDescription: '', itemSpecification: '', hsnCode: '',
   indentQty: null, poQty: '', uomId: null, uomCode: null, rate: '', discountPct: '0', gstPct: '0',
   remarks: '',
   liveQty: null, pendingGrnQty: null,
@@ -179,9 +184,10 @@ const amountOf = (q: string, rate: string, disc: string) =>
  * percentage-writes-amount-writes-percentage update loop.
  */
 function ChargeRow({
-  label, charge, onChange, base, amount, negative,
+  label, charge, onChange, base, amount, negative, gstPct, onGstChange,
 }: {
   label: string; charge: Charge; onChange: (c: Charge) => void; base: number; amount: number; negative?: boolean;
+  gstPct?: string; onGstChange?: (gst: string) => void;
 }) {
   const pct = chargePercentOf(charge, base);
   return (
@@ -204,6 +210,20 @@ function ChargeRow({
           ? `= ${negative ? '−' : ''}${money(amount)}`
           : `= ${pct.toFixed(2)}%`}
       </span>
+      {gstPct !== undefined && onGstChange ? (
+        <div className="row items-center" style={{ gap: 4 }}>
+          <Input
+            numeric type="number" step="0.01" min="0" max="100" className="input-sm"
+            style={{ width: 65 }}
+            value={gstPct}
+            placeholder="18"
+            onChange={(e) => onGstChange(e.target.value)}
+          />
+          <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>% GST</span>
+        </div>
+      ) : (
+        <span />
+      )}
     </div>
   );
 }
@@ -242,6 +262,7 @@ export default function PoForm() {
   // What the last Select All did: how many it ticked and what it left out, and why.
   const [selectNote, setSelectNote] = useState<string | null>(null);
   const [expectedDate, setExpectedDate] = useState('');
+  const [additionalExpectedDate, setAdditionalExpectedDate] = useState('');
   const [poDate, setPoDate] = useState(today());
   // PO Type is its own field, stored in its own column (purchase_order_headers.po_type_id).
   const [poTypeId, setPoTypeId] = useState<number | null>(null);
@@ -259,8 +280,11 @@ export default function PoForm() {
   const [lines, setLines] = useState<PoLineDraft[]>([]);
   const [discount, setDiscount] = useState<Charge>(emptyCharge());
   const [freight, setFreight] = useState<Charge>(emptyCharge());
+  const [freightGstPct, setFreightGstPct] = useState('18');
   const [packing, setPacking] = useState<Charge>(emptyCharge());
+  const [packingGstPct, setPackingGstPct] = useState('18');
   const [insurance, setInsurance] = useState<Charge>(emptyCharge());
+  const [insuranceGstPct, setInsuranceGstPct] = useState('18');
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [historyItemId, setHistoryItemId] = useState<number | null>(null);
 
@@ -471,6 +495,7 @@ export default function PoForm() {
           itemCode: c.itemCode,
           itemDescription: c.itemDescription,
           itemSpecification: old?.itemSpecification ?? c.itemSpecification,
+          hsnCode: old?.hsnCode ?? '',
           indentQty: c.indentQty,
           poQty: sameSources ? old!.poQty : c.poQty,
           uomId: c.uomId,
@@ -512,20 +537,20 @@ export default function PoForm() {
     let cancelled = false;
     void Promise.allSettled(
       wanted.map((itemId) => fetchItemProfile(itemId)
-        .then((p) => [itemId, p.live.liveStockQty, p.live.pendingGrnQty] as const)),
+        .then((p) => [itemId, p.live.liveStockQty, p.live.pendingGrnQty, p.hsnCode] as const)),
     ).then((results) => {
       if (cancelled) return;
-      const byItem = new Map<number, { live: string; pending: string }>();
+      const byItem = new Map<number, { live: string; pending: string; hsnCode: string }>();
       for (const r of results) {
         if (r.status !== 'fulfilled') continue;
-        const [itemId, live, pending] = r.value;
-        byItem.set(itemId, { live, pending });
+        const [itemId, live, pending, hsnCode] = r.value;
+        byItem.set(itemId, { live, pending, hsnCode: hsnCode || '' });
       }
       const attempted = new Set(wanted);
       setLines((ls) => ls.map((l) => {
         if (!l.itemId) return l;
         const got = byItem.get(l.itemId);
-        if (got) return { ...l, liveQty: got.live, pendingGrnQty: got.pending };
+        if (got) return { ...l, liveQty: got.live, pendingGrnQty: got.pending, hsnCode: l.hsnCode || got.hsnCode };
         // Asked for and did not get. Recording the attempt as an empty value
         // rather than leaving it null matters: null means "still to fetch", so
         // one failed request would otherwise be retried forever.
@@ -592,6 +617,7 @@ export default function PoForm() {
                 itemId: p.id, itemCode: p.itemCode, itemDescription: p.itemDescription,
                 itemSpecification: p.itemSpecification, uomId: p.uomId, uomCode: p.uomCode,
                 rate: p.live.lastPurchaseRate ?? p.standardRate ?? '',
+                hsnCode: p.hsnCode || '',
                 liveQty: p.live.liveStockQty,
                 pendingGrnQty: p.live.pendingGrnQty,
               }
@@ -614,15 +640,17 @@ export default function PoForm() {
     if (!existing.data) return;
     const d = existing.data as {
       po_date: string; po_type_id: number | null; supplier_id: number; source_mode: string;
-      payment_terms?: string; delivery_date?: string | null; currency_code?: string; remarks?: string;
+      payment_terms?: string; delivery_date?: string | null; additional_expected_date?: string | null; currency_code?: string; remarks?: string;
       supplier_name?: string; supplier_code?: string; supplier_address?: string; supplier_city?: string;
       supplier_state?: string; supplier_gst?: string; supplier_mobile?: string; supplier_email?: string;
       discount_mode?: ChargeMode; discount_value?: string; freight_mode?: ChargeMode; freight_value?: string;
       packing_mode?: ChargeMode; packing_value?: string; insurance_mode?: ChargeMode; insurance_value?: string;
-      lines: (Record<string, unknown> & { sources?: Record<string, unknown>[]; po_line_id: number; received_qty?: string })[];
+      freight_gst_pct?: string | number; packing_gst_pct?: string | number; insurance_gst_pct?: string | number;
+      lines: (Record<string, unknown> & { sources?: Record<string, unknown>[]; po_line_id: number; received_qty?: string; hsn_code?: string })[];
     };
     setPoDate(String(d.po_date).slice(0, 10));
     setExpectedDate(d.delivery_date ? String(d.delivery_date).slice(0, 10) : '');
+    setAdditionalExpectedDate(d.additional_expected_date ? String(d.additional_expected_date).slice(0, 10) : '');
     setPoTypeId(d.po_type_id);
     setSupplierId(d.supplier_id);
     setSelectedSupplier({
@@ -639,8 +667,11 @@ export default function PoForm() {
     setMode(d.source_mode === 'INDENT' ? 'indent' : 'direct');
     setDiscount({ mode: d.discount_mode ?? 'PERCENTAGE', value: String(d.discount_value ?? '0') });
     setFreight({ mode: d.freight_mode ?? 'PERCENTAGE', value: String(d.freight_value ?? '0') });
+    if (d.freight_gst_pct != null) setFreightGstPct(String(d.freight_gst_pct));
     setPacking({ mode: d.packing_mode ?? 'PERCENTAGE', value: String(d.packing_value ?? '0') });
+    if (d.packing_gst_pct != null) setPackingGstPct(String(d.packing_gst_pct));
     setInsurance({ mode: d.insurance_mode ?? 'PERCENTAGE', value: String(d.insurance_value ?? '0') });
+    if (d.insurance_gst_pct != null) setInsuranceGstPct(String(d.insurance_gst_pct));
     setLines(
       (d.lines ?? []).map((l, i) => ({
         uid: `E${i}`,
@@ -650,6 +681,7 @@ export default function PoForm() {
         itemCode: String(l.item_code ?? ''),
         itemDescription: String(l.item_description ?? ''),
         itemSpecification: String(l.item_specification ?? ''),
+        hsnCode: String(l.hsn_code ?? ''),
         indentQty: indentQtyOfSources((l.sources ?? []) as unknown as SavedSource[]),
         poQty: String(l.po_qty ?? ''),
         uomId: l.uom_id ? Number(l.uom_id) : null,
@@ -716,9 +748,12 @@ export default function PoForm() {
     const charges = computePoTotals({
       lines: lines.map((l) => ({ amount: amountOf(l.poQty, l.rate, l.discountPct), gstPct: Number(l.gstPct || 0) })),
       discount, freight, packing, insurance,
+      freightGstPct: Number(freightGstPct || 0),
+      packingGstPct: Number(packingGstPct || 0),
+      insuranceGstPct: Number(insuranceGstPct || 0),
     });
     return { gross, quantity, lineDiscount: gross - charges.subtotal, ...charges };
-  }, [lines, discount, freight, packing, insurance]);
+  }, [lines, discount, freight, packing, insurance, freightGstPct, packingGstPct, insuranceGstPct]);
 
   const validLines = lines.filter((l) => l.itemId && Number(l.poQty) > 0 && l.rate !== '');
   const distinctIndents = new Set(lines.flatMap((l) => l.sources.map((s) => s.indentNo)));
@@ -733,7 +768,11 @@ export default function PoForm() {
   const buildPayload = (issue: boolean): PoPayload => ({
     poDate, poTypeId, supplierId, paymentTerms, issue,
     deliveryDate: expectedDate || null,
+    additionalExpectedDate: additionalExpectedDate || null,
     remarks: remarks.trim(),
+    freightGstPct: Number(freightGstPct || 0),
+    packingGstPct: Number(packingGstPct || 0),
+    insuranceGstPct: Number(insuranceGstPct || 0),
     lines: validLines.map((l) => ({
       ...(l.id != null ? { id: l.id } : {}),
       itemId: l.itemId, poQty: l.poQty, uomId: l.uomId,
@@ -741,6 +780,7 @@ export default function PoForm() {
       itemSpecification: l.itemSpecification,
       remarks: l.remarks.trim(),
       deliveryDate: expectedDate || null,
+      hsnCode: l.hsnCode ? l.hsnCode.trim() : undefined,
       sources: l.sources.map((s) => ({ indentLineId: s.indentLineId, consumedQty: s.consumedQty })),
     })),
     discount, freight, packing, insurance,
@@ -790,6 +830,10 @@ export default function PoForm() {
   function attemptSave(issue: boolean) {
     const issues: Record<string, string> = {};
     if (!supplierId) issues.supplierId = 'Choose the supplier.';
+    if (!expectedDate) issues.expectedDate = 'Primary expected delivery date is required.';
+    if (additionalExpectedDate && expectedDate && additionalExpectedDate < expectedDate) {
+      issues.additionalExpectedDate = 'Additional expected date cannot be earlier than primary expected date.';
+    }
     if (validLines.length === 0) issues.lines = mode === 'indent'
       ? 'Tick at least one indent item, then enter its rate.'
       : 'Add at least one item with a quantity and a rate.';
@@ -843,7 +887,7 @@ export default function PoForm() {
   const waitingOf = (l: PoLineDraft) => l.fullSources.reduce((s, x) => s + Number(x.consumedQty), 0);
   // The check before saving shows what stays waiting on the indents (a part order) on a new PO from indents.
   const showLeft = !isEdit && mode === 'indent';
-  const reviewCols = showLeft ? 8 : 7;
+  const reviewCols = showLeft ? 9 : 8;
 
   const backToList = () => navigate('/purchase-orders');
 
@@ -1153,8 +1197,11 @@ export default function PoForm() {
             <Field label="PO no.">
               <Input value={isEdit ? String((existing.data as { po_no?: string })?.po_no ?? '') : 'Auto-generated'} disabled />
             </Field>
-            <Field label="Expected date" hint="When the material should arrive">
+            <Field label="Primary Delivery Date" required error={errors.expectedDate} hint="Mandatory primary delivery date">
               <Input type="date" value={expectedDate} min={poDate} onChange={(e) => setExpectedDate(e.target.value)} />
+            </Field>
+            <Field label="Additional Delivery Date" error={errors.additionalExpectedDate} hint="Optional second delivery date">
+              <Input type="date" value={additionalExpectedDate} min={expectedDate || poDate} onChange={(e) => setAdditionalExpectedDate(e.target.value)} />
             </Field>
             <Field label="Supplier" required error={errors.supplierId} span={2}>
               <SupplierSelect
@@ -1249,6 +1296,7 @@ export default function PoForm() {
                       <th style={{ width: 34 }}>#</th>
                       {mode === 'indent' && <th className="right" style={{ width: 90 }}>Indent Qty</th>}
                       <th style={{ width: 190 }}>Item Code</th>
+                      <th style={{ width: 100 }}>HSN Code</th>
                       <th style={{ width: 220 }}>Item Description</th>
                       <th style={{ width: 190 }}>Item Specification</th>
                       <th style={{ width: 160 }}>Remarks</th>
@@ -1290,6 +1338,16 @@ export default function PoForm() {
                                       onClick={() => setHistoryItemId(l.itemId)} />
                             )}
                           </div>
+                        </td>
+                        <td>
+                          <Input
+                            className="input-sm font-mono"
+                            value={l.hsnCode ?? ''}
+                            maxLength={8}
+                            placeholder="HSN"
+                            onChange={(e) => updateLine(l.uid, { hsnCode: e.target.value.replace(/\D/g, '').slice(0, 8) })}
+                            title="HSN code (4 to 8 digits)"
+                          />
                         </td>
                         <td className="cell-wrap cell-strong">
                           {text(l.itemDescription)}
@@ -1372,7 +1430,7 @@ export default function PoForm() {
                   </tbody>
                   <tfoot>
                     <tr>
-                      <td colSpan={mode === 'indent' ? 6 : 5}>Totals</td>
+                      <td colSpan={mode === 'indent' ? 7 : 6}>Totals</td>
                       <td className="right num">{qty(totals.quantity)}</td>
                       <td colSpan={2} className="right cell-muted" style={{ fontWeight: 400 }}>
                         Gross {money(totals.gross)} · Line discount {money(totals.lineDiscount)}
@@ -1420,12 +1478,12 @@ export default function PoForm() {
           <CardBody>
             <div className="po-charges-grid">
               <div className="po-charges-head">
-                <span>Charge</span><span>Mode</span><span>Value</span><span>Calculated</span>
+                <span>Charge</span><span>Mode</span><span>Value</span><span>Calculated</span><span>GST %</span>
               </div>
               <ChargeRow label="Discount" charge={discount} onChange={setDiscount} base={totals.subtotal} amount={totals.discountAmount} negative />
-              <ChargeRow label="Freight" charge={freight} onChange={setFreight} base={totals.subtotal} amount={totals.freightAmount} />
-              <ChargeRow label="Packing" charge={packing} onChange={setPacking} base={totals.subtotal} amount={totals.packingAmount} />
-              <ChargeRow label="Insurance" charge={insurance} onChange={setInsurance} base={totals.subtotal} amount={totals.insuranceAmount} />
+              <ChargeRow label="Freight" charge={freight} onChange={setFreight} base={totals.subtotal} amount={totals.freightAmount} gstPct={freightGstPct} onGstChange={setFreightGstPct} />
+              <ChargeRow label="Packing" charge={packing} onChange={setPacking} base={totals.subtotal} amount={totals.packingAmount} gstPct={packingGstPct} onGstChange={setPackingGstPct} />
+              <ChargeRow label="Insurance" charge={insurance} onChange={setInsurance} base={totals.subtotal} amount={totals.insuranceAmount} gstPct={insuranceGstPct} onGstChange={setInsuranceGstPct} />
             </div>
 
             <div className="po-grand-total">
@@ -1434,16 +1492,28 @@ export default function PoForm() {
                 <span className="num">{money(totals.subtotal)}</span>
               </div>
               <div className="row" style={{ justifyContent: 'space-between' }}>
-                <span className="cell-muted">GST (per line)</span>
-                <span className="num">{money(totals.totalGst)}</span>
-              </div>
-              <div className="row" style={{ justifyContent: 'space-between' }}>
                 <span className="cell-muted">Discount</span>
                 <span className="num">− {money(totals.discountAmount)}</span>
               </div>
               <div className="row" style={{ justifyContent: 'space-between' }}>
-                <span className="cell-muted">Freight + Packing + Insurance</span>
+                <span className="cell-muted">Charges (Freight + Packing + Insurance)</span>
                 <span className="num">+ {money(totals.freightAmount + totals.packingAmount + totals.insuranceAmount)}</span>
+              </div>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className="cell-muted">Taxable Amount</span>
+                <span className="num font-semibold">{money(totals.taxableAmount)}</span>
+              </div>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className="cell-muted">GST (Lines)</span>
+                <span className="num">{money(totals.totalGst)}</span>
+              </div>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className="cell-muted">GST (Charges: Freight/Packing/Insurance)</span>
+                <span className="num">{money(totals.chargesGstAmount)}</span>
+              </div>
+              <div className="row" style={{ justifyContent: 'space-between' }}>
+                <span className="cell-muted">Total GST</span>
+                <span className="num font-semibold">{money(totals.totalTaxAmount)}</span>
               </div>
               <div className="row" style={{ justifyContent: 'space-between', borderTop: '1px solid var(--border)', paddingTop: 'var(--sp-2)', marginTop: 'var(--sp-1)' }}>
                 <strong>Grand Total</strong>
@@ -1457,8 +1527,8 @@ export default function PoForm() {
       {lines.length > 0 && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 'var(--sp-3)', marginTop: 'var(--sp-4)' }}>
           <StatTile label="Total quantity" value={qty(totals.quantity)} />
-          <StatTile label="Subtotal" value={money(totals.subtotal)} />
-          <StatTile label="GST" value={money(totals.totalGst)} />
+          <StatTile label="Taxable amount" value={money(totals.taxableAmount)} />
+          <StatTile label="Total GST" value={money(totals.totalTaxAmount)} />
           <StatTile label="Grand total" value={money(totals.grandTotal)} tone="info" />
           {distinctIndents.size > 0 && (
             <StatTile label="Source indents" value={count(distinctIndents.size)} sub="Traceability retained per line" />
@@ -1532,6 +1602,7 @@ export default function PoForm() {
           { label: 'Made from', value: mode === 'indent' ? `Indent: ${[...distinctIndents].join(', ') || '—'}` : 'Direct PO (no indent)' },
           { label: 'PO date', value: formatDate(poDate) },
           { label: 'Expected date', value: expectedDate ? formatDate(expectedDate) : 'Not given' },
+          ...(additionalExpectedDate ? [{ label: 'Additional date', value: formatDate(additionalExpectedDate) }] : []),
           { label: 'PO type', value: text(poTypes.find((o) => o.value === poTypeId)?.label) },
           { label: 'Items', value: count(validLines.length) },
           { label: 'Grand total', value: money(totals.grandTotal) },
@@ -1549,6 +1620,7 @@ export default function PoForm() {
             <thead>
               <tr>
                 <th>Item</th>
+                <th style={{ width: 80 }}>HSN</th>
                 <th className="right">Qty</th>
                 <th>Unit</th>
                 {showLeft && <th className="right" title="What stays waiting on the indents after this PO">Still waiting</th>}
@@ -1570,6 +1642,7 @@ export default function PoForm() {
                       </div>
                     )}
                   </td>
+                  <td className="cell-code">{l.hsnCode || '—'}</td>
                   <td className="right num">{qty(l.poQty)}</td>
                   <td>{text(l.uomCode)}</td>
                   {showLeft && <td className="right num">{l.fullSources.length > 0 ? qty(waitingAfter(waitingOf(l), l.poQty)) : '—'}</td>}
@@ -1586,11 +1659,15 @@ export default function PoForm() {
                 <td className="right num">{money(totals.subtotal)}</td>
               </tr>
               <tr>
-                <td colSpan={reviewCols - 1} className="right">GST</td>
-                <td className="right num">{money(totals.totalGst)}</td>
+                <td colSpan={reviewCols - 1} className="right">Taxable Amount</td>
+                <td className="right num">{money(totals.taxableAmount)}</td>
               </tr>
               <tr>
-                <td colSpan={reviewCols - 1} className="right">Discount / Freight / Packing / Insurance</td>
+                <td colSpan={reviewCols - 1} className="right">Total GST (Lines + Charges)</td>
+                <td className="right num">{money(totals.totalTaxAmount)}</td>
+              </tr>
+              <tr>
+                <td colSpan={reviewCols - 1} className="right">Charges − Discount</td>
                 <td className="right num">
                   {money(totals.freightAmount + totals.packingAmount + totals.insuranceAmount - totals.discountAmount)}
                 </td>

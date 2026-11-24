@@ -14,13 +14,15 @@
  * refuses or that fails says so in place of "No item found" (C40).
  */
 import { useMemo, useState } from 'react';
-import { SearchSelect, type Option } from './ui';
+import { SearchSelect, Button, type Option } from './ui';
 import { useDebounced } from './simple';
+import { Maximize2 } from 'lucide-react';
 import { useItemSearch, useSupplierSearch, masterSearchEmptyText, type ItemOption, type SupplierOption } from '../lib/masters';
+import { ItemPickerDialog } from './ItemPickerDialog';
 
 export function ItemSelect({
   value, onChange, selectedCode, selectedDescription, placeholder = 'Type item code or name…',
-  disabled, invalid, excludeIds,
+  disabled, invalid, excludeIds, indentTypeId,
 }: {
   value: number | null;
   onChange: (id: number | null, item: ItemOption | null) => void;
@@ -32,40 +34,68 @@ export function ItemSelect({
   invalid?: boolean;
   /** Items to leave out of the results — e.g. ones already on the document. */
   excludeIds?: ReadonlySet<number>;
+  /** Optional Indent Type to filter compatible items */
+  indentTypeId?: number | null;
 }) {
   const [term, setTerm] = useState('');
+  const [pickerOpen, setPickerOpen] = useState(false);
   const settled = useDebounced(term.trim(), 250);
-  const { data, isFetching, error } = useItemSearch(settled);
+  const { data, isFetching, error } = useItemSearch(settled, true, indentTypeId);
 
   const options = useMemo<Option[]>(
     () => (data ?? [])
-      .filter((it) => !excludeIds?.has(it.id) || it.id === value)
+      .filter((it) => (!excludeIds?.has(it.id) || it.id === value) && (!indentTypeId || it.indent_type_id === indentTypeId || it.indent_type_id == null))
       .map((it) => ({
         value: it.id,
         label: it.item_code,
         sublabel: it.item_description,
         meta: [it.uom_code, it.live_stock_qty != null ? `Stock: ${Number(it.live_stock_qty).toFixed(1)}` : null].filter(Boolean).join(' · ') || undefined,
       })),
-    [data, excludeIds, value],
+    [data, excludeIds, value, indentTypeId],
   );
 
   return (
-    <SearchSelect
-      value={value}
-      options={options}
-      onSearch={setTerm}
-      searching={isFetching || term.trim() !== settled}
-      selectedOption={value != null && selectedCode ? { value, label: selectedCode, sublabel: selectedDescription } : null}
-      placeholder={placeholder}
-      disabled={disabled}
-      invalid={invalid}
-      emptyText={masterSearchEmptyText('item', term.trim(), error)}
-      onChange={(v) => {
-        if (v === null) { onChange(null, null); return; }
-        const id = Number(v);
-        onChange(id, (data ?? []).find((it) => it.id === id) ?? null);
-      }}
-    />
+    <div className="row items-center" style={{ gap: 4, width: '100%' }}>
+      <div className="grow" style={{ minWidth: 0 }}>
+        <SearchSelect
+          value={value}
+          options={options}
+          onSearch={setTerm}
+          searching={isFetching || term.trim() !== settled}
+          selectedOption={value != null && selectedCode ? { value, label: selectedCode, sublabel: selectedDescription } : null}
+          placeholder={placeholder}
+          disabled={disabled}
+          invalid={invalid}
+          emptyText={masterSearchEmptyText('item', term.trim(), error)}
+          onChange={(v) => {
+            if (v === null) { onChange(null, null); return; }
+            const id = Number(v);
+            onChange(id, (data ?? []).find((it) => it.id === id) ?? null);
+          }}
+        />
+      </div>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        title="Open enlarged item search dialog"
+        icon={<Maximize2 size={13} />}
+        disabled={disabled}
+        onClick={() => setPickerOpen(true)}
+      />
+      {pickerOpen && (
+        <ItemPickerDialog
+          open={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          selectedId={value}
+          indentTypeId={indentTypeId}
+          excludeIds={excludeIds}
+          onSelect={(it) => {
+            onChange(it.id, it);
+          }}
+        />
+      )}
+    </div>
   );
 }
 

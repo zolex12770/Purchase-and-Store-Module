@@ -115,13 +115,19 @@ export interface ItemOption {
   cost_centre_id?: number | null;
   min_stock?: number | string | null;
   max_stock?: number | string | null;
+  indent_type_id?: number | null;
+  indent_type_name?: string | null;
+  item_type_id?: number | null;
+  item_type_name?: string | null;
+  main_group_id?: number | null;
+  main_group_name?: string | null;
 }
 
 /** `enabled` as for useSupplierSearch: a filter bar without an item filter, or a user without item.view, asks nothing. */
-export function useItemSearch(term: string, enabled = true) {
+export function useItemSearch(term: string, enabled = true, indentTypeId?: number | null) {
   return useQuery({
-    queryKey: ['items', 'search', term],
-    queryFn: () => api.get<ItemOption[]>(`/items/search${qs({ q: term, limit: 50 })}`),
+    queryKey: ['items', 'search', term, indentTypeId],
+    queryFn: () => api.get<ItemOption[]>(`/items/search${qs({ q: term, limit: 50, indentTypeId: indentTypeId ?? undefined })}`),
     staleTime: 60 * 1000,
     enabled,
   });

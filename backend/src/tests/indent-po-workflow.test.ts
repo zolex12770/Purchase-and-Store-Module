@@ -90,10 +90,16 @@ beforeAll(async () => {
   rmIndentTypeId = Number(rmType.id);
   consIndentTypeId = Number(consType.id);
 
-  const [dept] = await query<Json>("SELECT id FROM lookups WHERE category = 'DEPARTMENT' AND is_active = true LIMIT 1");
+  let [dept] = await query<Json>("SELECT id FROM lookups WHERE category = 'DEPARTMENT' AND is_active = true LIMIT 1");
+  if (!dept) {
+    [dept] = await query<Json>("INSERT INTO lookups (category, code, name, is_active) VALUES ('DEPARTMENT', 'PROD', 'Production', true) RETURNING id");
+  }
   departmentId = Number(dept.id);
 
-  const [cc] = await query<Json>("SELECT id FROM lookups WHERE category = 'COST_CENTRE' AND is_active = true LIMIT 1");
+  let [cc] = await query<Json>("SELECT id FROM lookups WHERE category = 'COST_CENTRE' AND is_active = true LIMIT 1");
+  if (!cc) {
+    [cc] = await query<Json>("INSERT INTO lookups (category, code, name, is_active) VALUES ('COST_CENTRE', 'CC-PROD', 'Production CC', true) RETURNING id");
+  }
   costCentreId = Number(cc.id);
 
   // Create another department

@@ -661,7 +661,7 @@ input[type="number"] {
 .po-charges-grid { display: flex; flex-direction: column; gap: var(--space-2); }
 .po-charges-head, .po-charges-row {
   display: grid;
-  grid-template-columns: 110px 66px 140px 1fr;
+  grid-template-columns: 110px 66px 130px 130px 130px;
   align-items: center;
   gap: var(--space-3);
 }

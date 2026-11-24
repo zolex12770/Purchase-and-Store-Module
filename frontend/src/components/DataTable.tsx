@@ -22,6 +22,7 @@ import {
 import { Banner, Button, EmptyState, ErrorState, IconButton, OverflowMenu, Popover, SkeletonTable } from './ui';
 import { autoFrozenRight, columnKind, planLegacyFooter, sentenceCaseHeader } from './dataTableModel';
 import type { PageMeta } from '../lib/api';
+import { tablePrefsStore, currentUserId } from '../lib/tableConfig/store';
 
 export { sentenceCaseHeader } from './dataTableModel';
 
@@ -195,9 +196,11 @@ export function DataTable<T>({
 
   const [showColumns, setShowColumns] = useState(false);
   const columnsBtnRef = useRef<HTMLButtonElement>(null);
+  const userId = currentUserId();
 
   const [hidden, setHidden] = useState<Set<string>>(() => {
-    // Optional columns start hidden; a saved preference wins.
+    const prefs = storageKey && userId > 0 ? tablePrefsStore.get(userId, storageKey) : null;
+    if (prefs?.hidden) return new Set(prefs.hidden);
     const stored = storageKey ? read(`zx.cols.${storageKey}`) : null;
     if (stored) {
       try { return new Set(JSON.parse(stored) as string[]); } catch { /* fall through */ }
@@ -206,6 +209,8 @@ export function DataTable<T>({
   });
 
   const [colWidths, setColWidths] = useState<Record<string, number>>(() => {
+    const prefs = storageKey && userId > 0 ? tablePrefsStore.get(userId, storageKey) : null;
+    if (prefs?.widths) return prefs.widths;
     if (!storageKey) return {};
     const stored = read(`zx.widths.${storageKey}`);
     if (stored) {
@@ -214,12 +219,40 @@ export function DataTable<T>({
     return {};
   });
 
-  const [density, setDensity] = useState<'compact' | 'comfortable'>(() =>
-    (storageKey && read(`zx.density.${storageKey}`) === 'comfortable') ? 'comfortable' : 'compact');
+  const [density, setDensity] = useState<'compact' | 'comfortable'>(() => {
+    const prefs = storageKey && userId > 0 ? tablePrefsStore.get(userId, storageKey) : null;
+    if (prefs?.density) return prefs.density;
+    return (storageKey && read(`zx.density.${storageKey}`) === 'comfortable') ? 'comfortable' : 'compact';
+  });
+
+  useEffect(() => {
+    if (!storageKey || userId <= 0) return;
+    tablePrefsStore.ensure(userId, storageKey);
+    return tablePrefsStore.subscribe(() => {
+      const prefs = tablePrefsStore.get(userId, storageKey);
+      if (prefs) {
+        if (prefs.hidden) setHidden(new Set(prefs.hidden));
+        if (prefs.widths) setColWidths(prefs.widths);
+        if (prefs.density) setDensity(prefs.density);
+      }
+    });
+  }, [storageKey, userId]);
+
   const toggleDensity = () => {
     setDensity((d) => {
       const next = d === 'compact' ? 'comfortable' : 'compact';
-      if (storageKey) write(`zx.density.${storageKey}`, next);
+      if (storageKey) {
+        write(`zx.density.${storageKey}`, next);
+        if (userId > 0) {
+          tablePrefsStore.set(userId, storageKey, {
+            v: 1,
+            order: columns.filter((c) => !c.locked).map((c) => c.key),
+            hidden: [...hidden],
+            widths: colWidths,
+            density: next,
+          });
+        }
+      }
       return next;
     });
   };
@@ -239,7 +272,18 @@ export function DataTable<T>({
       const nextWidth = Math.max(60, Math.round(currentWidth + delta));
       setColWidths((prev) => {
         const next = { ...prev, [key]: nextWidth };
-        if (storageKey) write(`zx.widths.${storageKey}`, JSON.stringify(next));
+        if (storageKey) {
+          write(`zx.widths.${storageKey}`, JSON.stringify(next));
+          if (userId > 0) {
+            tablePrefsStore.set(userId, storageKey, {
+              v: 1,
+              order: columns.filter((c) => !c.locked).map((c) => c.key),
+              hidden: [...hidden],
+              widths: next,
+              density,
+            });
+          }
+        }
         return next;
       });
     };
@@ -258,7 +302,18 @@ export function DataTable<T>({
     setHidden((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key); else next.add(key);
-      if (storageKey) write(`zx.cols.${storageKey}`, JSON.stringify([...next]));
+      if (storageKey) {
+        write(`zx.cols.${storageKey}`, JSON.stringify([...next]));
+        if (userId > 0) {
+          tablePrefsStore.set(userId, storageKey, {
+            v: 1,
+            order: columns.filter((c) => !c.locked).map((c) => c.key),
+            hidden: [...next],
+            widths: colWidths,
+            density,
+          });
+        }
+      }
       return next;
     });
   };

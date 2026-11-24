@@ -55,6 +55,9 @@ export interface PoTotalsInput {
   freight: Charge;
   packing: Charge;
   insurance: Charge;
+  freightGstPct?: number;
+  packingGstPct?: number;
+  insuranceGstPct?: number;
 }
 
 export interface PoTotals {
@@ -64,18 +67,46 @@ export interface PoTotals {
   freightAmount: number;
   packingAmount: number;
   insuranceAmount: number;
+  freightGstAmount: number;
+  packingGstAmount: number;
+  insuranceGstAmount: number;
+  chargesGstAmount: number;
+  taxableAmount: number;
+  totalTaxAmount: number;
   grandTotal: number;
 }
 
 export function computePoTotals(input: PoTotalsInput): PoTotals {
   const subtotal = round2(input.lines.reduce((acc, l) => acc + l.amount, 0));
-  const totalGst = round2(input.lines.reduce((acc, l) => acc + lineGstAmount(l.amount, l.gstPct), 0));
+  const lineGst = round2(input.lines.reduce((acc, l) => acc + lineGstAmount(l.amount, l.gstPct), 0));
   const discountAmount = chargeAmount(input.discount, subtotal);
   const freightAmount = chargeAmount(input.freight, subtotal);
   const packingAmount = chargeAmount(input.packing, subtotal);
   const insuranceAmount = chargeAmount(input.insurance, subtotal);
+
+  const freightGstAmount = round2((freightAmount * Number(input.freightGstPct ?? 18)) / 100);
+  const packingGstAmount = round2((packingAmount * Number(input.packingGstPct ?? 18)) / 100);
+  const insuranceGstAmount = round2((insuranceAmount * Number(input.insuranceGstPct ?? 18)) / 100);
+  const chargesGstAmount = round2(freightGstAmount + packingGstAmount + insuranceGstAmount);
+
+  const taxableAmount = round2(subtotal + freightAmount + packingAmount + insuranceAmount);
+  const totalTaxAmount = round2(lineGst + chargesGstAmount);
   const grandTotal = round2(
-    subtotal + totalGst - discountAmount + freightAmount + packingAmount + insuranceAmount,
+    subtotal + lineGst - discountAmount + freightAmount + packingAmount + insuranceAmount + chargesGstAmount,
   );
-  return { subtotal, totalGst, discountAmount, freightAmount, packingAmount, insuranceAmount, grandTotal };
+  return {
+    subtotal,
+    totalGst: totalTaxAmount,
+    discountAmount,
+    freightAmount,
+    packingAmount,
+    insuranceAmount,
+    freightGstAmount,
+    packingGstAmount,
+    insuranceGstAmount,
+    chargesGstAmount,
+    taxableAmount,
+    totalTaxAmount,
+    grandTotal,
+  };
 }

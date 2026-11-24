@@ -26,6 +26,7 @@ let closeDb: () => Promise<void>;
 let query: Q;
 let adminToken = '';
 let adminId = 0;
+let testItemId = 0;
 
 const PASSWORD = 'Secur@Test2026';
 const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
@@ -56,6 +57,17 @@ beforeAll(async () => {
   adminToken = sign.body.data.accessToken;
   const [adminRow] = await query<Json>('SELECT id FROM users WHERE employee_id = $1', ['10221']);
   adminId = Number(adminRow.id);
+
+  let [uom] = await query<Json>("SELECT id FROM lookups WHERE category = 'UOM' LIMIT 1");
+  if (!uom) {
+    [uom] = await query<Json>("INSERT INTO lookups (category, code, name, is_active) VALUES ('UOM', 'NOS', 'Numbers', true) RETURNING id");
+  }
+  const [createdItem] = await query<Json>(
+    `INSERT INTO items (item_code, item_description, uom_id, is_active)
+     VALUES ($1, $2, $3, true) RETURNING id`,
+    [`TEST-ITEM-${uid()}`, `Test Item Description ${uid()}`, Number(uom.id)],
+  );
+  testItemId = Number(createdItem.id);
 });
 
 afterAll(async () => {
@@ -94,10 +106,6 @@ describe('Supplier exceptions & validation API (WP-SUP)', () => {
       [`SUP-UNV-${u}`, `Unverified Test Supplier ${u}`],
     );
 
-    const [item] = await query<Json>(
-      `SELECT id FROM items WHERE is_active = true AND deleted_at IS NULL LIMIT 1`,
-    );
-
     const poRes = await request(app)
       .post(api('/purchase-orders'))
       .set(auth(adminToken))
@@ -106,7 +114,7 @@ describe('Supplier exceptions & validation API (WP-SUP)', () => {
         poDate: '2026-11-24',
         deliveryDate: '2026-12-01',
         lines: [
-          { itemId: Number(item.id), poQty: 10, rate: 100, sources: [] },
+          { itemId: testItemId, poQty: 10, rate: 100, sources: [] },
         ],
       });
 
@@ -132,10 +140,6 @@ describe('Supplier exceptions & validation API (WP-SUP)', () => {
       [`SUP-MRG-${u2}`, `Merged Source Supplier ${u2}`, Number(target.id)],
     );
 
-    const [item] = await query<Json>(
-      `SELECT id FROM items WHERE is_active = true AND deleted_at IS NULL LIMIT 1`,
-    );
-
     const poRes = await request(app)
       .post(api('/purchase-orders'))
       .set(auth(adminToken))
@@ -144,7 +148,7 @@ describe('Supplier exceptions & validation API (WP-SUP)', () => {
         poDate: '2026-11-24',
         deliveryDate: '2026-12-01',
         lines: [
-          { itemId: Number(item.id), poQty: 10, rate: 100, sources: [] },
+          { itemId: testItemId, poQty: 10, rate: 100, sources: [] },
         ],
       });
 

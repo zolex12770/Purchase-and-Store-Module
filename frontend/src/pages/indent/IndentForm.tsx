@@ -22,7 +22,7 @@ import { Plus, Trash2, Save, Send, ArrowLeft, Info, Package, History } from 'luc
 import { api, ApiError } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
-import { useLookupOptions, fetchItemProfile, useSettings, type ItemProfile } from '../../lib/masters';
+import { useLookupOptions, fetchItemProfile, type ItemProfile } from '../../lib/masters';
 import { handleFormKeyDown } from '../../lib/keyboardNav';
 import { ItemSelect } from '../../components/MasterSelect';
 import { matchCostCentre } from '../../lib/costCentreMatch';
@@ -96,11 +96,6 @@ export default function IndentForm() {
     }
   }, [id]);
 
-  // Remarks and Expected Date are not part of the core Indent field contract —
-  // each is shown only when an administrator has turned it on (Admin →
-  // Settings → Form field configuration). Every other field is always shown.
-  const { data: settings } = useSettings();
-  const requiredByVisible = settings?.['form_fields.indent.required_by_visible'] !== false;
 
   const { options: indentTypeBase } = useLookupOptions('INDENT_TYPE');
   // An indent being edited may carry a type that is no longer offered (an older
@@ -299,6 +294,8 @@ export default function IndentForm() {
     if (!indentTypeId) issues.indentTypeId = 'Select an indent type.';
     if (!departmentId) issues.departmentId = 'Select a department.';
     if (!costCentreId) issues.costCentreId = 'Select a cost centre.';
+    if (!requiredByDate) issues.requiredByDate = 'Expected Date is mandatory.';
+    else if (indentDate && requiredByDate < indentDate) issues.requiredByDate = 'Expected Date must be on or after Indent Date.';
     setErrors(issues);
     if (Object.keys(issues).length > 0) {
       toast.error('Please complete the indent', Object.values(issues)[0]);
@@ -357,16 +354,37 @@ export default function IndentForm() {
             <Field label="Date" required>
               <Input type="date" value={indentDate} onChange={(e) => { isDirtyRef.current = true; setIndentDate(e.target.value); }} />
             </Field>
-            {requiredByVisible && (
-              <Field label="Expected Date" hint="Optional">
-                <Input type="date" value={requiredByDate} onChange={(e) => { isDirtyRef.current = true; setRequiredByDate(e.target.value); }} />
-              </Field>
-            )}
+            <Field label="Expected date" required error={errors.requiredByDate} hint="Mandatory delivery target">
+              <Input
+                type="date"
+                value={requiredByDate}
+                min={indentDate}
+                invalid={Boolean(errors.requiredByDate)}
+                onChange={(e) => { isDirtyRef.current = true; setRequiredByDate(e.target.value); }}
+              />
+            </Field>
             <Field label="Indent type" required error={errors.indentTypeId}>
               <Select
                 value={indentTypeId ?? ''} placeholder="Select type"
                 invalid={Boolean(errors.indentTypeId)}
-                onChange={(e) => { isDirtyRef.current = true; setIndentTypeId(e.target.value ? Number(e.target.value) : null); }}
+                onChange={(e) => {
+                  isDirtyRef.current = true;
+                  const newTypeId = e.target.value ? Number(e.target.value) : null;
+                  if (newTypeId !== indentTypeId && lines.some((l) => l.itemId != null)) {
+                    setLines((prev) => prev.map((l) => ({
+                      ...l,
+                      itemId: null,
+                      itemCode: '',
+                      itemDescription: '',
+                      itemSpecification: '',
+                      uomId: null,
+                      uomCode: '',
+                      live: undefined,
+                    })));
+                    toast.info('Indent type changed. Item lines cleared to match the new category.');
+                  }
+                  setIndentTypeId(newTypeId);
+                }}
                 options={indentTypes}
               />
             </Field>
@@ -443,6 +461,7 @@ export default function IndentForm() {
                               value={l.itemId}
                               selectedCode={l.itemCode}
                               selectedDescription={l.itemDescription}
+                              indentTypeId={indentTypeId}
                               onChange={(itemId) => void selectItem(l.uid, itemId)}
                             />
                           </div>
