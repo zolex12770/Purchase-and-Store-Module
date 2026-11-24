@@ -582,7 +582,7 @@ describe('Receipts on the store sheet only — GRN tab lines the sync keeps open
   // tab handed to it: a GRN number the ERP lacks is kept open as a MISSING_IN_ERP
   // conflict naming the PO, and a row without a GRN number is compared by PO and item.
   const sheetSync = async (tab: string[][]) => (await import('../modules/google-sync/engine.js'))
-    .runSync({ trigger: 'SCHEDULED', sheets: ['GRN'], reader: async (sheet: string) => (sheet === 'GRN' ? tab : []) });
+    .runSync({ trigger: 'SCHEDULED', sheets: ['GRN'], grnMode: 'RECONCILE', reader: async (sheet: string) => (sheet === 'GRN' ? tab : []) });
   const firstRun = [
     HEADER,
     row('ZG/RE/0101', 'RE-B', '3', 'Z/RE/00002'), // row 2: Z/RE/00002, nothing else recorded
@@ -750,7 +750,7 @@ describe('Receipts on the store sheet only — posted in the ERP under another n
   // the ERP gets the ERP's number, so the sync keeps reporting the line (2026-10-17 review:
   // Z/SM/00043's ZG/SM/0084, posted as GRN-20261017-0001, still asked to be posted).
   const sheetSync = async (tab: string[][]) => (await import('../modules/google-sync/engine.js'))
-    .runSync({ trigger: 'SCHEDULED', sheets: ['GRN'], reader: async (sheet: string) => (sheet === 'GRN' ? tab : []) });
+    .runSync({ trigger: 'SCHEDULED', sheets: ['GRN'], grnMode: 'RECONCILE', reader: async (sheet: string) => (sheet === 'GRN' ? tab : []) });
   const blank = ['', '', '', '', '', '', '', ''];
   const postGrn = async (po: string, qty: string) => {
     const res = await request(app).post(api('/grn')).set(auth(adminToken))

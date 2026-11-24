@@ -357,7 +357,7 @@ describe('Google sync — a GRN number the ERP gave a different receipt is GRN_N
   const header = ['GRN No', 'GRN Date', 'Supplier Name', 'Item Code', 'Item Description', 'Recieved Qty', 'Po No'];
   const row = (no: string, code: string, desc: string, qty: string) => [no, '01-Nov-2026', 'Verify Supplier', code, desc, qty, '-'];
   let grid: string[][] = [header];
-  const sync = () => engine.runSync({ trigger: 'MANUAL', sheets: ['GRN'], reader: async (s) => (s === 'GRN' ? grid : []) });
+  const sync = () => engine.runSync({ trigger: 'MANUAL', sheets: ['GRN'], grnMode: 'RECONCILE', reader: async (s) => (s === 'GRN' ? grid : []) });
   const open = () => query<{ row_number: number; error_code: string; business_key: string; error_message: string; incoming_value: Record<string, unknown> }>(
     `SELECT row_number, error_code, business_key, error_message, incoming_value FROM google_sync_errors
       WHERE sheet_name = 'GRN' AND resolved_at IS NULL AND business_key LIKE 'TR/ZG/%' ORDER BY row_number, error_code`,

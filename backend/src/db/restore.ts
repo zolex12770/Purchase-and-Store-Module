@@ -210,7 +210,7 @@ async function loadJsonColumns(tx: Queryable): Promise<Map<string, Set<string>>>
     tx,
     `SELECT table_name, column_name
        FROM information_schema.columns
-      WHERE table_schema = 'public' AND data_type IN ('json', 'jsonb')`,
+      WHERE table_schema = 'public' AND (data_type IN ('json', 'jsonb') OR udt_name IN ('json', 'jsonb'))`,
   );
   const map = new Map<string, Set<string>>();
   for (const r of rows) {
@@ -404,10 +404,13 @@ export async function restoreFromPayload(
       }
       const values = columns.map((c) => {
         const v = r[c];
+        if (jsonCols.has(c)) {
+          if (v === undefined) return null;
+          if (v === null && table === 'app_settings') return 'null';
+          if (v === null) return null;
+          return JSON.stringify(v);
+        }
         if (v === null || v === undefined) return null;
-        // A json/jsonb column is ALWAYS re-serialised — including plain strings,
-        // numbers and booleans, which must arrive as valid JSON literals.
-        if (jsonCols.has(c)) return JSON.stringify(v);
         // A non-json column holding an object can only be an array/composite.
         if (typeof v === 'object') return JSON.stringify(v);
         return v;

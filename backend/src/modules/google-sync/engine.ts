@@ -33,6 +33,8 @@ export interface SyncOptions {
   dryRun?: boolean;
   /** Replaces the Google read — tests supply the sheet grid directly. */
   reader?: (sheetName: string) => Promise<string[][]>;
+  /** Force GRN mode ('INGEST' | 'RECONCILE') overriding the app_settings default. */
+  grnMode?: 'INGEST' | 'RECONCILE';
 }
 
 export interface SheetOutcome {
@@ -100,6 +102,15 @@ export async function setSyncEnabled(enabled: boolean, actor: AuditActor): Promi
       ? 'Google Sheets Live Sync switched ON.'
       : 'Google Sheets Live Sync switched OFF — the ERP continues on its own database.',
   });
+}
+
+export async function getGrnMode(tx?: Queryable): Promise<'INGEST' | 'RECONCILE'> {
+  const row = tx
+    ? await txQueryOne<{ value: unknown }>(tx, "SELECT value FROM app_settings WHERE key = 'google_sync.grn_mode'")
+    : await queryOne<{ value: unknown }>("SELECT value FROM app_settings WHERE key = 'google_sync.grn_mode'");
+  if (!row || !row.value) return 'INGEST';
+  const val = typeof row.value === 'string' ? row.value.replace(/"/g, '').trim() : String(row.value).replace(/"/g, '').trim();
+  return val.toUpperCase() === 'RECONCILE' ? 'RECONCILE' : 'INGEST';
 }
 
 export interface SyncConfig {
@@ -2287,6 +2298,7 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
 async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<SyncResult> {
   const started = Date.now();
   const actor = options.actor ?? SYSTEM_ACTOR;
+  const effectiveGrnMode = options.grnMode ?? (await getGrnMode());
 
   const jobRow = await queryOne<{ id: number }>(
     `INSERT INTO google_sync_jobs (status, trigger_source, sheet_id, actor_user_id)
@@ -2453,7 +2465,11 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
             } else if (target === 'purchase_orders') {
               await syncPurchaseOrderRow(ctx);
             } else if (target === 'grns') {
-              await syncGrnRow(ctx);
+              if (effectiveGrnMode === 'RECONCILE') {
+                await reconcileTransactionalSheet(ctx, target);
+              } else {
+                await syncGrnRow(ctx);
+              }
             } else if (target === 'requisitions') {
               await reconcileTransactionalSheet(ctx, target);
             } else {

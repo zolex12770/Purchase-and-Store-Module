@@ -992,7 +992,7 @@ describe('Google sync — GRN rows are reconciled by GRN number, and issues that
   const row = (grn: string, qty: string) => [grn, '01-Oct-2026', 'Hardening Supplier Pvt Ltd', 'THARD-ITEM', 'Hardening Item', 'NOS', qty, '-'];
   let grid: string[][] = [header];
   const reader = async (sheet: string) => (sheet === 'GRN' ? grid : []);
-  const sync = async () => (await import('../modules/google-sync/engine.js')).runSync({ trigger: 'SCHEDULED', sheets: ['GRN'], reader });
+  const sync = async () => (await import('../modules/google-sync/engine.js')).runSync({ trigger: 'SCHEDULED', sheets: ['GRN'], grnMode: 'RECONCILE', reader });
   const open = async () => (await (await import('../db/index.js')).query<{ error_code: string; business_key: string }>(
     `SELECT error_code, business_key FROM google_sync_errors
       WHERE sheet_name = 'GRN' AND resolved_at IS NULL AND business_key LIKE 'THARD/ZG/%' ORDER BY id`,
