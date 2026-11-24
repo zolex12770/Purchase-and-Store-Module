@@ -66,7 +66,7 @@ async function createUser(employeeId: string, roleCodes: string[], extra: Record
 }
 
 const indentBody = (qty: number, submit = true) => ({
-  departmentId, costCentreId, lines: [{ itemId, indentQty: qty, uomId }], submit,
+  departmentId, costCentreId, requiredByDate: '2027-01-31', lines: [{ itemId, indentQty: qty, uomId }], submit,
 });
 const poBody = (qty: number, extra: Record<string, unknown> = {}) => ({
   supplierId, deliveryDate: '2099-12-31', lines: [{ itemId, poQty: qty, uomId, rate: 10, sources: [] }], ...extra,

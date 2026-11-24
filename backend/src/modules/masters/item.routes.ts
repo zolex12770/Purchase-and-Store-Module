@@ -158,7 +158,7 @@ router.get(
   }),
 );
 
-/* ── GET /items/search — typeahead for indent/PO line entry ─────────────────── */
+/* ── GET /items/search — typeahead & picker for indent/PO line entry ─────────── */
 
 router.get(
   '/search',
@@ -166,26 +166,59 @@ router.get(
   validateQuery(z.object({
     q: z.string().trim().max(120).optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
-    // Names the records a filter holds by id (a drill-down's ?itemId=), inactive ones
-    // too: the filter bar showed "#id" for any not in its current results (C41).
     ids: csvIdArray,
+    indentTypeId: z.coerce.number().int().positive().optional(),
+    category: z.string().trim().optional(),
   })),
   asyncHandler(async (_req, res) => {
-    const { q, limit, ids } = parsedQuery<{ q?: string; limit: number; ids?: number[] }>(res);
-    const match = ids
-      ? { sql: 'i.id = ANY($1::bigint[])', param: ids }
-      : { sql: `i.is_active = TRUE AND ($1 = '%%' OR lower(i.item_code) LIKE $1 OR lower(i.item_description) LIKE $1)`, param: `%${(q ?? '').toLowerCase()}%` };
+    const { q, limit, ids, indentTypeId, category } = parsedQuery<{
+      q?: string; limit: number; ids?: number[]; indentTypeId?: number; category?: string;
+    }>(res);
+
+    const params: unknown[] = [];
+    const conditions: string[] = ['i.deleted_at IS NULL'];
+
+    if (ids && ids.length > 0) {
+      params.push(ids);
+      conditions.push(`i.id = ANY($${params.length}::bigint[])`);
+    } else {
+      conditions.push('i.is_active = TRUE');
+      if (q && q.trim()) {
+        params.push(`%${q.trim().toLowerCase()}%`);
+        const p = `$${params.length}`;
+        conditions.push(`(lower(i.item_code) LIKE ${p} OR lower(i.item_description) LIKE ${p} OR lower(COALESCE(i.item_specification, '')) LIKE ${p})`);
+      }
+      if (indentTypeId) {
+        params.push(indentTypeId);
+        conditions.push(`(i.indent_type_id = $${params.length} OR i.indent_type_id IS NULL)`);
+      }
+      if (category && category.trim()) {
+        params.push(`%${category.trim().toLowerCase()}%`);
+        const p = `$${params.length}`;
+        conditions.push(`(lower(COALESCE(it.name, '')) LIKE ${p} OR lower(COALESCE(mg.name, '')) LIKE ${p})`);
+      }
+    }
+
+    params.push(limit);
+    const limitParam = `$${params.length}`;
+
     const rows = await query(
       `SELECT i.id, i.item_code, i.item_description, i.item_specification, i.standard_rate,
               i.uom_id, u.code AS uom_code, u.name AS uom_name, i.hsn_code,
               COALESCE(i.live_stock_qty, 0)::numeric(18, 4) AS live_stock_qty,
-              i.department_id, i.cost_centre_id, i.min_stock, i.max_stock
+              i.department_id, i.cost_centre_id, i.min_stock, i.max_stock,
+              i.indent_type_id, ind.name AS indent_type_name,
+              i.item_type_id, it.name AS item_type_name,
+              i.main_group_id, mg.name AS main_group_name
          FROM items i
-         LEFT JOIN lookups u ON u.id = i.uom_id
-        WHERE i.deleted_at IS NULL AND ${match.sql}
+         LEFT JOIN lookups u   ON u.id   = i.uom_id
+         LEFT JOIN lookups ind ON ind.id = i.indent_type_id
+         LEFT JOIN lookups it  ON it.id  = i.item_type_id
+         LEFT JOIN lookups mg  ON mg.id  = i.main_group_id
+        WHERE ${conditions.join(' AND ')}
         ORDER BY i.item_code
-        LIMIT $2`,
-      [match.param, limit],
+        LIMIT ${limitParam}`,
+      params,
     );
     sendOk(res, rows);
   }),

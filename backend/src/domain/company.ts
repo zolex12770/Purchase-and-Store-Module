@@ -4,7 +4,7 @@
  * change in Settings takes effect on every document the same way, and no
  * renderer can drift onto its own, slightly different company query.
  */
-import { query } from '../db/index.js';
+import { query, txQuery, type Queryable } from '../db/index.js';
 
 export interface CompanySettings {
   name: string;
@@ -23,10 +23,10 @@ const KEYS = [
   'company.phone', 'company.fax', 'company.gst_no', 'company.logo_data_uri',
 ];
 
-export async function loadCompanySettings(): Promise<CompanySettings> {
-  const rows = await query<{ key: string; value: unknown }>(
-    'SELECT key, value FROM app_settings WHERE key = ANY($1)', [KEYS],
-  );
+export async function loadCompanySettings(q?: Queryable): Promise<CompanySettings> {
+  const rows = q
+    ? await txQuery<{ key: string; value: unknown }>(q, 'SELECT key, value FROM app_settings WHERE key = ANY($1)', [KEYS])
+    : await query<{ key: string; value: unknown }>('SELECT key, value FROM app_settings WHERE key = ANY($1)', [KEYS]);
   const map = new Map(rows.map((r) => [r.key, typeof r.value === 'string' ? r.value : String(r.value ?? '')]));
   return {
     name: map.get('company.name') || 'Company',

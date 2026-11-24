@@ -87,12 +87,13 @@ export interface SupplierState {
   deleted_at: string | null;
   payment_terms?: string;
   currency_code?: string;
+  gst_no?: string;
 }
 
 export async function loadSupplierState(tx: Queryable, id: number): Promise<SupplierState | null> {
   return txQueryOne<SupplierState>(
     tx,
-    `SELECT id, supplier_code, supplier_name, verification_status, origin, is_active, deleted_at, payment_terms, currency_code
+    `SELECT id, supplier_code, supplier_name, verification_status, origin, is_active, deleted_at, payment_terms, currency_code, gst_no
        FROM suppliers WHERE id = $1`,
     [id],
   );

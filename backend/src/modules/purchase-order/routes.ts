@@ -43,6 +43,7 @@ import { toQty, toRate, toNumeric, dec, lineAmount } from '../../domain/money.js
 import { loadCompanySettings } from '../../domain/company.js';
 import { itemLineScope } from '../../domain/item-scope.js';
 import { assertSupplierUsable } from '../masters/supplier-mapping.js';
+import { resolvePoTaxType, getDefaultGstPct } from '../../domain/gst.js';
 
 const router = Router();
 
@@ -377,7 +378,10 @@ async function loadPoForDocument(id: number): Promise<{
             b.line_count, b.total_po_qty, b.total_received_qty, b.total_pending_qty,
             b.total_amount, b.received_amount, b.pending_amount, b.derived_status, b.age_days,
             b.total_gst_amount, b.discount_amount, b.freight_amount, b.packing_amount,
-            b.insurance_amount, b.grand_total
+            b.insurance_amount, b.grand_total,
+            b.freight_gst_amount, b.packing_gst_amount, b.insurance_gst_amount,
+            b.charges_gst_amount, b.taxable_amount, b.total_tax_amount,
+            b.cgst_amount, b.sgst_amount, b.igst_amount
        FROM purchase_order_headers h
        JOIN v_po_header_balance b ON b.po_id = h.id
        JOIN suppliers s ON s.id = h.supplier_id
@@ -390,10 +394,9 @@ async function loadPoForDocument(id: number): Promise<{
   if (!header) throw NotFoundError('Purchase order');
 
   const lines = await query<Record<string, unknown>>(
-    `SELECT v.*, i.hsn_code, u.code AS uom_code, u.name AS uom_name, l.remarks, l.closed_reason
+    `SELECT v.*, l.hsn_code, l.hsn_source, l.gst_source, u.code AS uom_code, u.name AS uom_name, l.remarks, l.closed_reason
        FROM v_po_line_balance v
        JOIN purchase_order_lines l ON l.id = v.po_line_id
-       JOIN items i ON i.id = v.item_id
        LEFT JOIN lookups u ON u.id = v.uom_id
       WHERE v.po_id = $1
       ORDER BY v.line_no`,
@@ -560,6 +563,9 @@ const poLineSchema = z.object({
   // different GST rates (HSN-dependent).
   gstPct: z.union([z.number(), z.string()]).default(0)
     .refine((v) => Number(v) >= 0 && Number(v) <= 100, 'GST must be between 0 and 100.'),
+  hsnCode: z.string().trim().regex(/^$|^[0-9]{4,8}$/, 'HSN code must be 4 to 8 digits.').default(''),
+  hsnSource: z.enum(['ITEM_MASTER', 'MANUAL']).nullable().optional(),
+  gstSource: z.enum(['ITEM_MASTER', 'SUPPORT_MASTER', 'MANUAL']).nullable().optional(),
   itemSpecification: z.string().trim().max(1000).default(''),
   deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
   remarks: z.string().trim().max(500).default(''),
@@ -588,7 +594,10 @@ const poSchema = z.object({
   supplierId: z.coerce.number().int().positive({ message: 'Select a supplier.' }),
   currencyCode: z.string().trim().max(10).optional(),
   paymentTerms: z.string().trim().max(100).optional(),
-  deliveryDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  // Mandatory Primary Expected Delivery Date
+  deliveryDate: z.string({ required_error: 'Primary Expected Delivery Date is required.' }).regex(/^\d{4}-\d{2}-\d{2}$/, 'Primary Expected Delivery Date is required (YYYY-MM-DD).'),
+  // Optional Additional Expected Delivery Date
+  additionalExpectedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid Additional Expected Date (YYYY-MM-DD).').nullable().optional(),
   deliveryAddress: z.string().trim().max(500).default(''),
   remarks: z.string().trim().max(1000).default(''),
   lines: z.array(poLineSchema).min(1, 'Add at least one purchase order line.'),
@@ -596,6 +605,13 @@ const poSchema = z.object({
   freight: chargeSchema.default({ mode: 'PERCENTAGE', value: 0 }),
   packing: chargeSchema.default({ mode: 'PERCENTAGE', value: 0 }),
   insurance: chargeSchema.default({ mode: 'PERCENTAGE', value: 0 }),
+  // Separate GST % for each charge (default 18%, editable)
+  freightGstPct: z.union([z.number(), z.string()]).default(18)
+    .refine((v) => Number(v) >= 0 && Number(v) <= 100, 'Freight GST % must be between 0 and 100.'),
+  packingGstPct: z.union([z.number(), z.string()]).default(18)
+    .refine((v) => Number(v) >= 0 && Number(v) <= 100, 'Packing GST % must be between 0 and 100.'),
+  insuranceGstPct: z.union([z.number(), z.string()]).default(18)
+    .refine((v) => Number(v) >= 0 && Number(v) <= 100, 'Insurance GST % must be between 0 and 100.'),
   /** When true the PO is issued (status OPEN) immediately after saving. */
   issue: z.boolean().default(false),
 });
@@ -674,9 +690,10 @@ async function writePoLines(
   const itemIds = [...new Set(lines.map((l) => l.itemId))];
   const items = await txQuery<{
     id: number; item_code: string; item_description: string; uom_id: number | null;
-    item_specification: string; is_active: boolean;
+    item_specification: string; is_active: boolean; hsn_code: string | null; gst_rate: string | null;
   }>(tx, 'SELECT * FROM items WHERE id = ANY($1) AND deleted_at IS NULL', [itemIds]);
   const itemMap = new Map(items.map((i) => [Number(i.id), i]));
+  const defaultGstPct = await getDefaultGstPct(tx);
 
   const missing = itemIds.filter((i) => !itemMap.has(i));
   if (missing.length > 0) {
@@ -736,36 +753,66 @@ async function writePoLines(
       }
     }
 
+    // Resolve line HSN and source (WP-PO)
+    let lineHsn = (line.hsnCode || '').trim();
+    let lineHsnSource: 'ITEM_MASTER' | 'MANUAL' | null = line.hsnSource ?? null;
+    if (lineHsn) {
+      lineHsnSource = lineHsnSource ?? 'MANUAL';
+    } else if (item.hsn_code && /^[0-9]{4,8}$/.test(item.hsn_code.trim())) {
+      lineHsn = item.hsn_code.trim();
+      lineHsnSource = 'ITEM_MASTER';
+    } else {
+      lineHsn = '';
+      lineHsnSource = null;
+    }
+
+    // Resolve line GST % and source (WP-PO)
+    let lineGstPct = line.gstPct != null && line.gstPct !== '' ? Number(line.gstPct) : 0;
+    let lineGstSource: 'ITEM_MASTER' | 'SUPPORT_MASTER' | 'MANUAL' | null = line.gstSource ?? null;
+    if (line.gstPct != null && line.gstPct !== '' && Number(line.gstPct) > 0) {
+      lineGstSource = lineGstSource ?? 'MANUAL';
+    } else if (item.gst_rate != null && Number(item.gst_rate) > 0) {
+      lineGstPct = Number(item.gst_rate);
+      lineGstSource = 'ITEM_MASTER';
+    } else {
+      lineGstPct = defaultGstPct;
+      lineGstSource = 'SUPPORT_MASTER';
+    }
+
     const inserted = isUpdate
       ? await txQueryOne<{ id: number; amount: string }>(
           tx,
           `UPDATE purchase_order_lines
               SET line_no = $2, item_id = $3, item_code = $4, item_description = $5, po_qty = $6,
                   uom_id = $7, rate = $8, discount_pct = $9, gst_pct = $10, item_specification = $11,
-                  delivery_date = $12, remarks = $13
-            WHERE id = $14 AND po_id = $1
+                  delivery_date = $12, remarks = $13, hsn_code = $14, hsn_source = $15, gst_source = $16
+            WHERE id = $17 AND po_id = $1
             RETURNING id, amount`,
           [
             poId, i + 1, item.id, item.item_code, item.item_description, poQty,
             line.uomId ?? item.uom_id, toRate(line.rate), toRate(line.discountPct),
-            toNumeric(line.gstPct, 2),
+            toNumeric(lineGstPct, 2),
             line.itemSpecification || item.item_specification,
-            line.deliveryDate ?? null, lineRemarks, line.id,
+            line.deliveryDate ?? null, lineRemarks,
+            lineHsn, lineHsnSource, lineGstSource,
+            line.id,
           ],
         )
       : await txQueryOne<{ id: number; amount: string }>(
           tx,
           `INSERT INTO purchase_order_lines
              (po_id, line_no, item_id, item_code, item_description, po_qty, uom_id,
-              rate, discount_pct, gst_pct, item_specification, delivery_date, remarks)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+              rate, discount_pct, gst_pct, item_specification, delivery_date, remarks,
+              hsn_code, hsn_source, gst_source)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
            RETURNING id, amount`,
           [
             poId, i + 1, item.id, item.item_code, item.item_description, poQty,
             line.uomId ?? item.uom_id, toRate(line.rate), toRate(line.discountPct),
-            toNumeric(line.gstPct, 2),
+            toNumeric(lineGstPct, 2),
             line.itemSpecification || item.item_specification,
             line.deliveryDate ?? null, lineRemarks,
+            lineHsn, lineHsnSource, lineGstSource,
           ],
         );
     if (!inserted) throw new Error(`Failed to ${isUpdate ? 'update' : 'insert'} purchase order line.`);
@@ -820,10 +867,25 @@ router.post(
     const userId = req.user!.id;
     if (body.issue) assertMayIssue(req);
     const when = body.poDate ? new Date(`${body.poDate}T00:00:00`) : new Date();
+    const poDateStr = body.poDate ?? dateStamp(when);
+
+    if (body.deliveryDate < poDateStr) {
+      throw ValidationError('Primary Expected Delivery Date must be on or after the PO date.', [
+        { field: 'deliveryDate', message: 'Primary Expected Delivery Date must be on or after the PO date.' },
+      ]);
+    }
+    if (body.additionalExpectedDate && body.additionalExpectedDate < poDateStr) {
+      throw ValidationError('Additional Expected Delivery Date must be on or after the PO date.', [
+        { field: 'additionalExpectedDate', message: 'Additional Expected Delivery Date must be on or after the PO date.' },
+      ]);
+    }
+
     const hasSources = body.lines.some((l) => l.sources.length > 0);
 
     const id = await withTransaction(async (tx) => {
       const supplier = await assertSupplierUsable(tx, body.supplierId, 'for a purchase order');
+      const company = await loadCompanySettings(tx);
+      const taxRes = resolvePoTaxType(supplier.gst_no, company.gstNo);
 
       let effectivePoTypeId = body.poTypeId ?? null;
       if (hasSources) {
@@ -867,15 +929,17 @@ router.post(
             delivery_date, delivery_address, remarks, source_mode, status,
             issued_at, issued_by, created_by, updated_by,
             discount_mode, discount_value, freight_mode, freight_value,
-            packing_mode, packing_value, insurance_mode, insurance_value)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+            packing_mode, packing_value, insurance_mode, insurance_value,
+            additional_expected_date, freight_gst_pct, packing_gst_pct, insurance_gst_pct,
+            tax_type, supplier_state_code, place_of_supply_state_code)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
          RETURNING id`,
         [
           poNo, dateStamp(when), timeStamp(), effectivePoTypeId ?? body.poTypeId, body.supplierId,
           // Commercial terms default from the supplier master (auto-population, SRS §2).
           body.currencyCode || supplier.currency_code || 'INR',
           body.paymentTerms ?? supplier.payment_terms ?? '',
-          body.deliveryDate ?? null, body.deliveryAddress, body.remarks,
+          body.deliveryDate, body.deliveryAddress, body.remarks,
           hasSources ? 'INDENT' : 'DIRECT', status,
           body.issue ? new Date().toISOString() : null, body.issue ? userId : null,
           userId,
@@ -883,6 +947,11 @@ router.post(
           body.freight.mode, toNumeric(body.freight.value, 4),
           body.packing.mode, toNumeric(body.packing.value, 4),
           body.insurance.mode, toNumeric(body.insurance.value, 4),
+          body.additionalExpectedDate ?? null,
+          toNumeric(body.freightGstPct, 2),
+          toNumeric(body.packingGstPct, 2),
+          toNumeric(body.insuranceGstPct, 2),
+          taxRes.taxType, taxRes.supplierStateCode, taxRes.placeOfSupplyStateCode,
         ],
       );
       if (!header) throw new Error('Failed to create purchase order header.');
@@ -920,14 +989,24 @@ router.put(
     const body = req.body as PoBody;
     const userId = req.user!.id;
 
-    const before = await queryOne<{ po_no: string; status: PoStatus; supplier_id: number }>(
-      'SELECT po_no, status, supplier_id FROM purchase_order_headers WHERE id = $1', [id],
+    const before = await queryOne<{ po_no: string; status: PoStatus; supplier_id: number; po_date: string }>(
+      'SELECT po_no, status, supplier_id, po_date FROM purchase_order_headers WHERE id = $1', [id],
     );
     if (!before) throw NotFoundError('Purchase order');
     assertPoEditable(before.status, before.po_no);
-    // "Issue now" only means something for a DRAFT. On an order that is already
-    // issued it used to force the status back to OPEN — wiping PARTIALLY_RECEIVED
-    // — so the flag is ignored there and the status is left exactly as it is.
+
+    const poDateStr = body.poDate ?? before.po_date;
+    if (body.deliveryDate && body.deliveryDate < poDateStr) {
+      throw ValidationError('Primary Expected Delivery Date must be on or after the PO date.', [
+        { field: 'deliveryDate', message: 'Primary Expected Delivery Date must be on or after the PO date.' },
+      ]);
+    }
+    if (body.additionalExpectedDate && body.additionalExpectedDate < poDateStr) {
+      throw ValidationError('Additional Expected Delivery Date must be on or after the PO date.', [
+        { field: 'additionalExpectedDate', message: 'Additional Expected Delivery Date must be on or after the PO date.' },
+      ]);
+    }
+
     const issuing = body.issue && before.status === 'DRAFT';
     if (issuing) assertMayIssue(req);
 
@@ -935,9 +1014,9 @@ router.put(
       // Lock the header so no GRN can post against it mid-edit.
       await tx.query('SELECT id FROM purchase_order_headers WHERE id = $1 FOR UPDATE', [id]);
 
-      if (body.supplierId !== before.supplier_id || issuing) {
-        await assertSupplierUsable(tx, body.supplierId, issuing ? 'to issue a purchase order' : 'for a purchase order');
-      }
+      const supplier = await assertSupplierUsable(tx, body.supplierId, issuing ? 'to issue a purchase order' : 'for a purchase order');
+      const company = await loadCompanySettings(tx);
+      const taxRes = resolvePoTaxType(supplier.gst_no, company.gstNo);
 
       const hasSources = body.lines.some((l) => l.sources.length > 0);
 
@@ -953,13 +1032,6 @@ router.put(
         [id],
       );
 
-      // A DRAFT PO has never been received against, so every existing line is
-      // freely replaceable — the old blanket delete-and-reinsert stays exact.
-      // An already-ISSUED PO may have GRN history: grn_lines.po_line_id is
-      // ON DELETE RESTRICT, so a line with any posted receipt can never be
-      // deleted — it must be updated in place (writePoLines handles that via
-      // receivedByLineId), and it can never be removed from the line set or
-      // reduced below what has already been received.
       const existingLines = await txQuery<{ id: number; item_code: string; received_qty: string }>(
         tx,
         `SELECT pol.id, pol.item_code,
@@ -984,24 +1056,11 @@ router.put(
         }
       }
 
-      // Every existing line's sources are re-derived fresh from the submitted
-      // body below (po_indent_sources carries no FK from GRN, so this is
-      // always safe regardless of receipts) — clear them all up front.
       await tx.query(
         'DELETE FROM po_indent_sources WHERE po_line_id IN (SELECT id FROM purchase_order_lines WHERE po_id = $1)',
         [id],
       );
-      // The quantity this PO had claimed is free again from this point — but an
-      // indent it had FULLY consumed is still marked CLOSED, and only an
-      // APPROVED indent may be drawn from. Reopen those now (the same
-      // recompute a cancelled PO uses), or the re-validation below refuses the
-      // PO's own, unchanged, sources: every save of an issued indent-based PO
-      // failed with "Indent … is not approved (currently CLOSED)". The loop at
-      // the end closes them again if this PO still orders everything.
       for (const o of oldIndents) await recomputeIndentClosure(tx, Number(o.indent_id));
-      // Only lines that are safe to remove (not resubmitted AND zero received)
-      // are actually deleted — everything else is matched by id and UPDATEd
-      // in writePoLines, preserving its identity for GRN traceability.
       const removableIds = existingLines
         .filter((l) => !submittedIds.has(Number(l.id)))
         .map((l) => Number(l.id));
@@ -1012,11 +1071,6 @@ router.put(
       if (issuing) assertPoTransition(before.status, 'OPEN');
       const status: PoStatus = issuing ? 'OPEN' : before.status;
 
-      // issued_at / issued_by are stamped only when THIS save issues the order
-      // ($21). The issuer used to be written on every save, so merely editing a
-      // draft recorded the editor as "issued by", and a later issue through this
-      // route then kept that earlier name instead of the person who issued it.
-
       await tx.query(
         `UPDATE purchase_order_headers
             SET po_type_id = $2, supplier_id = $3, currency_code = COALESCE($4, currency_code),
@@ -1026,11 +1080,13 @@ router.put(
                 issued_by = CASE WHEN $21::boolean THEN $12::bigint ELSE issued_by END,
                 updated_at = now(), updated_by = $12,
                 discount_mode = $13, discount_value = $14, freight_mode = $15, freight_value = $16,
-                packing_mode = $17, packing_value = $18, insurance_mode = $19, insurance_value = $20
+                packing_mode = $17, packing_value = $18, insurance_mode = $19, insurance_value = $20,
+                additional_expected_date = $22, freight_gst_pct = $23, packing_gst_pct = $24, insurance_gst_pct = $25,
+                tax_type = $26, supplier_state_code = $27, place_of_supply_state_code = $28
           WHERE id = $1`,
         [
           id, body.poTypeId ?? null, body.supplierId, body.currencyCode || null,
-          body.paymentTerms || null, body.deliveryDate ?? null, body.deliveryAddress,
+          body.paymentTerms || null, body.deliveryDate, body.deliveryAddress,
           body.remarks, hasSources ? 'INDENT' : 'DIRECT', status,
           issuing ? new Date().toISOString() : null, userId,
           body.discount.mode, toNumeric(body.discount.value, 4),
@@ -1038,6 +1094,11 @@ router.put(
           body.packing.mode, toNumeric(body.packing.value, 4),
           body.insurance.mode, toNumeric(body.insurance.value, 4),
           issuing,
+          body.additionalExpectedDate ?? null,
+          toNumeric(body.freightGstPct, 2),
+          toNumeric(body.packingGstPct, 2),
+          toNumeric(body.insuranceGstPct, 2),
+          taxRes.taxType, taxRes.supplierStateCode, taxRes.placeOfSupplyStateCode,
         ],
       );
 

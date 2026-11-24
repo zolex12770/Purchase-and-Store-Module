@@ -118,6 +118,13 @@ const CONSTRAINT_MESSAGES: Record<string, string> = {
   chk_indent_rejection_reason: 'A rejection reason is required.',
   chk_po_close_reason: 'A reason is required to short-close a purchase order.',
   chk_grn_cancel_reason: 'A reason is required to cancel a GRN.',
+  chk_indent_expected_date: 'Expected Date is required and must be on or after the indent date.',
+  chk_indent_approval_authority: 'Invalid approval authority.',
+  chk_po_additional_expected_date: 'Additional Expected Delivery Date must be on or after the PO date.',
+  chk_po_freight_gst_pct: 'Freight GST % must be between 0 and 100.',
+  chk_po_packing_gst_pct: 'Packing GST % must be between 0 and 100.',
+  chk_po_insurance_gst_pct: 'Insurance GST % must be between 0 and 100.',
+  chk_po_line_hsn: 'HSN code must be 4 to 8 digits.',
 };
 
 interface PgErrorShape {

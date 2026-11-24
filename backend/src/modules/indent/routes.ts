@@ -27,6 +27,12 @@ import { toQty, toRate } from '../../domain/money.js';
 import { loadCompanySettings } from '../../domain/company.js';
 import { itemLineScope } from '../../domain/item-scope.js';
 import { renderIndentDocumentHtml, type IndentDocumentData } from './indent-document.js';
+import {
+  resolveIndentAuthority, awaitingApprovalBySql, decidableIndentSql, approvalSnapshot,
+} from '../../domain/indent-approval.js';
+import {
+  checkIndentItemTypes, itemTypeRule, type TypedItem,
+} from '../../domain/indent-item-type.js';
 
 const router = Router();
 
@@ -58,6 +64,8 @@ export const listSchema = listQuerySchema.extend({
   eligibleOnly: z.enum(['true', 'false']).optional(),
   /** The indents the "Total Indents" KPI counts: every one but cancelled. */
   excludeCancelled: z.enum(['true', 'false']).optional(),
+  /** Awaiting the current user's approval. */
+  awaitingMyApproval: z.enum(['true', 'false']).optional(),
 });
 
 /** The list's filters (paging and sort aside): what the indent KPIs count by, too. */
@@ -73,10 +81,13 @@ export type IndentListFilter = Omit<z.infer<typeof listSchema>, 'page' | 'pageSi
 export const indentLineScope = (q: IndentListFilter, b: SqlBuilder, line: string): string =>
   itemLineScope({ itemId: q.itemId }, b, line);
 
-export function buildIndentFilter(q: IndentListFilter): SqlBuilder {
+export function buildIndentFilter(q: IndentListFilter, currentUserId?: number): SqlBuilder {
   const b = new SqlBuilder();
   b.addIn('h.status', q.status);
   if (q.excludeCancelled === 'true') b.addRaw("h.status <> 'CANCELLED'");
+  if (q.awaitingMyApproval === 'true' && currentUserId) {
+    b.addRaw(awaitingApprovalBySql(b.push(currentUserId), 'h'));
+  }
   // "Awaiting purchase order" asks it of a line the item filter selects, so the indents
   // listed are those holding the quantity the "Approved Qty Awaiting PO" card adds up.
   const scope = indentLineScope(q, b, 'l');
@@ -151,9 +162,10 @@ router.get(
   '/',
   requirePermission('indent.view'),
   validateQuery(listSchema),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
     const q = parsedQuery<z.infer<typeof listSchema>>(res);
-    const b = buildIndentFilter(q);
+    const currentUserId = req.user?.id;
+    const b = buildIndentFilter(q, currentUserId);
 
     const totalRow = await queryOne<{ n: string }>(
       `SELECT COUNT(*) AS n FROM purchase_indent_headers h ${b.where()}`, b.params,
@@ -167,6 +179,7 @@ router.get(
     const rows = await query(
       `SELECT h.id, h.indent_no, h.indent_date, h.indent_time, h.status, h.remarks,
               h.required_by_date, h.submitted_at, h.approved_at, h.rejected_at, h.rejection_reason,
+              h.expected_date_required,
               h.indent_type_id, it.name AS indent_type_name,
               h.department_id, d.name AS department_name,
               h.cost_centre_id, cc.name AS cost_centre_name,
@@ -175,7 +188,8 @@ router.get(
               ap.employee_name AS approved_by_name,
               b.line_count, b.total_indent_qty, b.total_ordered_qty, b.total_pending_qty,
               b.total_estimated_value, b.eligible_line_count,
-              (CURRENT_DATE - h.indent_date)::int AS age_days
+              (CURRENT_DATE - h.indent_date)::int AS age_days,
+              CASE WHEN ${decidableIndentSql(b.push(currentUserId ?? 0), 'h.department_id')} THEN TRUE ELSE FALSE END AS viewer_may_decide
          FROM purchase_indent_headers h
          JOIN v_indent_header_balance b ON b.indent_id = h.id
          LEFT JOIN lookups it ON it.id = h.indent_type_id
@@ -192,7 +206,7 @@ router.get(
 
     // Status counts for the tab strip — computed over the SAME filter minus status,
     // so the badges always agree with what the list would show.
-    const cb = buildIndentFilter({ ...q, status: undefined });
+    const cb = buildIndentFilter({ ...q, status: undefined }, currentUserId);
     const counts = await query<{ status: string; n: string }>(
       `SELECT h.status, COUNT(*) AS n FROM purchase_indent_headers h ${cb.where()} GROUP BY h.status`,
       cb.params,
@@ -346,7 +360,9 @@ export async function getIndentDocument(id: number): Promise<Record<string, unkn
 
   const approvals = await query(
     `SELECT a.id, a.action, a.level, a.reason, a.from_status, a.to_status, a.created_at,
-            u.employee_name AS actor_name, u.employee_id AS actor_code
+            a.authority, a.actor_roles, a.actor_department_name, a.indent_department_name,
+            COALESCE(a.actor_name, u.employee_name) AS actor_name,
+            COALESCE(a.actor_employee_id, u.employee_id) AS actor_code
        FROM indent_approvals a
        LEFT JOIN users u ON u.id = a.actor_user_id
       WHERE a.indent_id = $1
@@ -404,11 +420,8 @@ const indentSchema = z.object({
   departmentId: z.coerce.number().int().positive({ message: 'Select a department.' }),
   costCentreId: z.coerce.number().int().positive({ message: 'Select a cost centre.' }),
   suggestedSupplierId: z.coerce.number().int().positive().nullable().optional(),
-  // One Required By date per indent (header-level only) — there is deliberately
-  // no per-line override; every line shares whatever the header holds, including
-  // no value at all. Optional: Required By is not part of the Purchase Indent
-  // reference field contract, so it must not be forced or auto-filled.
-  requiredByDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid Required By date.').nullable().optional(),
+  // Mandatory Expected Date per SRS §10 and WP-IND
+  requiredByDate: z.string({ required_error: 'Expected Date is mandatory.' }).regex(/^\d{4}-\d{2}-\d{2}$/, 'Enter a valid Expected Date (YYYY-MM-DD).'),
   remarks: z.string().trim().max(1000).default(''),
   lines: z.array(lineSchema).min(1, 'Add at least one item line.'),
   /** When true the indent is submitted for approval immediately after saving. */
@@ -418,15 +431,23 @@ const indentSchema = z.object({
 type IndentBody = z.infer<typeof indentSchema>;
 
 /** Resolves item snapshots so a later Item Master edit cannot rewrite history. */
-async function resolveLineItems(tx: Parameters<typeof txQuery>[0], lines: IndentBody['lines']) {
+async function resolveLineItems(tx: Parameters<typeof txQuery>[0], lines: IndentBody['lines']): Promise<Map<number, TypedItem & {
+  id: number; item_code: string; item_description: string; uom_id: number | null;
+  item_specification: string; department_id: number | null; cost_centre_id: number | null;
+  standard_rate: string | null; is_active: boolean; indent_type_id: number | null; indent_type_name: string | null;
+}>> {
   const ids = [...new Set(lines.map((l) => l.itemId))];
   const items = await txQuery<{
     id: number; item_code: string; item_description: string; uom_id: number | null;
     item_specification: string; department_id: number | null; cost_centre_id: number | null;
     standard_rate: string | null; is_active: boolean;
+    indent_type_id: number | null; indent_type_name: string | null;
   }>(
     tx,
-    'SELECT * FROM items WHERE id = ANY($1) AND deleted_at IS NULL',
+    `SELECT i.*, it.name AS indent_type_name
+       FROM items i
+       LEFT JOIN lookups it ON it.id = i.indent_type_id
+      WHERE i.id = ANY($1) AND i.deleted_at IS NULL`,
     [ids],
   );
   const map = new Map(items.map((i) => [Number(i.id), i]));
@@ -455,6 +476,13 @@ router.post(
     const body = req.body as IndentBody;
     const userId = req.user!.id;
     const when = body.indentDate ? new Date(`${body.indentDate}T00:00:00`) : new Date();
+    const indentDateStr = body.indentDate ?? dateStamp(when);
+
+    if (body.requiredByDate < indentDateStr) {
+      throw ValidationError('Expected Date must be on or after the indent date.', [
+        { field: 'requiredByDate', message: 'Expected Date must be on or after the indent date.' },
+      ]);
+    }
 
     if (body.submit && !hasPermission(req, 'indent.create')) {
       throw AuthorizationError('You cannot submit indents.');
@@ -462,6 +490,29 @@ router.post(
 
     const id = await withTransaction(async (tx) => {
       const itemMap = await resolveLineItems(tx, body.lines);
+
+      // Indent Type item validation (domain/indent-item-type.ts)
+      let indentType: { id: number; name: string } | null = null;
+      if (body.indentTypeId) {
+        const itRow = await txQueryOne<{ id: number; name: string }>(
+          tx,
+          "SELECT id, name FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL",
+          [body.indentTypeId],
+        );
+        if (itRow) indentType = itRow;
+      }
+      const rule = await itemTypeRule(tx);
+      const typeCheck = checkIndentItemTypes(body.lines, itemMap, indentType, rule);
+      if (typeCheck.errors.length > 0) {
+        throw ValidationError(
+          'Some items do not match the selected indent type.',
+          typeCheck.errors.map((e) => ({
+            field: `lines.${e.index}.itemId`,
+            message: e.message,
+          })),
+        );
+      }
+
       const indentNo = await nextDocumentNumber(tx, 'INDENT', when, { typeId: body.indentTypeId });
       const status: IndentStatus = body.submit ? 'PENDING_APPROVAL' : 'DRAFT';
 
@@ -469,14 +520,15 @@ router.post(
         tx,
         `INSERT INTO purchase_indent_headers
            (indent_no, indent_date, indent_time, indent_type_id, department_id, cost_centre_id,
-            suggested_supplier_id, requested_by_user_id, required_by_date, remarks, status,
+            suggested_supplier_id, requested_by_user_id, required_by_date, expected_date_required,
+            remarks, status,
             submitted_at, submitted_by, created_by, updated_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$8,$8)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,TRUE,$10,$11,$12,$13,$8,$8)
          RETURNING id`,
         [
-          indentNo, dateStamp(when), timeStamp(), body.indentTypeId ?? null,
+          indentNo, indentDateStr, timeStamp(), body.indentTypeId ?? null,
           body.departmentId ?? null, body.costCentreId ?? null, body.suggestedSupplierId ?? null,
-          userId, body.requiredByDate ?? null, body.remarks, status,
+          userId, body.requiredByDate, body.remarks, status,
           body.submit ? new Date().toISOString() : null, body.submit ? userId : null,
         ],
       );
@@ -498,18 +550,26 @@ router.post(
             line.costCentreId ?? item.cost_centre_id ?? body.costCentreId ?? null,
             line.estimatedRate != null && line.estimatedRate !== ''
               ? toRate(line.estimatedRate) : item.standard_rate,
-            // Header's Required By, always (may be null) — there is no line-level override.
-            body.requiredByDate ?? null,
+            body.requiredByDate,
             line.remarks,
           ],
         );
       }
 
       if (body.submit) {
+        const snap = await approvalSnapshot(tx, userId, req.user!.roles, null);
         await tx.query(
-          `INSERT INTO indent_approvals (indent_id, action, actor_user_id, from_status, to_status)
-           VALUES ($1,'SUBMIT',$2,'DRAFT','PENDING_APPROVAL')`,
-          [header.id, userId],
+          `INSERT INTO indent_approvals
+             (indent_id, action, actor_user_id, reason, from_status, to_status,
+              actor_employee_id, actor_name, actor_roles, actor_department_id, actor_department_name,
+              indent_department_id, indent_department_name, authority)
+           VALUES ($1,'SUBMIT',$2,NULL,'DRAFT','PENDING_APPROVAL',$3,$4,$5,$6,$7,$8,$9,NULL)`,
+          [
+            header.id, userId,
+            snap.actorEmployeeId, snap.actorName, snap.actorRoles,
+            snap.actorDepartmentId, snap.actorDepartmentName,
+            snap.indentDepartmentId, snap.indentDepartmentName,
+          ],
         );
       }
 
@@ -529,11 +589,6 @@ router.post(
 
 router.put(
   '/:id',
-  // A PENDING_APPROVAL indent is now editable (see domain/status.ts) by
-  // either its raiser (indent.edit) or an authorised approver reviewing it
-  // (indent.approve) — a Purchase Head who holds ONLY the approve permission
-  // must still be able to correct it while reviewing, not just once they
-  // also happen to hold indent.edit.
   requireAnyPermission('indent.edit', 'indent.approve'),
   validateBody(indentSchema),
   asyncHandler(async (req, res) => {
@@ -541,18 +596,60 @@ router.put(
     const body = req.body as IndentBody;
     const userId = req.user!.id;
 
-    const before = await queryOne<{ status: IndentStatus; indent_no: string; requested_by_user_id: number }>(
-      'SELECT status, indent_no, requested_by_user_id FROM purchase_indent_headers WHERE id = $1',
+    const before = await queryOne<{
+      status: IndentStatus; indent_no: string; requested_by_user_id: number;
+      expected_date_required: boolean; indent_type_id: number | null; indent_date: string;
+    }>(
+      'SELECT status, indent_no, requested_by_user_id, expected_date_required, indent_type_id, indent_date FROM purchase_indent_headers WHERE id = $1',
       [id],
     );
     if (!before) throw NotFoundError('Purchase indent');
 
-    // SRS §10: approved/rejected/terminal documents are protected from
-    // further mutation. DRAFT and PENDING_APPROVAL are both editable.
     assertIndentEditable(before.status, before.indent_no);
+
+    if (before.expected_date_required && !body.requiredByDate) {
+      throw ValidationError('Expected Date is required.', [
+        { field: 'requiredByDate', message: 'Expected Date is required.' },
+      ]);
+    }
+    if (body.requiredByDate && body.requiredByDate < (body.indentDate ?? before.indent_date)) {
+      throw ValidationError('Expected Date must be on or after the indent date.', [
+        { field: 'requiredByDate', message: 'Expected Date must be on or after the indent date.' },
+      ]);
+    }
 
     await withTransaction(async (tx) => {
       const itemMap = await resolveLineItems(tx, body.lines);
+
+      // Indent Type item validation with grandfathered items check
+      let indentType: { id: number; name: string } | null = null;
+      if (body.indentTypeId) {
+        const itRow = await txQueryOne<{ id: number; name: string }>(
+          tx,
+          "SELECT id, name FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL",
+          [body.indentTypeId],
+        );
+        if (itRow) indentType = itRow;
+      }
+      const rule = await itemTypeRule(tx);
+      let grandfathered = new Set<number>();
+      if (before.indent_type_id === (body.indentTypeId ?? null)) {
+        const existingLines = await txQuery<{ item_id: number }>(
+          tx, 'SELECT item_id FROM purchase_indent_lines WHERE indent_id = $1', [id],
+        );
+        grandfathered = new Set(existingLines.map((l) => Number(l.item_id)));
+      }
+      const typeCheck = checkIndentItemTypes(body.lines, itemMap, indentType, rule, grandfathered);
+      if (typeCheck.errors.length > 0) {
+        throw ValidationError(
+          'Some items do not match the selected indent type.',
+          typeCheck.errors.map((e) => ({
+            field: `lines.${e.index}.itemId`,
+            message: e.message,
+          })),
+        );
+      }
+
       const status: IndentStatus = body.submit ? 'PENDING_APPROVAL' : before.status;
       if (body.submit) assertIndentTransition(before.status, 'PENDING_APPROVAL');
 
@@ -591,10 +688,19 @@ router.put(
       }
 
       if (body.submit) {
+        const snap = await approvalSnapshot(tx, userId, req.user!.roles, null);
         await tx.query(
-          `INSERT INTO indent_approvals (indent_id, action, actor_user_id, from_status, to_status)
-           VALUES ($1,'SUBMIT',$2,$3,'PENDING_APPROVAL')`,
-          [id, userId, before.status],
+          `INSERT INTO indent_approvals
+             (indent_id, action, actor_user_id, reason, from_status, to_status,
+              actor_employee_id, actor_name, actor_roles, actor_department_id, actor_department_name,
+              indent_department_id, indent_department_name, authority)
+           VALUES ($1,'SUBMIT',$2,NULL,$3,'PENDING_APPROVAL',$4,$5,$6,$7,$8,$9,$10,NULL)`,
+          [
+            id, userId, before.status,
+            snap.actorEmployeeId, snap.actorName, snap.actorRoles,
+            snap.actorDepartmentId, snap.actorDepartmentName,
+            snap.indentDepartmentId, snap.indentDepartmentName,
+          ],
         );
       }
 
@@ -641,9 +747,10 @@ function transitionRoute(path: string, opts: TransitionOptions) {
       const result = await withTransaction(async (tx) => {
         const header = await txQueryOne<{
           id: number; indent_no: string; status: IndentStatus; requested_by_user_id: number | null;
+          department_id: number | null;
         }>(
           tx,
-          `SELECT id, indent_no, status, requested_by_user_id
+          `SELECT id, indent_no, status, requested_by_user_id, department_id
              FROM purchase_indent_headers WHERE id = $1 FOR UPDATE`,
           [id],
         );
@@ -651,6 +758,22 @@ function transitionRoute(path: string, opts: TransitionOptions) {
 
         assertNotAlready('Indent', header.indent_no, header.status, opts.to);
         assertIndentTransition(header.status, opts.to);
+
+        // Department HOD / Purchase HOD authority check (WP-IND)
+        let authRes: Awaited<ReturnType<typeof resolveIndentAuthority>> | null = null;
+        if (opts.action === 'APPROVE' || opts.action === 'REJECT' || opts.action === 'UNAPPROVE') {
+          const actor = {
+            id: userId,
+            roles: req.user!.roles,
+            isSuperAdmin: Boolean(req.user!.isSuperAdmin),
+          };
+          authRes = await resolveIndentAuthority(tx, actor, header.department_id);
+          if (!authRes.authority) {
+            throw AuthorizationError(
+              authRes.blockedReason ?? 'You do not have authority to decide on this indent.',
+            );
+          }
+        }
 
         // Reopen is for a rejected indent, or for the requester pulling their own indent
         // back before a decision. From APPROVED it skipped UNAPPROVE's approve right and its
@@ -757,10 +880,19 @@ function transitionRoute(path: string, opts: TransitionOptions) {
           params,
         );
 
+        const snap = await approvalSnapshot(tx, userId, req.user!.roles, authRes);
         await tx.query(
-          `INSERT INTO indent_approvals (indent_id, action, actor_user_id, reason, from_status, to_status)
-           VALUES ($1,$2,$3,$4,$5,$6)`,
-          [id, opts.action, userId, reason ?? null, header.status, opts.to],
+          `INSERT INTO indent_approvals
+             (indent_id, action, actor_user_id, reason, from_status, to_status,
+              actor_employee_id, actor_name, actor_roles, actor_department_id, actor_department_name,
+              indent_department_id, indent_department_name, authority)
+           VALUES ($1,$2,$3,$4,$5,$6, $7,$8,$9,$10,$11,$12,$13,$14)`,
+          [
+            id, opts.action, userId, reason ?? null, header.status, opts.to,
+            snap.actorEmployeeId, snap.actorName, snap.actorRoles,
+            snap.actorDepartmentId, snap.actorDepartmentName,
+            snap.indentDepartmentId, snap.indentDepartmentName, snap.authority,
+          ],
         );
 
         await auditIn(tx, {

@@ -21,7 +21,7 @@ import {
  */
 export const BACKUP_TABLES = [
   'permissions', 'roles', 'role_permissions',
-  'lookups', 'users', 'user_roles',
+  'lookups', 'users', 'user_roles', 'user_table_preferences',
   // Sync runs reference only users. Suppliers, items and GRN headers name the run that made them
   // (migration 048, source_job_id), so the runs are restored before them.
   'google_sync_jobs',
