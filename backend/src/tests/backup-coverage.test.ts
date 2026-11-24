@@ -64,6 +64,14 @@ beforeAll(async () => {
   app = createApp();
   backupsDir = paths.backups;
   adminId = Number((await query<{ id: number }>(`SELECT id FROM users WHERE employee_id = '10221'`))[0]!.id);
+  // The database is shared with the files that run before this one; recover-admin.test.ts changes and locks this
+  // account's password. Give it the credential this file signs in with, whatever ran first.
+  const { hashPassword } = await import('../auth/tokens.js');
+  await query(
+    `UPDATE users SET password_hash = $1, must_change_password = FALSE, failed_login_count = 0, locked_until = NULL, is_active = TRUE
+      WHERE id = $2`,
+    [await hashPassword('Admin@12345'), adminId],
+  );
 });
 
 afterAll(async () => {
