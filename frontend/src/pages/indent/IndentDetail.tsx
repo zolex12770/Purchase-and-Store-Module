@@ -12,6 +12,7 @@ import {
   ShoppingCart, RotateCcw, Trash2, History, Eye, Download,
 } from 'lucide-react';
 import { api, fetchHtml, downloadFile } from '../../lib/api';
+import { ItemHistoryModal, ItemHistoryButton } from '../../components/ItemHistoryModal';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader, PrintHeader } from '../../layout/AppShell';
@@ -83,6 +84,7 @@ export default function IndentDetail() {
   const qc = useQueryClient();
 
   const [action, setAction] = useState<ActionKind | null>(null);
+  const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [reason, setReason] = useState('');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -340,7 +342,9 @@ export default function IndentDetail() {
                 {data.lines.map((l) => (
                   <tr key={l.indent_line_id} className="clickable" onClick={() => navigate(`/masters/items/${l.item_id}`)}>
                     <td className="cell-muted num">{l.line_no}</td>
-                    <td className="cell-code">{l.item_code}</td>
+                    <td className="cell-code">
+                      <div className="row" style={{ gap: 4 }}>{l.item_code}<ItemHistoryButton onOpen={() => setHistoryItemId(l.item_id)} /></div>
+                    </td>
                     <td style={{ minWidth: 200, maxWidth: 340 }}>
                       <div className="cell-strong cell-wrap">{l.item_description}</div>
                       {l.item_specification && (
@@ -537,6 +541,7 @@ export default function IndentDetail() {
           />
         )}
       </Modal>
+      <ItemHistoryModal itemId={historyItemId} context="indent" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }

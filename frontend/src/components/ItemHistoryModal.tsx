@@ -1,56 +1,33 @@
 /**
- * Item history (Purchase Module pin-point, Point 2/3; spec §3.9).
+ * Item history (Release 1, WP-UI1), by the screen that opens it.
  *
- * A quick look from Indent/PO/GRN — "when did this item last come in, on
- * which indent/PO/supplier, how much GRN, how much requisitioned/issued" —
- * without leaving the document being worked on: it opens as a side drawer.
- * Reuses `GET /items/:id` verbatim (the call the Item Master detail page
- * already makes) rather than inventing a second traceability model; only the
- * `historyLimit` query param and two extra sections (indentHistory,
- * grnHistory with line-level multi-PO attribution) were added there for this.
+ * The owner: "indent me sirf indent rkhna h or PO me sab kuchh". The context the caller
+ * passes goes to `GET /items/:id/history?context=...`, and the SERVER picks the sections:
+ *   indent        -> indent records only;
+ *   po            -> everything: indent, PO, GRN, QC, requisition, issue, stock lots, movement;
+ *   grn           -> PO (open lines first), previous receipts, QC, receipt lots;
+ *   requisition   -> requisitions (requested / approved / issued / pending), issues;
+ *   direct_issue  -> the lots the store can issue from, issues.
+ * A section the user may not see is not sent, so it is not drawn (never zeros).
+ *
+ * It opens as a side drawer, so the document being worked on stays where it was.
+ * `GET /items/:id` (the Item Master's detail call) is left as it was.
  */
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { History } from 'lucide-react';
 import { api, qs } from '../lib/api';
-import { useAuth } from '../lib/auth';
-import { Drawer, Select, LoadingBlock, ErrorState, EmptyState, StatusBadge } from './ui';
+import { Button, Drawer, Select, LoadingBlock, ErrorState, EmptyState, StatusBadge, MovementChip, Checkbox, Banner } from './ui';
 import { StatStrip } from './KpiCard';
-import { qty, money, formatDate, text } from '../lib/format';
+import { formatDate, money, qty } from '../lib/format';
+import {
+  CONTEXT_TITLES, HISTORY_SECTIONS, MISSING, cellText, cellValue, isKnownSection, isNumericKind,
+  sectionCountLabel,
+  type HistoryColumn, type HistoryContext, type HistoryRow, type HistorySection, type HistorySummaryItem,
+  type ItemHistoryResponse,
+} from './historySections';
 
-interface ItemHistoryData {
-  id: number;
-  item_code: string;
-  item_description: string;
-  item_specification: string;
-  uom_code: string | null;
-  live_stock_qty: string;
-  summary: {
-    total_ordered_qty: string; total_received_qty: string; pending_qty: string;
-  };
-  indentHistory: {
-    indent_line_id: number; indent_id: number; indent_no: string; indent_date: string;
-    indent_qty: string; ordered_qty: string; pending_qty: string; indent_status: string;
-  }[];
-  rateHistory: {
-    po_id: number; po_no: string; po_date: string; supplier_name: string;
-    po_qty: string; final_rate: string; received_qty: string; po_status: string;
-    /** Still to be delivered: 0 unless the order is issued and open and the line open (migration 031). */
-    open_pending_qty: string;
-  }[];
-  grnHistory: {
-    grn_line_id: number; grn_id: number; grn_no: string; grn_date: string; grn_status: string;
-    grn_qty: string; po_id: number; po_no: string; supplier_name: string;
-  }[];
-  requisitions: {
-    requisition_line_id: number; requisition_id: number; requisition_no: string; requisition_date: string;
-    requested_qty: string; issued_qty: string; pending_qty: string; hod_status: string; store_status: string;
-  }[];
-  issueHistory: {
-    id: number; issue_slip_no: string; issue_date: string; requisition_id: number; requisition_no: string;
-    issue_qty: string; store_user_name: string | null;
-  }[];
-}
+export type { HistoryContext } from './historySections';
 
 const LIMIT_OPTIONS = [
   { value: 5, label: 'Latest 5' },
@@ -61,38 +38,109 @@ const LIMIT_OPTIONS = [
 ];
 
 /** Pending quantities read amber; zero reads quiet, never coloured. */
-const pendingStyle = (v: string | number) => ({ color: Number(v) > 0 ? 'var(--value-pending)' : 'var(--value-zero)' });
+const pendingStyle = (v: unknown) => ({ color: Number(v) > 0 ? 'var(--value-pending)' : 'var(--value-zero)' });
 
-function Section({ title, count: n, children }: { title: string; count: number; children: ReactNode }) {
+function summaryValue(s: HistorySummaryItem): string {
+  if (s.value === null || s.value === undefined || s.value === '') return MISSING;
+  switch (s.unit) {
+    case 'money': return money(s.value);
+    case 'date': return formatDate(s.value);
+    default: return qty(s.value);
+  }
+}
+
+function Cell({ col, row }: { col: HistoryColumn; row: HistoryRow }) {
+  const v = cellValue(col, row);
+  const numeric = isNumericKind(col.kind);
+  if (col.kind === 'status') {
+    return <td>{v === null || v === undefined || v === '' ? <span className="cell-muted">{MISSING}</span> : <StatusBadge status={String(v)} plain />}</td>;
+  }
+  if (col.kind === 'movement') {
+    return <td><MovementChip type={v === null || v === undefined ? null : String(v)} /></td>;
+  }
+  const className = [
+    numeric ? 'right num' : '',
+    col.kind === 'code' ? 'cell-code' : '',
+    col.kind === 'wrap' ? 'cell-wrap' : '',
+  ].filter(Boolean).join(' ') || undefined;
   return (
-    <section style={{ marginBottom: 'var(--space-5)' }}>
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-        <h3 style={{ fontSize: 'var(--fs-14)', fontWeight: 600, color: 'var(--text-1)', letterSpacing: 0 }}>{title}</h3>
-        <span className="cell-muted">{n} record{n === 1 ? '' : 's'}</span>
+    <td
+      className={className}
+      style={col.kind === 'pending' ? pendingStyle(v) : col.kind === 'wrap' ? { minWidth: 160, maxWidth: 240 } : undefined}
+    >
+      {cellText(col.kind, v)}
+    </td>
+  );
+}
+
+function SectionTable({ section, anchorId }: { section: HistorySection; anchorId: string }) {
+  const known = isKnownSection(section.key);
+  return (
+    <section id={anchorId} style={{ marginBottom: 'var(--space-5)', scrollMarginTop: 'var(--space-12)' }}>
+      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6, gap: 8, flexWrap: 'wrap' }}>
+        <h3 style={{ fontSize: 'var(--fs-14)', fontWeight: 600, color: 'var(--text-1)', letterSpacing: 0 }}>{section.title}</h3>
+        <span className="cell-muted">{sectionCountLabel(section.rows.length, section.total)}</span>
       </div>
-      {n === 0 ? (
+      {section.note && <div className="cell-muted" style={{ marginBottom: 6 }}>{section.note}</div>}
+      {!known ? (
+        // Never silently dropped: a section this version of the screen cannot draw is named.
+        <Banner tone="warning">This screen cannot show the section "{section.title}" yet. Reload the page to get the latest version.</Banner>
+      ) : section.rows.length === 0 ? (
         <div className="cell-muted" style={{ padding: 'var(--space-2) 0' }}>None.</div>
       ) : (
         <div className="table-wrap" style={{ border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-md)' }}>
-          <table className="table table-compact">{children}</table>
+          <table className="table table-compact">
+            <thead>
+              <tr>
+                {HISTORY_SECTIONS[section.key as keyof typeof HISTORY_SECTIONS].columns.map((c) => (
+                  <th key={c.key} className={isNumericKind(c.kind) ? 'right' : undefined}>{c.label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {section.rows.map((row) => {
+                const r = HISTORY_SECTIONS[section.key as keyof typeof HISTORY_SECTIONS];
+                return (
+                  <tr key={r.rowKey(row)}>
+                    {r.columns.map((c) => <Cell key={c.key} col={c} row={row} />)}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       )}
     </section>
   );
 }
 
-export function ItemHistoryModal({ itemId, onClose }: { itemId: number | null; onClose: () => void }) {
-  const [historyLimit, setHistoryLimit] = useState(10);
-  const { canAny } = useAuth();
-  const seesPurchase = canAny('po.view', 'dashboard.analyze');
+export function ItemHistoryModal({
+  itemId, context, onClose,
+}: {
+  itemId: number | null;
+  /** The screen that opened it: decides which history is shown. */
+  context: HistoryContext;
+  onClose: () => void;
+}) {
+  const [limit, setLimit] = useState(10);
+  const [showAlignment, setShowAlignment] = useState(false);
 
   const detail = useQuery({
-    queryKey: ['item-history', itemId, historyLimit],
-    queryFn: () => api.get<ItemHistoryData>(`/items/${itemId}${qs({ historyLimit })}`),
+    queryKey: ['item-history', itemId, context, limit, showAlignment],
+    queryFn: () => api.get<ItemHistoryResponse>(
+      `/items/${itemId}/history${qs({ context, limit, hideAlignment: showAlignment ? 'false' : 'true' })}`,
+    ),
     enabled: itemId !== null,
+    // Changing the range or the alignment switch keeps the same item's history on screen
+    // while the new one loads; another item never shows the previous item's rows.
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === itemId && prevQuery?.queryKey[2] === context ? prev : undefined),
   });
 
   const d = detail.data;
+  const title = CONTEXT_TITLES[context] ?? 'Item history';
+  const anchor = (key: string) => `item-history-${key}`;
+  const hasMovement = d?.sections.some((s) => s.key === 'movement') ?? false;
+  const empty = d ? d.sections.every((s) => s.total === 0) : false;
 
   return (
     <Drawer
@@ -102,135 +150,103 @@ export function ItemHistoryModal({ itemId, onClose }: { itemId: number | null; o
       title={
         <span className="row" style={{ gap: 8 }}>
           <History size={18} aria-hidden style={{ color: 'var(--text-3)' }} />
-          {d ? `${d.item_code} — item history` : 'Item history'}
+          {d ? `${d.item.item_code} — ${title.toLowerCase()}` : title}
         </span>
       }
-      subtitle={d ? d.item_description : undefined}
+      subtitle={d ? d.item.item_description : undefined}
     >
       {detail.isLoading ? (
         <LoadingBlock label="Loading item history…" />
       ) : detail.error ? (
         <ErrorState error={detail.error} onRetry={() => void detail.refetch()} title="Could not load this item's history" />
       ) : !d ? null : (
-        <>
-          <StatStrip
-            label="Item summary"
-            items={[
-              { label: 'Live stock', value: qty(d.live_stock_qty), tone: Number(d.live_stock_qty) < 0 ? 'danger' : 'default' },
-              { label: 'Total PO qty', value: qty(d.summary.total_ordered_qty) },
-              { label: 'Total GRN qty', value: qty(d.summary.total_received_qty) },
-              { label: 'Pending GRN qty', value: qty(d.summary.pending_qty), tone: Number(d.summary.pending_qty) > 0 ? 'warning' : 'default' },
-            ]}
-          />
+        <div>
+          {d.summary.length > 0 && (
+            <StatStrip
+              label="Item summary"
+              items={d.summary.map((s) => ({
+                label: s.label,
+                value: summaryValue(s),
+                tone: s.key === 'live_stock' && Number(s.value) < 0 ? 'danger'
+                  : /pending/.test(s.key) && Number(s.value) > 0 ? 'warning' : 'default',
+              }))}
+            />
+          )}
 
           <div className="row" style={{ justifyContent: 'space-between', marginBottom: 'var(--space-4)', flexWrap: 'wrap', gap: 8 }}>
             <span className="cell-muted">
-              Showing {LIMIT_OPTIONS.find((o) => o.value === historyLimit)?.label.toLowerCase() ?? `latest ${historyLimit}`} of each record type
+              {d.sections.length > 1
+                ? `Showing the ${LIMIT_OPTIONS.find((o) => o.value === limit)?.label.toLowerCase() ?? `latest ${limit}`} of each record type`
+                : `Showing the ${LIMIT_OPTIONS.find((o) => o.value === limit)?.label.toLowerCase() ?? `latest ${limit}`} records`}
             </span>
-            <Select
-              className="input-sm" style={{ width: 150 }}
-              value={historyLimit}
-              onChange={(e) => setHistoryLimit(Number(e.target.value))}
-              aria-label="History range"
-            >
-              {LIMIT_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-            </Select>
+            <div className="row" style={{ gap: 12, flexWrap: 'wrap' }}>
+              {hasMovement && (
+                <Checkbox
+                  checked={showAlignment}
+                  onChange={setShowAlignment}
+                  label="Show stock alignment entries"
+                />
+              )}
+              <Select
+                className="input-sm" style={{ width: 150 }}
+                value={limit}
+                onChange={(e) => setLimit(Number(e.target.value))}
+                aria-label="History range"
+              >
+                {LIMIT_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+              </Select>
+            </div>
           </div>
 
-          <Section title="Indent history" count={d.indentHistory.length}>
-            <thead><tr><th>Date</th><th>Indent no</th><th className="right">Qty</th><th className="right">Ordered</th><th className="right">Pending</th><th>Status</th></tr></thead>
-            <tbody>
-              {d.indentHistory.map((r) => (
-                <tr key={r.indent_line_id}>
-                  <td>{formatDate(r.indent_date)}</td>
-                  <td className="cell-code">{r.indent_no}</td>
-                  <td className="right num">{qty(r.indent_qty)}</td>
-                  <td className="right num">{qty(r.ordered_qty)}</td>
-                  <td className="right num" style={pendingStyle(r.pending_qty)}>{qty(r.pending_qty)}</td>
-                  <td><StatusBadge status={r.indent_status} plain /></td>
-                </tr>
+          {/* The complete history is long: one chip per section jumps to it. */}
+          {d.sections.length > 2 && (
+            <nav
+              aria-label="History sections"
+              className="row"
+              style={{
+                position: 'sticky', top: 'calc(-1 * var(--space-5))', zIndex: 1, gap: 6, flexWrap: 'wrap',
+                padding: 'var(--space-2) 0', marginBottom: 'var(--space-3)', background: 'var(--surface-1)',
+                borderBottom: '1px solid var(--border-subtle)',
+              }}
+            >
+              {d.sections.map((s) => (
+                <button
+                  key={s.key}
+                  type="button"
+                  className="chip-toggle"
+                  onClick={() => document.getElementById(anchor(s.key))?.scrollIntoView({ block: 'start', behavior: 'smooth' })}
+                >
+                  {s.title.replace(/ \(.*\)$/, '')} · {s.total}
+                </button>
               ))}
-            </tbody>
-          </Section>
-
-          {/* The server sends purchase orders and their rates only to roles that may see them. */}
-          {seesPurchase && (
-            <Section title="Purchase order history" count={d.rateHistory.length}>
-              <thead><tr><th>Date</th><th>PO no</th><th>Supplier</th><th className="right">PO qty</th><th className="right">Rate</th><th className="right">Received</th><th className="right">Pending</th><th>Status</th></tr></thead>
-              <tbody>
-                {d.rateHistory.map((r) => (
-                  <tr key={r.po_id}>
-                    <td>{formatDate(r.po_date)}</td>
-                    <td className="cell-code">{r.po_no}</td>
-                    <td className="cell-wrap" style={{ minWidth: 160, maxWidth: 240 }}>{r.supplier_name}</td>
-                    <td className="right num">{qty(r.po_qty)}</td>
-                    <td className="right num">{money(r.final_rate)}</td>
-                    <td className="right num cell-strong">{qty(r.received_qty)}</td>
-                    {/* The 'Pending GRN qty' tile's rule: a draft, a short-closed order and a closed line show 0. */}
-                    <td className="right num" style={pendingStyle(r.open_pending_qty)}>{qty(r.open_pending_qty)}</td>
-                    <td><StatusBadge status={r.po_status} plain /></td>
-                  </tr>
-                ))}
-              </tbody>
-            </Section>
+            </nav>
           )}
 
-          <Section title="GRN history (line-level PO attribution)" count={d.grnHistory.length}>
-            <thead><tr><th>Date</th><th>GRN no</th><th>PO no</th><th>Supplier</th><th className="right">GRN qty</th><th>Status</th></tr></thead>
-            <tbody>
-              {d.grnHistory.map((r) => (
-                <tr key={r.grn_line_id}>
-                  <td>{formatDate(r.grn_date)}</td>
-                  <td className="cell-code">{r.grn_no}</td>
-                  <td className="cell-code">{r.po_no}</td>
-                  <td className="cell-wrap" style={{ minWidth: 160, maxWidth: 240 }}>{r.supplier_name}</td>
-                  <td className="right num cell-strong">{qty(r.grn_qty)}</td>
-                  <td><StatusBadge status={r.grn_status} plain /></td>
-                </tr>
-              ))}
-            </tbody>
-          </Section>
+          {d.sections.map((s) => <SectionTable key={s.key} section={s} anchorId={anchor(s.key)} />)}
 
-          <Section title="Requisition history" count={d.requisitions.length}>
-            <thead><tr><th>Date</th><th>Requisition no</th><th className="right">Requested</th><th className="right">Issued</th><th className="right">Pending</th><th>HOD</th><th>Store</th></tr></thead>
-            <tbody>
-              {d.requisitions.map((r) => (
-                <tr key={r.requisition_line_id}>
-                  <td>{formatDate(r.requisition_date)}</td>
-                  <td className="cell-code">{r.requisition_no}</td>
-                  <td className="right num">{qty(r.requested_qty)}</td>
-                  <td className="right num cell-strong">{qty(r.issued_qty)}</td>
-                  <td className="right num" style={pendingStyle(r.pending_qty)}>{qty(r.pending_qty)}</td>
-                  <td><StatusBadge status={r.hod_status} plain /></td>
-                  <td><StatusBadge status={r.store_status} plain /></td>
-                </tr>
-              ))}
-            </tbody>
-          </Section>
-
-          <Section title="Issue history" count={d.issueHistory.length}>
-            <thead><tr><th>Date</th><th>Issue slip</th><th>Requisition no</th><th className="right">Issued qty</th><th>Issued by</th></tr></thead>
-            <tbody>
-              {d.issueHistory.map((r) => (
-                <tr key={r.id}>
-                  <td>{formatDate(r.issue_date)}</td>
-                  <td className="cell-code">{r.issue_slip_no}</td>
-                  <td className="cell-code">{r.requisition_no}</td>
-                  <td className="right num cell-strong">{qty(r.issue_qty)}</td>
-                  <td>{text(r.store_user_name)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </Section>
-
-          {d.indentHistory.length === 0 && d.rateHistory.length === 0 && d.grnHistory.length === 0
-            && d.requisitions.length === 0 && d.issueHistory.length === 0 && (
-            <EmptyState title="No transactional history yet" message={seesPurchase
-              ? 'This item has not appeared on any indent, PO, GRN or requisition.'
-              : 'This item has not appeared on any indent, GRN or requisition.'} />
+          {empty && (
+            <EmptyState
+              title="No history yet"
+              message={context === 'indent'
+                ? 'This item has not appeared on any indent.'
+                : 'This item has no records of the kinds shown here.'}
+            />
           )}
-        </>
+        </div>
       )}
     </Drawer>
+  );
+}
+
+/**
+ * The History button of a document's line. It stops the click, so a line that opens the
+ * Item Master on click (Indent and GRN detail) does not navigate away as well.
+ */
+export function ItemHistoryButton({ onOpen }: { onOpen: () => void }) {
+  return (
+    <Button
+      variant="ghost" size="sm" title="Item history" aria-label="Item history" icon={<History size={13} />}
+      onClick={(e) => { e.stopPropagation(); onOpen(); }}
+    />
   );
 }

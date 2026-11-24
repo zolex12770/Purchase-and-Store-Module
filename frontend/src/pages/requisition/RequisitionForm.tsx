@@ -12,12 +12,13 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Trash2, Save, Send, ArrowLeft, Info, Package } from 'lucide-react';
+import { Plus, Trash2, Save, Send, ArrowLeft, Info, Package, History } from 'lucide-react';
 import { api, ApiError } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { useLookupOptions, useUserOptions, fetchItemProfile, type ItemProfile } from '../../lib/masters';
 import { ItemSelect } from '../../components/MasterSelect';
+import { ItemHistoryModal } from '../../components/ItemHistoryModal';
 import { matchCostCentre } from '../../lib/costCentreMatch';
 import {
   mayChangeRequisition, maySubmitRequisition, requisitionFormMode, requisitionFormActions, type RequisitionParties,
@@ -64,6 +65,7 @@ export default function RequisitionForm() {
   const [costCentreId, setCostCentreId] = useState<number | null>(null);
   const [remarks, setRemarks] = useState('');
   const [lines, setLines] = useState<LineDraft[]>([newLine()]);
+  const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const costCentreManualRef = useRef(false);
@@ -377,12 +379,20 @@ export default function RequisitionForm() {
                     <tr key={l.uid}>
                       <td className="cell-muted num">{i + 1}</td>
                       <td>
-                        <ItemSelect
-                          value={l.itemId}
-                          selectedCode={l.itemCode}
-                          selectedDescription={l.itemDescription}
-                          onChange={(itemId) => void selectItem(l.uid, itemId)}
-                        />
+                        <div className="row" style={{ gap: 4 }}>
+                          <div className="grow" style={{ minWidth: 0 }}>
+                            <ItemSelect
+                              value={l.itemId}
+                              selectedCode={l.itemCode}
+                              selectedDescription={l.itemDescription}
+                              onChange={(itemId) => void selectItem(l.uid, itemId)}
+                            />
+                          </div>
+                          {l.itemId != null && (
+                            <Button variant="ghost" size="sm" title="Item history" icon={<History size={13} />}
+                                    onClick={() => setHistoryItemId(l.itemId)} />
+                          )}
+                        </div>
                       </td>
                       <td className="cell-wrap cell-strong" style={{ minWidth: 160, maxWidth: 280 }}>{text(l.itemDescription)}</td>
                       <td className="cell-muted">{text(l.mainGroupName)}</td>
@@ -481,6 +491,8 @@ export default function RequisitionForm() {
           )}
         </span>
       </div>
+
+      <ItemHistoryModal itemId={historyItemId} context="requisition" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }

@@ -11,7 +11,7 @@
 import { useState, useMemo, useRef } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Plus, Printer, Eye, Search, Trash2, Layers,
+  Plus, Printer, Eye, Search, Trash2, Layers, History,
 } from 'lucide-react';
 import { api, qs, fetchHtml, type PageMeta } from '../../lib/api';
 import { latestOnly } from '../../lib/latestOnly';
@@ -28,6 +28,7 @@ import { qty, formatDate, count, toShortUom, isIntegerUom } from '../../lib/form
 import { useLookupOptions, useUserOptions, type ItemOption } from '../../lib/masters';
 import { ItemSelect } from '../../components/MasterSelect';
 import { MlnAllocationModal, type MlnAllocationSelection } from '../../components/MlnAllocationModal';
+import { ItemHistoryModal } from '../../components/ItemHistoryModal';
 
 interface DirectIssueHeader {
   id: number;
@@ -106,6 +107,7 @@ export default function DirectIssuePage() {
 
   // Modals
   const [newModalOpen, setNewModalOpen] = useState(false);
+  const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [viewDetailId, setViewDetailId] = useState<number | null>(null);
 
   // New Issue Draft Form
@@ -749,12 +751,20 @@ export default function DirectIssuePage() {
                     return (
                       <tr key={idx}>
                         <td style={{ minWidth: 220 }}>
-                          <ItemSelect
-                            value={l.itemId}
-                            selectedCode={l.itemCode}
-                            selectedDescription={l.itemDescription}
-                            onChange={(_id, it) => handleLineItemSelect(idx, it)}
-                          />
+                          <div className="row" style={{ gap: 4 }}>
+                            <div className="grow" style={{ minWidth: 0 }}>
+                              <ItemSelect
+                                value={l.itemId}
+                                selectedCode={l.itemCode}
+                                selectedDescription={l.itemDescription}
+                                onChange={(_id, it) => handleLineItemSelect(idx, it)}
+                              />
+                            </div>
+                            {l.itemId != null && (
+                              <Button variant="ghost" size="sm" title="Item history" icon={<History size={13} />}
+                                      onClick={() => setHistoryItemId(l.itemId)} />
+                            )}
+                          </div>
                         </td>
                         <td style={{ textAlign: 'right' }}>
                           {l.itemId != null ? (
@@ -1040,6 +1050,8 @@ export default function DirectIssuePage() {
           />
         )}
       </Modal>
+
+      <ItemHistoryModal itemId={historyItemId} context="direct_issue" onClose={() => setHistoryItemId(null)} />
     </div>
   );
 }

@@ -20,6 +20,7 @@ import {
 import { Children, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { moneyCompact, numberCompact, percent, count } from '../lib/format';
 import { useCountUp } from '../lib/useCountUp';
+import { chooseDisplay, compactOf, FIT_RANGES, MISSING_VALUE } from '../lib/kpiFit';
 import { Skeleton, Tooltip } from './ui';
 
 export interface MetricValue {
@@ -65,6 +66,77 @@ function MetricTooltip({ metric }: { metric: MetricValue }) {
   );
 }
 
+/**
+ * A figure that fits its card (lib/kpiFit.ts): the full value, at a smaller size if need
+ * be, then its compact form with the exact value as the tooltip, then wrapped - never cut
+ * with "…" and never spilling into the next card. The card keeps its default size.
+ */
+export function FitText({
+  text, range, exact,
+}: {
+  text: string;
+  range: { maxFontPx: number; minFontPx: number };
+  /** The exact figure, when `text` is already a rounded or compact form of it. */
+  exact?: string;
+}) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [box, setBox] = useState<{ avail: number; font: number } | null>(null);
+  const [overflowKey, setOverflowKey] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    const host = ref.current?.parentElement;
+    if (!host) return;
+    const measure = () => {
+      const cs = getComputedStyle(host);
+      const avail = Math.floor(host.clientWidth - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0));
+      const font = parseFloat(cs.fontSize) || range.maxFontPx;
+      setBox((prev) => (prev && prev.avail === avail && prev.font === font ? prev : { avail, font }));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, [range.maxFontPx]);
+
+  const key = `${text}|${box?.avail ?? ''}|${box?.font ?? ''}`;
+  const overflowed = overflowKey === key;
+  const fit = box
+    ? chooseDisplay(text, { availablePx: box.avail, maxFontPx: box.font, minFontPx: Math.min(range.minFontPx, box.font) })
+    : null;
+  let shown = fit?.text ?? (text.trim() === '' ? MISSING_VALUE : text);
+  let full = fit?.exact ?? null;
+  let wrap = fit?.wrap ?? false;
+  let fontPx = fit ? fit.fontPx : undefined;
+  if (overflowed) {
+    // The estimate was wrong for this font: take the compact form at the floor size, wrapped.
+    const compact = full ? shown : compactOf(text);
+    if (compact) { shown = compact; full = text; }
+    wrap = true;
+    fontPx = Math.min(range.minFontPx, box?.font ?? range.minFontPx);
+  }
+
+  // The real width after layout: a figure still wider than its card wraps instead.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || overflowed || wrap) return;
+    if (el.scrollWidth > el.clientWidth + 1) setOverflowKey(key);
+  });
+
+  const title = exact ?? full ?? undefined;
+  return (
+    <span
+      ref={ref}
+      className={`fit-text${wrap ? ' is-wrapped' : ''}`}
+      style={fontPx && box && fontPx !== box.font ? { fontSize: fontPx } : undefined}
+      title={title}
+      data-exact={title}
+    >
+      {shown}
+    </span>
+  );
+}
+
 export function KpiCard({
   metric, onClick, accent, compact, loading, error,
 }: {
@@ -91,10 +163,14 @@ export function KpiCard({
 
   // Animate the figure itself, then re-format so units/compaction stay correct.
   const numeric = Number(metric.value);
-  const animated = useCountUp(numeric, Number.isFinite(numeric) && !loading && !error);
-  const shown = Number.isFinite(numeric)
-    ? formatValue(animated, metric.unit)
-    : formatValue(metric.value, metric.unit);
+  const animated = useCountUp(numeric, Number.isFinite(numeric) && !loading && !error && metric.value !== null && metric.value !== undefined && metric.value !== '');
+  // A figure the server did not send is "—", never a formatted 0.
+  const missing = metric.value === null || metric.value === undefined || metric.value === '';
+  const shown = missing
+    ? MISSING_VALUE
+    : Number.isFinite(numeric)
+      ? formatValue(animated, metric.unit)
+      : formatValue(metric.value, metric.unit);
 
   const card = (
     <div
@@ -119,7 +195,8 @@ export function KpiCard({
           <span className="row" style={{ gap: 6, color: 'var(--text-4)' }}>
             —<AlertTriangle size={16} style={{ color: 'var(--tone-danger-fg)' }} aria-label="Could not be computed" />
           </span>
-        ) : shown}
+        ) : missing ? <span title="Not available" style={{ color: 'var(--text-4)' }}>{MISSING_VALUE}</span>
+          : <FitText text={shown} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
       </div>
 
       <div className="kpi-foot">
@@ -188,8 +265,13 @@ const RAIL: Record<StatTone, string> = {
   info: 'var(--tone-info-solid)',
 };
 
-/** The value, or a skeleton while loading, or "—" with the reason on error. */
-function StatValue({ value, tone, loading, error }: { value: ReactNode; tone: StatTone; loading?: boolean; error?: unknown }) {
+/**
+ * The value, or a skeleton while loading, or "—" with the reason on error. A missing
+ * value (null) is "—" with "Not available", never 0. A text figure fits its card (FitText).
+ */
+function StatValue({
+  value, tone, loading, error, exact,
+}: { value: ReactNode; tone: StatTone; loading?: boolean; error?: unknown; exact?: string }) {
   if (loading) return <div className="stat-value"><Skeleton w={72} h={18} /></div>;
   if (error) {
     const why = error instanceof Error ? error.message : 'Could not load this figure';
@@ -203,7 +285,14 @@ function StatValue({ value, tone, loading, error }: { value: ReactNode; tone: St
       </div>
     );
   }
-  return <div className={`stat-value ${tone === 'default' ? '' : `tone-${tone}`}`}>{value}</div>;
+  const cls = `stat-value ${tone === 'default' ? '' : `tone-${tone}`}`;
+  if (value === null || value === undefined || value === '') {
+    return <div className="stat-value is-missing" title="Not available">{MISSING_VALUE}</div>;
+  }
+  if (typeof value === 'string' || typeof value === 'number') {
+    return <div className={cls}><FitText text={String(value)} range={FIT_RANGES.stat} exact={exact} /></div>;
+  }
+  return <div className={cls}>{value}</div>;
 }
 
 /**
@@ -212,10 +301,13 @@ function StatValue({ value, tone, loading, error }: { value: ReactNode; tone: St
  * filters the view shows when it is the active filter (`selected`).
  */
 export function StatTile({
-  label, value, tone = 'default', sub, onClick, loading, error, selected,
+  label, value, tone = 'default', sub, onClick, loading, error, selected, exact,
 }: {
   label: string;
-  value: string;
+  /** The figure; null when there is none (shows "—", never 0). */
+  value: ReactNode | null;
+  /** The exact figure, when `value` is a rounded or compact form of it (tooltip). */
+  exact?: string;
   tone?: StatTone;
   sub?: string;
   onClick?: () => void;
@@ -227,7 +319,7 @@ export function StatTile({
   const body = (
     <>
       <div className="stat-label">{label}</div>
-      <StatValue value={value} tone={tone} loading={loading} error={error} />
+      <StatValue value={value} tone={tone} loading={loading} error={error} exact={exact} />
       {sub && <div className="stat-sub">{sub}</div>}
     </>
   );
@@ -243,6 +335,22 @@ export function StatTile({
     >
       {body}
     </button>
+  );
+}
+
+/**
+ * The grid of StatTiles: tiles keep a compact default width (`min`, 168 px) and share
+ * the row; on a narrow screen a tile takes the whole row rather than overflowing it.
+ * Replaces the inline `repeat(auto-fit, minmax(150px, 1fr))` grids, whose fixed track
+ * minimum overflowed a container narrower than 150 px.
+ */
+export function StatGrid({
+  children, min = 168, style, className = '',
+}: { children: ReactNode; min?: number; style?: CSSProperties; className?: string }) {
+  return (
+    <div className={`stat-grid ${className}`.trim()} style={{ ['--tile-min' as string]: `${min}px`, ...style } as CSSProperties}>
+      {children}
+    </div>
   );
 }
 

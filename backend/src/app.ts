@@ -20,6 +20,7 @@ import authRoutes from './auth/routes.js';
 import lookupRoutes from './modules/masters/lookup.routes.js';
 import supplierRoutes from './modules/masters/supplier.routes.js';
 import itemRoutes from './modules/masters/item.routes.js';
+import itemHistoryRoutes from './modules/masters/item-history.routes.js';
 import indentRoutes from './modules/indent/routes.js';
 import poRoutes from './modules/purchase-order/routes.js';
 import grnRoutes from './modules/grn/routes.js';
@@ -206,6 +207,7 @@ export function createApp(): Express {
 
   guarded.use('/lookups', lookupRoutes);
   guarded.use('/suppliers', supplierRoutes);
+  guarded.use('/items', itemHistoryRoutes); // GET /items/:id/history (WP-UI1); GET /items/:id is unchanged
   guarded.use('/items', itemRoutes);
   guarded.use('/indents', indentRoutes);
   guarded.use('/purchase-orders', poRoutes);

@@ -1604,7 +1604,7 @@ export default function PoForm() {
         </div>
       </Modal>
 
-      <ItemHistoryModal itemId={historyItemId} onClose={() => setHistoryItemId(null)} />
+      <ItemHistoryModal itemId={historyItemId} context="po" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }
