@@ -69,7 +69,7 @@ const indentBody = (qty: number, submit = true) => ({
   departmentId, costCentreId, lines: [{ itemId, indentQty: qty, uomId }], submit,
 });
 const poBody = (qty: number, extra: Record<string, unknown> = {}) => ({
-  supplierId, lines: [{ itemId, poQty: qty, uomId, rate: 10, sources: [] }], ...extra,
+  supplierId, deliveryDate: '2099-12-31', lines: [{ itemId, poQty: qty, uomId, rate: 10, sources: [] }], ...extra,
 });
 const getPo = async (id: number) => (await request(app).get(api(`/purchase-orders/${id}`)).set(auth(adminToken))).body.data;
 const getIndent = async (id: number) => (await request(app).get(api(`/indents/${id}`)).set(auth(adminToken))).body.data;
@@ -329,7 +329,7 @@ describe('purchase order — issue applies to a draft only', () => {
   it('editing an issued order never changes its status, even when the request says "issue"', async () => {
     const po = await issuedPo(4);
     expect((await receive(po.lineId, 1)).status).toBe(201);
-    const edited = await request(app).put(api(`/purchase-orders/${po.id}`)).set(auth(headToken)).send({
+    const edited = await request(app).put(api(`/purchase-orders/${po.id}`)).set(auth(headToken)).send({ deliveryDate: '2099-12-31',
       supplierId, lines: [{ id: po.lineId, itemId, poQty: 6, uomId, rate: 10, sources: [] }], issue: true,
     });
     expect(edited.status).toBe(200);
@@ -361,7 +361,7 @@ describe('purchase order — issuing is the approval step', () => {
     const id = draft.body.data.id as number;
     const line = (await getPo(id)).lines[0].po_line_id as number;
     const body = (extra: Record<string, unknown>) => ({
-      supplierId, lines: [{ id: line, itemId, poQty: 3, uomId, rate: 10, sources: [] }], ...extra,
+      supplierId, deliveryDate: '2099-12-31', lines: [{ id: line, itemId, poQty: 3, uomId, rate: 10, sources: [] }], ...extra,
     });
 
     const saved = await request(app).put(api(`/purchase-orders/${id}`)).set(auth(buyerToken)).send(body({}));

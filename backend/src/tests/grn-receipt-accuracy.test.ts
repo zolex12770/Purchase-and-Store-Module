@@ -47,7 +47,7 @@ async function mkItem(code: string): Promise<number> {
 
 /** An issued PO of one line per item, and its PO line ids in that order. */
 async function issuedPo(lines: { itemId: number; qty: string }[]): Promise<{ id: number; lineIds: number[] }> {
-  const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+  const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
     supplierId, poTypeId, issue: true,
     lines: lines.map((l) => ({ itemId: l.itemId, poQty: l.qty, rate: '10', discountPct: '0', sources: [] })),
   });

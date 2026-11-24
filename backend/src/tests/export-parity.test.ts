@@ -207,7 +207,7 @@ beforeAll(async () => {
 
   /* ── Purchase orders ───────────────────────────────────────────────────────── */
   const po = async (supplierId: number, lines: Array<[number, string, string, string?]>, issue = true) => {
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId: ids.poType, issue,
       lines: lines.map(([itemId, poQty, rate, deliveryDate]) => ({ itemId, poQty, rate, discountPct: '0', sources: [], deliveryDate })),
     });
@@ -418,7 +418,7 @@ describe('Item-level filters: the lines export holds the lines the tiles add up 
 
   beforeAll(async () => {
     // An order and a direct receipt mixing the department's cable with the bolt, which has none.
-    const po = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const po = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: ids.supplierTwo, poTypeId: ids.poType, issue: true,
       lines: [
         { itemId: ids.cable, poQty: '2', rate: '100', discountPct: '0', sources: [] },

@@ -109,7 +109,7 @@ describe('one supplier per purchase order (requirement B)', () => {
   it('refuses one PO drawing from indents that name different suppliers, names them, and saves nothing', async () => {
     const i1 = await approvedIndent(sup.A, [[item.X, 10]]);
     const i3 = await approvedIndent(sup.B, [[item.Y, 6]]);
-    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.A, remarks: 'W1 mixed', lines: [
         { itemId: item.X, poQty: '10', rate: '10', sources: [src(i1, item.X, 10)] },
         { itemId: item.Y, poQty: '6', rate: '10', sources: [src(i3, item.Y, 6)] },
@@ -136,7 +136,7 @@ describe('one supplier per purchase order (requirement B)', () => {
   it('refuses it when the two suppliers meet on ONE consolidated line too', async () => {
     const a = await approvedIndent(sup.A, [[item.Z, 2]]);
     const b = await approvedIndent(sup.B, [[item.Z, 3]]);
-    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.B, remarks: 'W1 mixed one line',
       lines: [{ itemId: item.Z, poQty: '5', rate: '10', sources: [src(a, item.Z, 2), src(b, item.Z, 3)] }],
     });
@@ -148,7 +148,7 @@ describe('one supplier per purchase order (requirement B)', () => {
   it('lets indents that name no supplier join a PO with one named supplier, as today', async () => {
     const named = await approvedIndent(sup.A, [[item.Y, 4]]);
     const none = await approvedIndent(null, [[item.Z, 2]]);
-    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.A, remarks: 'W1 named plus none', lines: [
         { itemId: item.Y, poQty: '4', rate: '10', sources: [src(named, item.Y, 4)] },
         { itemId: item.Z, poQty: '2', rate: '10', sources: [src(none, item.Z, 2)] },
@@ -160,7 +160,7 @@ describe('one supplier per purchase order (requirement B)', () => {
 
   it('keeps the named supplier a suggestion: the PO may go to another supplier', async () => {
     const i = await approvedIndent(sup.A, [[item.X, 3]]);
-    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.C, remarks: 'W1 other supplier',
       lines: [{ itemId: item.X, poQty: '3', rate: '10', sources: [src(i, item.X, 3)] }],
     });
@@ -171,13 +171,13 @@ describe('one supplier per purchase order (requirement B)', () => {
   it('refuses an edit that brings a second named supplier onto a draft, and leaves the draft as it was', async () => {
     const a = await approvedIndent(sup.A, [[item.X, 2]]);
     const b = await approvedIndent(sup.B, [[item.Y, 1]]);
-    const draft = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const draft = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.A, remarks: 'W1 draft edit',
       lines: [{ itemId: item.X, poQty: '2', rate: '10', sources: [src(a, item.X, 2)] }],
     });
     expect(draft.status, JSON.stringify(draft.body)).toBe(201);
     const id = draft.body.data.id as number;
-    const edit = await request(app).put(api(`/purchase-orders/${id}`)).set(auth(adminToken)).send({
+    const edit = await request(app).put(api(`/purchase-orders/${id}`)).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.A, remarks: 'W1 draft edit', lines: [
         { itemId: item.X, poQty: '2', rate: '10', sources: [src(a, item.X, 2)] },
         { itemId: item.Y, poQty: '1', rate: '10', sources: [src(b, item.Y, 1)] },
@@ -196,7 +196,7 @@ describe('only the ticked lines and quantities are drawn (requirements A and D)'
   it('puts two same-supplier indents on one PO, one item consolidated, one line part-ordered, one left out', async () => {
     const i1 = await approvedIndent(sup.A, [[item.X, 10], [item.Y, 5]]);
     const i2 = await approvedIndent(sup.A, [[item.X, 4], [item.Z, 3]]);
-    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const res = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.A, remarks: 'W1 two indents', lines: [
         { itemId: item.X, poQty: '14', rate: '10', sources: [src(i1, item.X, 10), src(i2, item.X, 4)] },
         { itemId: item.Z, poQty: '2', rate: '10', sources: [src(i2, item.Z, 2)] },
@@ -223,7 +223,7 @@ describe('only the ticked lines and quantities are drawn (requirements A and D)'
     expect([Number(lineOf(b, item.Z).ordered_qty), Number(lineOf(b, item.Z).pending_qty), lineOf(b, item.Z).line_status]).toEqual([2, 1, 'PARTIALLY_ORDERED']);
 
     // The rest of indent 1 on a second PO closes it; indent 2 still waits for 1 of Z.
-    const rest = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const rest = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.A, remarks: 'W1 rest', lines: [{ itemId: item.Y, poQty: '5', rate: '10', sources: [src(i1, item.Y, 5)] }],
     });
     expect(rest.status, JSON.stringify(rest.body)).toBe(201);
@@ -231,7 +231,7 @@ describe('only the ticked lines and quantities are drawn (requirements A and D)'
     expect((await indentOf(i2.id)).status).toBe('APPROVED');
 
     // More than is left is refused, and changes nothing.
-    const over = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const over = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.A, remarks: 'W1 over', lines: [{ itemId: item.Z, poQty: '2', rate: '10', sources: [src(i2, item.Z, 2)] }],
     });
     expect(over.status).toBe(422);
@@ -261,7 +261,7 @@ describe('the Ready-for-PO supplier filter (eligible-lines)', () => {
 
 describe('a Direct PO keeps its origin (requirement C)', () => {
   it('is named "Direct PO" on the printed order and in the export, and an indent PO "From Indent"', async () => {
-    const direct = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const direct = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.C, remarks: 'W1 direct', lines: [{ itemId: item.Y, poQty: '1', rate: '10', sources: [] }],
     });
     expect(direct.status, JSON.stringify(direct.body)).toBe(201);
@@ -271,7 +271,7 @@ describe('a Direct PO keeps its origin (requirement C)', () => {
     expect(print.text).toContain('Direct PO');
 
     const i = await approvedIndent(sup.C, [[item.Z, 1]]);
-    const fromIndent = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const fromIndent = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: sup.C, remarks: 'W1 from indent', lines: [{ itemId: item.Z, poQty: '1', rate: '10', sources: [src(i, item.Z, 1)] }],
     });
     expect(fromIndent.status).toBe(201);

@@ -115,7 +115,7 @@ describe('Area A: Indent Line Remark -> PO Line Remark -> GRN Line Remark', () =
     expect(indentLines[1].remarks).toBe(remark2);
 
     // 3. Create PO from Indent
-    const poRes = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const poRes = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: testSupplierId,
       poTypeId,
       issue: true,

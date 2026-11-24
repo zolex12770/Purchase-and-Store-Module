@@ -92,7 +92,7 @@ beforeAll(async () => {
   expect(item.status).toBe(201);
   itemId = item.body.data.id as number;
   for (const [poQty, rate] of [['10', '100'], ['5', '120']]) {
-    const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: supplier.body.data.id, poTypeId: poType.body.data.id, issue: true,
       lines: [{ itemId, poQty, rate, discountPct: '0', sources: [] }],
     });

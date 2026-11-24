@@ -117,7 +117,7 @@ beforeAll(async () => {
   }
 
   const po = async (lines: Array<[number, string, string]>, issue = true) => {
-    const r = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const r = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: ids.supplier, poTypeId: ids.poType, issue,
       lines: lines.map(([itemId, poQty, rate]) => ({ itemId, poQty, rate, discountPct: '0', sources: [] })),
     });

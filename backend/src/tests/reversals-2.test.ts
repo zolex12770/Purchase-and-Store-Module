@@ -387,7 +387,7 @@ describe('controlled ledger-only void of the 2026-10-14 test chain', () => {
   it('reproduces item 1161480001: live 3 (its sheet figure), ledger 17', async () => {
     itemId = await mkItem('TREV2-1161480001');
     await grnDirect(itemId, '3'); // the real +3
-    const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+    const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId, poQty: '30', rate: '100', discountPct: '0', sources: [] }],
     });

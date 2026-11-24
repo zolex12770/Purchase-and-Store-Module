@@ -155,7 +155,7 @@ async function createApprovedIndent(itemId: number, quantity: number, rate = '10
 async function createIssuedPo(
   lines: { itemId: number; poQty: string; rate: string; discountPct?: string; sources?: { indentLineId: number; consumedQty: string }[] }[],
 ) {
-  const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+  const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
     supplierId, poTypeId, issue: true,
     lines: lines.map((l) => ({ ...l, discountPct: l.discountPct ?? '0', sources: l.sources ?? [] })),
   });
@@ -214,7 +214,7 @@ describe('generated money columns (ADR-004)', () => {
   });
 
   it('refuses a discount outside 0–100', async () => {
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{ itemId: itemAId, poQty: '1', rate: '10', discountPct: '150' }],
     });
@@ -241,7 +241,7 @@ describe('indent → PO quantity control (ADR-005, SRS §11.3)', () => {
   it('refuses to order more than remains eligible', async () => {
     const { line } = await createApprovedIndent(itemAId, 50);
 
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{
         itemId: itemAId, poQty: '80', rate: '100', discountPct: '0',
@@ -256,7 +256,7 @@ describe('indent → PO quantity control (ADR-005, SRS §11.3)', () => {
   it('refuses a PO line whose sources do not reconcile with its quantity', async () => {
     const { line } = await createApprovedIndent(itemAId, 50);
 
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{
         itemId: itemAId, poQty: '40', rate: '100', discountPct: '0',
@@ -275,7 +275,7 @@ describe('indent → PO quantity control (ADR-005, SRS §11.3)', () => {
     const detail = await request(app).get(`/api/v1/indents/${draft.body.data.id}`).set(auth(adminToken));
     const line = detail.body.data.lines[0];
 
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{
         itemId: itemAId, poQty: '10', rate: '100', discountPct: '0',
@@ -295,7 +295,7 @@ describe('indent → PO quantity control (ADR-005, SRS §11.3)', () => {
     const { indentId, line } = await createApprovedIndent(itemAId, 100);
 
     const attempt = () =>
-      request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+      request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
         supplierId, poTypeId, issue: true,
         lines: [{
           itemId: itemAId, poQty: '70', rate: '100', discountPct: '0',
@@ -369,7 +369,7 @@ describe('multi-indent consolidation (SRS §11.1)', () => {
   it('releases the reserved quantity when a consolidated PO is cancelled', async () => {
     const a = await createApprovedIndent(itemBId, 40, '250');
 
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{
         itemId: itemBId, poQty: '40', rate: '250', discountPct: '0',
@@ -407,7 +407,7 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
     const [lineA, lineB] = detail.body.data.lines as { po_line_id: number; item_id: number }[];
 
     // Change line A's qty and rate, DROP line B, add a brand-new line.
-    const edited = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({
+    const edited = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [
         { id: lineA!.po_line_id, itemId: itemAId, poQty: '120', rate: '55', discountPct: '0', sources: [] },
@@ -434,7 +434,7 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
     expect(grn.status).toBe(201);
 
     // Cannot reduce below the 40 already received.
-    const tooLow = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({
+    const tooLow = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{ id: poLine.po_line_id, itemId: itemAId, poQty: '30', rate: '50', discountPct: '0', sources: [] }],
     });
@@ -442,14 +442,14 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
     expect(tooLow.body.error.message).toMatch(/already been received/i);
 
     // Increasing it is fine.
-    const increased = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({
+    const increased = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{ id: poLine.po_line_id, itemId: itemAId, poQty: '150', rate: '50', discountPct: '0', sources: [] }],
     });
     expect(increased.status).toBe(200);
 
     // Cannot remove a line that has any receipt against it.
-    const removed = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({
+    const removed = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{ itemId: itemBId, poQty: '5', rate: '10', discountPct: '0', sources: [] }], // omits the received line entirely
     });
@@ -471,7 +471,7 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
     let detail = await request(app).get(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken));
     expect(detail.body.data.status).toBe('PARTIALLY_RECEIVED');
 
-    const editWhilePartial = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({
+    const editWhilePartial = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{ id: poLine.po_line_id, itemId: itemAId, poQty: '25', rate: '52', discountPct: '0', sources: [] }],
     });
@@ -484,7 +484,7 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
     detail = await request(app).get(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken));
     expect(detail.body.data.status).toBe('COMPLETED');
 
-    const editWhileComplete = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({
+    const editWhileComplete = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{ id: updatedLine.po_line_id, itemId: itemAId, poQty: '99', rate: '50', discountPct: '0', sources: [] }],
     });
@@ -538,7 +538,7 @@ describe('GRN receipt control (SRS §12)', () => {
   });
 
   it('refuses to receive against a draft PO', async () => {
-    const draft = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const draft = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, lines: [{ itemId: itemAId, poQty: '5', rate: '50', discountPct: '0' }],
     });
     const poId = draft.body.data.id;
@@ -652,7 +652,7 @@ describe('GRN "PO Items" picker filters', () => {
       .send({ supplierName: 'PO Items Filter Test Supplier', city: 'Pune', state: 'Maharashtra', paymentTerms: 'NET30' });
     filterSupplierId = supplier.body.data.id;
 
-    const po = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const po = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: filterSupplierId, poTypeId, poDate: filterPoDate, issue: true,
       lines: [{ itemId: itemAId, poQty: '100', rate: '25', discountPct: '0', sources: [] }],
     });
@@ -774,7 +774,7 @@ describe('GRN "PO Items" picker filters', () => {
       .send({ supplierName: 'Eligible Supplier Alpha', supplierCode: 'ESA-01', city: 'Vadodara', paymentTerms: 'NET30' });
     const supId = sup.body.data.id;
 
-    const po = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const po = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: supId, poTypeId, poDate: '2026-08-15', issue: true,
       lines: [
         { itemId: itemAId, poQty: '50', rate: '10', discountPct: '0', sources: [] },
@@ -880,7 +880,7 @@ describe('GRN reconstruction — Direct GRN, multi-PO GRN, single-supplier rule 
     const otherSupplierId = otherSupplier.body.data.id as number;
 
     const poMine = await createIssuedPo([{ itemId: itemAId, poQty: '10', rate: '20' }]);
-    const poOtherRes = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const poOtherRes = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId: otherSupplierId, poTypeId, issue: true,
       lines: [{ itemId: itemBId, poQty: '10', rate: '20', discountPct: '0', sources: [] }],
     });
@@ -1433,7 +1433,7 @@ describe('approval workflow (SRS §10)', () => {
     // consumed indent auto-closes to CLOSED instead, which is refused earlier
     // by the state machine itself with its own — equally correct — message).
     const { indentId, line } = await createApprovedIndent(itemAId, 5);
-    const poRes = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const poRes = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId: itemAId, poQty: '3', rate: '100', discountPct: '0', sources: [{ indentLineId: line.indent_line_id, consumedQty: '3' }] }],
     });
@@ -1453,7 +1453,7 @@ describe('approval workflow (SRS §10)', () => {
 
   it('refuses to unapprove a FULLY consumed (auto-closed) indent, with a clear status-appropriate message', async () => {
     const { indentId, line } = await createApprovedIndent(itemAId, 4);
-    const poRes = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const poRes = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId: itemAId, poQty: '4', rate: '100', discountPct: '0', sources: [{ indentLineId: line.indent_line_id, consumedQty: '4' }] }],
     });
@@ -1943,7 +1943,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
       itemCode: 'TEST-SPEC-DEFAULT', itemDescription: 'Spec Default Item', uomId,
       itemSpecification: 'Master spec: 316 grade, 4mm',
     });
-    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId: item.body.data.id, poQty: '1', rate: '10', discountPct: '0', sources: [] }], // no itemSpecification sent
     });
@@ -1957,7 +1957,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
       itemCode: 'TEST-SPEC-OVERRIDE', itemDescription: 'Spec Override Item', uomId,
       itemSpecification: 'Master default spec',
     });
-    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId: item.body.data.id, poQty: '1', rate: '10', discountPct: '0', sources: [], itemSpecification: 'PO-specific: powder coated, custom length 2.5m' }],
     });
@@ -1976,7 +1976,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
       itemCode: 'TEST-SPEC-ISOLATION', itemDescription: 'Spec Isolation Item', uomId,
       itemSpecification: 'Original master spec — must never change',
     });
-    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId: item.body.data.id, poQty: '1', rate: '10', discountPct: '0', sources: [], itemSpecification: 'Totally different PO-only text' }],
     });
@@ -1990,7 +1990,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
     const item = await request(app).post('/api/v1/items').set(auth(adminToken)).send({
       itemCode: 'TEST-SPEC-EDIT', itemDescription: 'Spec Edit Item', uomId, itemSpecification: 'Initial spec',
     });
-    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId: item.body.data.id, poQty: '10', rate: '10', discountPct: '0', sources: [] }],
     });
@@ -2002,7 +2002,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
       mode: 'PO', post: true, lines: [{ poLineId: originalLineId, grnQty: '4' }],
     });
 
-    const updated = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({
+    const updated = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId,
       lines: [{ id: originalLineId, itemId: item.body.data.id, poQty: '10', rate: '10', discountPct: '0', sources: [], itemSpecification: 'Edited after partial receipt' }],
     });
@@ -2036,7 +2036,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
 
     // 1. Save with the SAME quantity (a specification correction).
     const same = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken))
-      .send({ supplierId, poTypeId, lines: [lineBody('40', '40', 'Corrected after issue')] });
+      .send({ deliveryDate: '2099-12-31', supplierId, poTypeId, lines: [lineBody('40', '40', 'Corrected after issue')] });
     expect(same.status).toBe(200);
     const afterSame = await request(app).get(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken));
     expect(afterSame.body.data.status).toBe('OPEN');
@@ -2047,7 +2047,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
 
     // 2. Reduce the quantity: the balance goes back to the indent, which reopens.
     const less = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken))
-      .send({ supplierId, poTypeId, lines: [lineBody('25', '25', 'Corrected after issue')] });
+      .send({ deliveryDate: '2099-12-31', supplierId, poTypeId, lines: [lineBody('25', '25', 'Corrected after issue')] });
     expect(less.status).toBe(200);
     expect(await indentStatus()).toBe('APPROVED');
     const eligible = await request(app).get(`/api/v1/indents/eligible-lines?indentId=${indentId}`).set(auth(adminToken));
@@ -2055,7 +2055,7 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
 
     // 3. The quantity rule itself is untouched: more than the indent holds is still refused.
     const tooMuch = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken))
-      .send({ supplierId, poTypeId, lines: [lineBody('41', '41', 'Corrected after issue')] });
+      .send({ deliveryDate: '2099-12-31', supplierId, poTypeId, lines: [lineBody('41', '41', 'Corrected after issue')] });
     expect(tooMuch.status).toBe(422);
     expect(await indentStatus()).toBe('APPROVED');         // the refused save changed nothing
   });
@@ -2123,7 +2123,7 @@ describe('item history (Purchase Module pin-point, Point 2/3)', () => {
 
 describe('PO payment terms (Purchase Module pin-point, Point 6/7)', () => {
   it('defaults from the supplier master when not supplied, and is returned on detail/list/document', async () => {
-    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, issue: true,
       lines: [{ itemId: itemAId, poQty: '1', rate: '10', discountPct: '0', sources: [] }],
     });
@@ -2137,13 +2137,13 @@ describe('PO payment terms (Purchase Module pin-point, Point 6/7)', () => {
   });
 
   it('is saved and editable when explicitly supplied, overriding the supplier default', async () => {
-    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const created = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, paymentTerms: 'ADVANCE', issue: true,
       lines: [{ itemId: itemAId, poQty: '1', rate: '10', discountPct: '0', sources: [] }],
     });
     expect(created.body.data.payment_terms ?? 'ADVANCE').toBeTruthy();
 
-    const updated = await request(app).put(`/api/v1/purchase-orders/${created.body.data.id}`).set(auth(adminToken)).send({
+    const updated = await request(app).put(`/api/v1/purchase-orders/${created.body.data.id}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId, paymentTerms: '45 Days',
       lines: [{ id: (await poItemsFor(created.body.data.id))[0]!.po_line_id, itemId: itemAId, poQty: '1', rate: '10', discountPct: '0', sources: [] }],
     });

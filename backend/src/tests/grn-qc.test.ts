@@ -92,7 +92,7 @@ async function receive(
 }
 
 async function issuedPo(itemId: number, qty: string): Promise<{ id: number; lineId: number }> {
-  const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+  const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
     supplierId, poTypeId, issue: true,
     lines: [{ itemId, poQty: qty, rate: '10', discountPct: '0', sources: [] }],
   });

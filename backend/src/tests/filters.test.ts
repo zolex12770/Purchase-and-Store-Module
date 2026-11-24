@@ -280,7 +280,7 @@ describe('Universal Filters — Date, User, HOD, and Combined Queries', () => {
 
   it('filters purchase orders by userId, departmentId, and date range', async () => {
     // Create PO directly as admin
-    const poCreate = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const poCreate = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       poDate: '2026-10-07',
       supplierId,
       departmentId: deptAId,

@@ -106,7 +106,7 @@ beforeAll(async () => {
   docs.indentNo = indentDetail.indent_no;
   docs.indentLineId = (indentDetail.lines as Json[]).find((l) => l.item_id === itemId)!.indent_line_id;
 
-  const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({
+  const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
     supplierId, issue: true,
     lines: [{ itemId, poQty: '10', rate: '100', discountPct: '0', sources: [{ indentLineId: docs.indentLineId, consumedQty: '10' }] }],
   });

@@ -183,7 +183,7 @@ beforeAll(async () => {
 
   /* Purchase orders: overdue and pending, completed, a draft, a cancelled one, part-received. */
   const po = async (supplierId: number, line: Record<string, unknown>, issue = true) => {
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId: ids.poType, issue, lines: [{ discountPct: '0', sources: [], ...line }],
     });
     expect(res.status).toBe(201);
@@ -213,7 +213,7 @@ beforeAll(async () => {
 
   /* Documents mixing both departments' items (the 2026-10-17 review's cases). */
   const poOf = async (supplierId: number, lines: Array<[number, string, string, string]>) => {
-    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({
+    const res = await request(app).post('/api/v1/purchase-orders').set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
       supplierId, poTypeId: ids.poType, issue: true,
       lines: lines.map(([itemId, poQty, rate, deliveryDate]) => ({ itemId, poQty, rate, deliveryDate, discountPct: '0', sources: [] })),
     });

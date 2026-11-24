@@ -199,7 +199,7 @@ describe('a submission sent twice with one key runs once (S13)', () => {
     const line = (await request(app).get(api(`/indents/${indent.body.data.id}`)).set(auth(adminToken))).body.data.lines[0];
 
     const body = {
-      supplierId, remarks: 'IDEM PO from indent', issue: true,
+      supplierId, deliveryDate: '2099-12-31', remarks: 'IDEM PO from indent', issue: true,
       lines: [{ itemId, poQty: '10', rate: '100', discountPct: '0', sources: [{ indentLineId: line.indent_line_id, consumedQty: '10' }] }],
     };
     const key = newKey();
@@ -219,7 +219,7 @@ describe('a submission sent twice with one key runs once (S13)', () => {
 
   it('direct PO: one PO (without a key the repeat would be a second one)', async () => {
     const itemId = await mkItem('IDEM-DPO');
-    const body = { supplierId, remarks: 'IDEM direct PO', lines: [{ itemId, poQty: '4', rate: '25', discountPct: '0', sources: [] }] };
+    const body = { supplierId, deliveryDate: '2099-12-31', remarks: 'IDEM direct PO', lines: [{ itemId, poQty: '4', rate: '25', discountPct: '0', sources: [] }] };
     const key = newKey();
     expect((await send('post', '/purchase-orders', adminToken, body, key)).status).toBe(201);
     expect((await send('post', '/purchase-orders', adminToken, body, key)).headers['idempotent-replay']).toBe('true');
@@ -399,7 +399,7 @@ describe('two identical requests at the same moment', () => {
   it('three at once for a PO make one PO', async () => {
     const itemId = await mkItem('IDEM-TWIN-PO');
     const key = newKey();
-    const body = { supplierId, remarks: 'IDEM triplets', lines: [{ itemId, poQty: '2', rate: '5', discountPct: '0', sources: [] }] };
+    const body = { supplierId, deliveryDate: '2099-12-31', remarks: 'IDEM triplets', lines: [{ itemId, poQty: '2', rate: '5', discountPct: '0', sources: [] }] };
     const all = await Promise.all([1, 2, 3].map(() => send('post', '/purchase-orders', adminToken, body, key)));
     expect(all.map((r) => r.status)).toEqual([201, 201, 201]);
     expect(new Set(all.map((r) => r.body.data.id)).size).toBe(1);
