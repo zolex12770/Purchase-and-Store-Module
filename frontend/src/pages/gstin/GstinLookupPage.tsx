@@ -670,7 +670,9 @@ export default function GstinLookupPage() {
             ? 'No registration found'
             : outcome?.kind === 'ERROR'
               ? 'Provider API error'
-              : modalOpen
+              : outcome?.kind === 'NOT_PERMITTED'
+                ? 'Automatic lookup not available to you'
+                : modalOpen
                 ? 'Manual entry selected'
                 : isConnected
                   ? 'Ready for lookup'
@@ -885,6 +887,8 @@ export default function GstinLookupPage() {
               <Badge tone="warning">Provider Error</Badge>
             ) : outcome?.kind === 'MANUAL_ONLY' ? (
               <Badge tone="neutral">Provider Not Connected — Manual Entry Required</Badge>
+            ) : outcome?.kind === 'NOT_PERMITTED' ? (
+              <Badge tone="neutral">Automatic Lookup Not Available to You</Badge>
             ) : (
               <Badge tone="neutral">Awaiting Search</Badge>
             )}
@@ -1003,6 +1007,10 @@ export default function GstinLookupPage() {
               <Banner tone="info">
                 <strong>Automatic lookup is not connected.</strong> {result.officialPortal.instructions}
               </Banner>
+            )}
+
+            {outcome.kind === 'NOT_PERMITTED' && (
+              <Banner tone="info">{outcome.message} {result.officialPortal.instructions}</Banner>
             )}
 
             {outcome.kind !== 'FOUND' && (

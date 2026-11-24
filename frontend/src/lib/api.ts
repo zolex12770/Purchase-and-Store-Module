@@ -455,8 +455,17 @@ export async function fetchHtml(path: string): Promise<string> {
   return (await fetchAuthenticated(path)).body.text();
 }
 
-/** Uploads a file (import preview) with the bearer token attached. */
+/**
+ * Uploads a file (an import preview) with the bearer token attached, and refreshes an
+ * expired session once on 401, as `request` does. Without that, an upload made after the
+ * short-lived access token ran out failed with "sign in again" while every other call on
+ * the same screen carried on.
+ */
 export async function uploadFile<T>(path: string, file: File): Promise<T> {
+  return sendFile<T>(path, file, false);
+}
+
+async function sendFile<T>(path: string, file: File, retried: boolean): Promise<T> {
   const form = new FormData();
   form.append('file', file);
 
@@ -475,6 +484,14 @@ export async function uploadFile<T>(path: string, file: File): Promise<T> {
     throw noAnswer(err);
   }
 
+  if (res.status === 401 && !retried && !path.startsWith('/auth/')) {
+    // Once more after a refresh — never in a loop. The 401 came from the sign-in check,
+    // before the server read the file, so sending it again cannot take it in twice.
+    if ((await refreshSession()).ok) return sendFile<T>(path, file, true);
+    accessToken = null;
+    onUnauthenticated?.();
+    throw await toApiError(res);
+  }
   if (!res.ok) throw await toApiError(res);
   const json = (await res.json()) as { data: T };
   return json.data;

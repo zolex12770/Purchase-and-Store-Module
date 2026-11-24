@@ -147,6 +147,24 @@ export function allocateFifo(
   return { allocations, unallocatedQty: remaining };
 }
 
+/**
+ * Refuses a manual allocation that names one MLN more than once. Each entry is checked
+ * against the MLN's balance before this issue, so two entries of 3 from an MLN holding
+ * 4 both passed and the MLN was over-drawn.
+ */
+function assertEachMlnOnce(allocations: MlnAllocationInput[]): void {
+  const seen = new Set<string>();
+  for (const a of allocations) {
+    const key = String(a.mlnNo).trim().toUpperCase();
+    if (seen.has(key)) {
+      throw BusinessRuleError(
+        `MLN ${a.mlnNo} is listed more than once. List each MLN once, with the full quantity to take from it.`,
+      );
+    }
+    seen.add(key);
+  }
+}
+
 const MLN_PREFIX = 'P';
 const MLN_PAD = 12;
 
@@ -476,6 +494,7 @@ export async function issueRequisitionLine(
 
   if (ctx.mlnAllocations && ctx.mlnAllocations.length > 0) {
     // Manual MLN allocation — validate and use as given
+    assertEachMlnOnce(ctx.mlnAllocations);
     const eligible = await getEligibleMlnsForItem(tx, line.item_id);
     const mlnMap = new Map(eligible.map((m) => [m.mlnNo, m]));
     let allocSum = dec(0);
@@ -670,6 +689,7 @@ export async function issueDirectStoreLine(
   let resolvedAllocations: ResolvedMlnAllocation[] | undefined;
 
   if (ctx.mlnAllocations && ctx.mlnAllocations.length > 0) {
+    assertEachMlnOnce(ctx.mlnAllocations);
     const eligible = await getEligibleMlnsForItem(tx, line.item_id);
     const mlnMap = new Map(eligible.map((m) => [m.mlnNo, m]));
     let allocSum = dec(0);

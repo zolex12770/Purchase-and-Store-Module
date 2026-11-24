@@ -851,6 +851,29 @@ describe('Receipts on the store sheet only — posted in the ERP under another n
     await query('DELETE FROM google_sync_errors WHERE job_id = $1', [job!.id]);
     await query('DELETE FROM google_sync_jobs WHERE id = $1', [job!.id]);
   });
+
+  it('counts a line under a GRN number the ERP uses for a different receipt (GRN_NUMBER_REUSED) as a store-sheet receipt', async () => {
+    // 2026-11-23: the sync now reports such a line as GRN_NUMBER_REUSED, not MISSING_IN_ERP. It is
+    // still a receipt the ERP does not hold, so its PO keeps its "on the store sheet only" evidence.
+    await mkItem('RE-W');
+    await mkPo('Z/RE/00018', [['RE-W', '6']]);
+    const [job] = await query<{ id: number }>(
+      `INSERT INTO google_sync_jobs (status, trigger_source, finished_at, detail)
+       VALUES ('PARTIAL', 'SCHEDULED', now(), '[{"sheet": "GRN", "entity": "grns", "rowsRead": 10, "conflicts": 1, "issuesResolved": 0}]'::jsonb)
+       RETURNING id::int AS id`,
+    );
+    await query(
+      `INSERT INTO google_sync_errors (job_id, sheet_name, row_number, column_name, business_key, severity, error_code, error_message, incoming_value)
+       VALUES ($1, 'GRN', 10, 'GRN No', 'ZG/RE/0230 / RE-W', 'CONFLICT', 'GRN_NUMBER_REUSED', 'GRN ZG/RE/0230 in the store sheet is a different receipt.',
+               '{"poNo": "Z/RE/00018", "grnNo": "ZG/RE/0230", "grnQty": 4, "itemCode": "RE-W"}'::jsonb)`,
+      [job!.id],
+    );
+    const doc = await request(app).get(api(`/purchase-orders/${pos['Z/RE/00018']!.id}`)).set(auth(adminToken));
+    expect(doc.body.data.storeSheetReceipts).toMatchObject([{ grnNo: 'ZG/RE/0230', itemCode: 'RE-W', grnQty: '4.0000', sheetRow: 10 }]);
+    expect(await listNos({ view: 'pending', receiptEvidence: 'sheet_only', search: 'Z/RE/00018' })).toEqual(['Z/RE/00018']);
+    await query('DELETE FROM google_sync_errors WHERE job_id = $1', [job!.id]);
+    await query('DELETE FROM google_sync_jobs WHERE id = $1', [job!.id]);
+  });
 });
 
 describe('Store receipts awaiting link — the record itself', () => {

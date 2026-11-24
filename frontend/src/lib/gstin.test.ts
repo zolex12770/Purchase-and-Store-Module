@@ -146,11 +146,13 @@ describe('connecting a GSTIN data provider', () => {
   };
 
   it('says plainly whether automatic lookup is connected, and flags test keys', () => {
-    expect(providerBadge(undefined)).toEqual({ tone: 'neutral', label: 'Automatic lookup: checking…' });
-    expect(providerBadge({ ...base })).toEqual({ tone: 'neutral', label: 'Automatic lookup: not connected' });
+    // While the status is loading the badge says so; it never claims "Not Connected" before the server answers.
+    expect(providerBadge(undefined)).toEqual({ tone: 'neutral', label: 'Checking…' });
+    expect(providerBadge({ ...base })).toEqual({ tone: 'neutral', label: 'Not Connected' });
     expect(providerBadge({ ...base, connected: true, provider: 'SANDBOX', providerName: 'Sandbox GST API', environment: 'LIVE', missing: [] }))
-      .toEqual({ tone: 'success', label: 'Automatic lookup: Sandbox GST API' });
-    expect(providerBadge({ ...base, connected: true, providerName: 'Sandbox GST API', environment: 'TEST', missing: [] }).label).toMatch(/test keys — sample data/);
+      .toEqual({ tone: 'success', label: 'Connected · Sandbox GST API' });
+    expect(providerBadge({ ...base, connected: true, providerName: 'Sandbox GST API', environment: 'TEST', missing: [] }).label).toMatch(/\(Test Keys\)/);
+    expect(providerBadge({ ...base, verificationState: 'CONNECTION_ERROR' })).toEqual({ tone: 'danger', label: 'Connection Error' });
   });
 
   it('shows administrators the exact setting names with placeholders, never a value', () => {

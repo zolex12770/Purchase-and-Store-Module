@@ -41,6 +41,7 @@ let adminId = 0;
 let stewardToken = '';
 let syncCategory: typeof import('../modules/inventory/sync-engine.js')['syncCategoryFromSheet'];
 let rangesFor: typeof import('../modules/inventory/sync-engine.js')['rangesFor'];
+let expectedHeaders: typeof import('../modules/inventory/sheet-model.js')['expectedHeaders'];
 const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
 const api = (path: string) => `/api/v1${path}`;
 const ALIGN = api('/admin/data-management/repair/stock-alignment');
@@ -107,6 +108,7 @@ beforeAll(async () => {
   query = db.query as Q;
   syncCategory = engine.syncCategoryFromSheet;
   rangesFor = engine.rangesFor;
+  expectedHeaders = (await import('../modules/inventory/sheet-model.js')).expectedHeaders;
 
   app = createApp();
   const login = await request(app).post(api('/auth/login')).send({ employeeId: '10221', password: 'Admin@12345' });
@@ -427,17 +429,20 @@ describe('Stock-ledger alignment — dry run, apply, re-run, undo', () => {
 
 /** An RM spreadsheet with a stock tab and empty movement tabs ('RM Stock Live' counts in Kg). */
 function rmReader(lines: Array<{ code: string; live: number }>) {
-  return async (cfg: CategorySheetConfig): Promise<CategoryRead> => ({
-    stockMain: [
-      ['Sr.No', 'Item Code', 'Item Name', '', 'Main Group', 'Rack', 'Live Stock (Kg)', 'Amount'],
-      ...lines.map((l, i) => [i + 1, l.code, `${l.code} name`, '', 'Copper', 'R-1', l.live, ''] as Row),
-    ],
-    stockOpening: [['Opening Stock'], ...lines.map((l) => [l.live] as Row)],
-    stockAdjustment: [['Stock Adjustment'], ...lines.map(() => [0] as Row)],
-    movements: cfg.movements.map(() => []),
-    adjustments: [],
-    ranges: rangesFor(cfg),
-  });
+  return async (cfg: CategorySheetConfig): Promise<CategoryRead> => {
+    // The header rows the live sheets carry: the sync blocks a tab whose layout differs.
+    const h = expectedHeaders(cfg);
+    return {
+      stockMain: [h.stock, ...lines.map((l, i) => [i + 1, l.code, `${l.code} name`, '', 'Copper', 'R-1', l.live, ''] as Row)],
+      stockOpening: [[h.opening], ...lines.map((l) => [l.live] as Row)],
+      stockAdjustment: [[h.adjustment], ...lines.map(() => [0] as Row)],
+      movements: cfg.movements.map(() => []),
+      adjustments: [],
+      movementHeaders: h.movements,
+      adjustmentHeader: h.adjustments,
+      ranges: rangesFor(cfg),
+    };
+  };
 }
 
 describe('Purchase stock across sheets (SLR-4)', () => {

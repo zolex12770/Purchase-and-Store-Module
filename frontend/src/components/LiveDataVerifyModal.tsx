@@ -1,14 +1,14 @@
 /**
- * Live data parity verification (Priority 1 & 2).
+ * Live data verification (Priority 1 & 2): the source sheet the sync reads and the
+ * reference replica, compared with the ERP database (backend google-sync/verify.ts).
  *
- * Field-by-field audit across:
- *  - Source Spreadsheet (1Dyj3Ws9gyR2zOe6p6RafQrKUFyLKIFN5h-3XDe9KD9I)
- *  - ERP Database (PGlite / PostgreSQL)
- *  - Reference Spreadsheet (1v-r7cdHsnWBPJhe7RgaNYgnl5T7kPhvAIIf58-q770g)
+ * Read-only by default: audit matrix, discrepancies and formula checks. Authorised
+ * users can dry-run, then confirm, an Item Master reconciliation that takes a
+ * checked safety backup first.
  *
- * Read-only by default: discrepancy matrix and formula audit. Authorised users
- * can dry-run, then confirm, a master-data reconciliation that takes a safety
- * backup first.
+ * Everything shown is what the server worked out: each tab's status and counts, and
+ * each formula's own check result. The formula rows used to read "Verified, derived"
+ * whatever the server said, and a tab reported for information read "Verified".
  *
  * States are explicit. On a server without Google credentials the verify
  * call answered without an HTTP error and v2 showed "Parity Score: —" over an
@@ -36,6 +36,16 @@ export interface TabSummary {
   status: 'MATCHED' | 'DISCREPANCY' | 'INFO';
   discrepanciesCount: number;
   notes?: string;
+  /** Purchase Indent, Purchase Order and GRN: the sheet rows compared with the ERP. */
+  rowCheck?: {
+    matched: number;
+    documentMissing: number;
+    lineMissing: number;
+    notCompared: number;
+    erpDocumentsNotInSheet: number;
+    erpMadeNotInSheet: number;
+    openIssues: { ERROR: number; WARNING: number; CONFLICT: number };
+  };
 }
 
 export interface DiscrepancyItem {
@@ -53,8 +63,12 @@ export interface DiscrepancyItem {
 export interface FormulaAuditItem {
   entity: string;
   formulaField: string;
+  /** FORMULA_CHECK_OK, FORMULA_CHECK_FAILED or NOT_CHECKED. */
   status: string;
   rule: string;
+  /** Rows the server recomputed, and how many of them differ. */
+  checked?: number;
+  differ?: number;
 }
 
 export interface VerificationReport {
@@ -70,12 +84,52 @@ export interface VerificationReport {
     totalMatched: number;
     totalDiscrepancies: number;
     parityPercentage: number;
+    /** Open sync issues of the Purchase Indent, Purchase Order and GRN tabs. */
+    openIssues?: number;
   };
 }
 
-const FILTER_TABS = ['ALL', 'Item Master', 'Supplier Master', 'Requisition'];
+/** The tabs whose rows are listed one by one; the others are summed up in the matrix. */
+const FILTER_TABS = ['ALL', 'Item Master', 'Supplier Master'];
 const severityTone = (s: DiscrepancyItem['severity']) => (s === 'HIGH' ? 'danger' : s === 'MEDIUM' ? 'attention' : 'neutral');
 const show = (v: unknown) => (v !== null && v !== undefined && v !== '' ? String(v) : '—');
+const num = (v: number | undefined) => (v ?? 0).toLocaleString('en-IN');
+const plural = (v: number, one: string, many: string) => `${num(v)} ${v === 1 ? one : many}`;
+
+/** A tab's badge in the counts behind its status; a tab not compared says so. */
+function tabStatusLabel(s: TabSummary): string | undefined {
+  if (s.status === 'INFO') return 'Not compared';
+  if (s.status !== 'DISCREPANCY') return undefined;
+  const o = s.rowCheck?.openIssues;
+  const open = o ? o.ERROR + o.WARNING + o.CONFLICT : 0;
+  const parts = [
+    s.discrepanciesCount > 0 ? plural(s.discrepanciesCount, 'difference', 'differences') : '',
+    open > 0 ? plural(open, 'open issue', 'open issues') : '',
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(', ') : undefined;
+}
+
+/** The report's badge when it is not fully in step. */
+function findingsLabel(r: VerificationReport): string {
+  const d = r.stats?.totalDiscrepancies ?? r.discrepancies.length;
+  const o = r.stats?.openIssues ?? 0;
+  const parts = [
+    d > 0 ? plural(d, 'difference', 'differences') : '',
+    o > 0 ? plural(o, 'open sync issue', 'open sync issues') : '',
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(', ') : 'Not every tab could be compared';
+}
+
+/** A formula row's result as the server worked it out; a rule it did not recompute says so. */
+function FormulaStatus({ f }: { f: FormulaAuditItem }) {
+  if (f.status === 'FORMULA_CHECK_OK') {
+    return <StatusBadge status="VERIFIED" label={`Checked: ${num(f.checked)} ${f.checked === 1 ? 'agrees' : 'agree'}`} />;
+  }
+  if (f.status === 'FORMULA_CHECK_FAILED') {
+    return <StatusBadge status="MISMATCH" label={`${num(f.differ)} of ${num(f.checked)} ${f.differ === 1 ? 'differs' : 'differ'}`} />;
+  }
+  return <StatusBadge status="SKIPPED" label="Not checked" />;
+}
 
 export function LiveDataVerifyModal({
   open,
@@ -134,6 +188,8 @@ export function LiveDataVerifyModal({
     : null;
   const emptyReport = !report;
   const matched = report?.overallStatus === 'MATCHED';
+  // Tabs were read but no row could be set against an ERP record: there is no parity to show.
+  const nothingCompared = (report?.stats?.totalChecked ?? 0) === 0;
 
   const filteredDiscrepancies = (report?.discrepancies || []).filter((d) => {
     if (filterTab !== 'ALL' && d.tab !== filterTab) return false;
@@ -155,7 +211,7 @@ export function LiveDataVerifyModal({
       open={open}
       onClose={onClose}
       title="Live data verification"
-      subtitle="Source sheet, ERP database and reference sheet compared field by field. Read-only unless you reconcile."
+      subtitle="The source sheet and the reference replica compared with the ERP database. Read-only unless you reconcile."
       size="xl"
       busy={reconcileMutation.isPending}
     >
@@ -189,13 +245,15 @@ export function LiveDataVerifyModal({
                 </div>
                 <div>
                   <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: 'var(--fs-16)', fontWeight: 600 }}>Parity {report.stats?.parityPercentage ?? '—'}%</span>
-                    <Badge tone={matched ? 'success' : 'attention'}>
-                      {matched ? 'Fully in step' : `${report.stats?.totalDiscrepancies ?? report.discrepancies.length} discrepancies`}
+                    <span style={{ fontSize: 'var(--fs-16)', fontWeight: 600 }}>
+                      Parity {nothingCompared ? '—' : `${report.stats?.parityPercentage ?? '—'}%`}
+                    </span>
+                    <Badge tone={matched ? 'success' : nothingCompared ? 'neutral' : 'attention'}>
+                      {matched ? 'Fully in step' : nothingCompared ? 'No rows compared' : findingsLabel(report)}
                     </Badge>
                   </div>
                   <div style={{ fontSize: 'var(--fs-12)', color: 'var(--text-3)', marginTop: 2 }}>
-                    Source sheet <code className="mono">{report.sourceSheetId || '1Dyj3Ws9gyR2zOe6p6RafQrKUFyLKIFN5h-3XDe9KD9I'}</code> · system of record: SQL database
+                    {report.sourceSheetId ? <>Source sheet <code className="mono">{report.sourceSheetId}</code> · </> : null}system of record: SQL database
                   </div>
                 </div>
               </div>
@@ -251,9 +309,9 @@ export function LiveDataVerifyModal({
                   </div>
                 }
               >
-                <strong>Reconcile master data?</strong> Item Master and Supplier Master records are updated from the
-                source sheet after an automatic, verified backup. Approved indents, POs, GRNs and requisitions are never
-                overwritten, and ERP-to-sheet write-back stays off.
+                <strong>Reconcile master data?</strong> Item Master records are updated from the source sheet, after an
+                automatic backup that must pass its check first. Suppliers, indents, POs, GRNs and requisitions are not
+                changed, and ERP-to-sheet write-back stays off.
               </Banner>
             )}
 
@@ -289,10 +347,7 @@ export function LiveDataVerifyModal({
                         <td className="right num">{s.dbRows.toLocaleString('en-IN')}</td>
                         <td className="right num">{s.refRows.toLocaleString('en-IN')}</td>
                         <td>
-                          <StatusBadge
-                            status={s.status}
-                            label={s.status === 'DISCREPANCY' ? `${s.discrepanciesCount} differences` : undefined}
-                          />
+                          <StatusBadge status={s.status} label={tabStatusLabel(s)} />
                         </td>
                         <td className="cell-muted">{s.notes || '—'}</td>
                       </tr>
@@ -385,7 +440,7 @@ export function LiveDataVerifyModal({
                       <tr key={i}>
                         <td className="cell-strong">{f.entity}</td>
                         <td className="cell-code">{f.formulaField}</td>
-                        <td><StatusBadge status="VERIFIED" label="Verified, derived" /></td>
+                        <td><FormulaStatus f={f} /></td>
                         <td className="cell-muted">{f.rule}</td>
                       </tr>
                     ))}

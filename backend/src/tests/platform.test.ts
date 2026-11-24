@@ -3,7 +3,8 @@
  *
  *   1. C36: an export or import the caller has no right to answers 403
  *      AUTHORIZATION_ERROR, like every other missing permission (it answered 422
- *      VALIDATION_ERROR, so the client showed a validation error).
+ *      VALIDATION_ERROR, so the client showed a validation error). The import
+ *      template too, which had no check (P0 audit 2026-11).
  *   2. C01: the planner statistics are kept current while the server runs, which PGlite
  *      never does on its own: a date-filtered KPI on the copy of production ran for 211 s
  *      because the PO and GRN tables had never been analysed.
@@ -120,7 +121,13 @@ describe('export and import refusals (C36)', () => {
     expect((await request(app).get(api('/io/export/audit?format=csv')).set(auth(adminToken))).status).toBe(200);
   });
 
-  it('an import preview, its rows, its error report and its commit without the right answer 403', async () => {
+  it('an import template, preview, its rows, its error report and its commit without the right answer 403', async () => {
+    // The template had no check at all (P0 audit 2026-11); it now needs the preview's right.
+    expectRefused(
+      await request(app).get(api('/io/import/template/items')).set(auth(viewerToken)),
+      /^You do not have permission to import Item Master \(item\.import\)\.$/,
+    );
+    expect((await request(app).get(api('/io/import/template/items')).set(auth(adminToken))).status).toBe(200);
     expectRefused(
       await request(app).post(api('/io/import/items/preview')).set(auth(viewerToken)).attach('file', itemsCsv(), 'items.csv'),
       /^You do not have permission to import Item Master \(item\.import\)\.$/,

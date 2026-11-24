@@ -9,23 +9,33 @@
  * - Excel export matching source spreadsheet column conventions (including duplicate Live stock Qty)
  * - Controlled decision import with preview, dry-run, conflict detection and stale overwrite protection
  * - Audit history timeline for all decision changes
+ *
+ * Setting and importing decisions needs inventory.adjust; approving or rejecting a scrap proposal
+ * needs system.admin. The server enforces both; the buttons only follow them.
  */
 import { useMemo, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeftRight, Download, Upload, RefreshCw, FileSpreadsheet, History,
-  Edit3, ChevronDown, Search, ShieldAlert, ExternalLink,
+  Edit3, ChevronDown, Search, ExternalLink, CheckCircle2, XCircle,
 } from 'lucide-react';
-import { api, qs } from '../../lib/api';
+import { api, qs, uploadFile } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
+import { useDownload } from '../../lib/useDownload';
 import { useToast } from '../../components/Toast';
 import {
-  Button, Card, CardBody, Badge, Modal, Field,
+  Button, Card, CardBody, Badge, Modal, Field, Banner, ConfirmDialog,
   Input, Select, Textarea, LoadingBlock, EmptyState, ErrorState,
 } from '../../components/ui';
 import { DataTable, type Column } from '../../components/DataTable';
 import { StatTile } from '../../components/KpiCard';
-import { qty, money, formatDate } from '../../lib/format';
+import { qty, money, formatDate, formatDateTime, today } from '../../lib/format';
+import { categoryIdentity, movementMeta } from '../../lib/status';
+import {
+  ageSource, approvalNote, awaitsScrapApproval, decisionRequest, exportPath, historyAction,
+  importCommitBody, importOutcome, importProblems, initialDecisionForm, scrapVerdictBody,
+  type DecisionStatus, type ImportPreview, type ImportResult,
+} from './movementDecision';
 
 /* ── Types ─────────────────────────────────────────────────────────────────── */
 
@@ -53,7 +63,7 @@ export interface MovementDecisionRow {
   ageing_verification_status: 'LEDGER_VERIFIED' | 'SOURCE_UNVERIFIED' | 'NO_HISTORY';
   movement_status: 'FAST' | 'NORMAL' | 'SLOW' | 'NON_MOVING' | 'NO_HISTORY';
   decision_id: number | null;
-  decision_status: 'PENDING' | 'KEEP_IN_STOCK' | 'BOOKED_IN_ORDER' | 'CONSUME_TRANSFER' | 'SCRAP_PROPOSAL' | 'REVIEW_REQUIRED';
+  decision_status: DecisionStatus;
   review_week: string;
   plan_date: string | null;
   actual_decision_date: string | null;
@@ -161,9 +171,12 @@ const CATEGORY_TONES: Record<string, 'neutral' | 'success' | 'warning' | 'info'>
 /* ── Component ─────────────────────────────────────────────────────────────── */
 
 export function StockMovementDecisionView({ onSelectCategory }: { onSelectCategory?: (cat: string) => void }) {
-  const { can, user } = useAuth();
+  const { can } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
+  const download = useDownload();
+  const canDecide = can('inventory.adjust');
+  const canApproveScrap = can('system.admin');
 
   // Filter States
   const [category, setCategory] = useState<string>('ALL');
@@ -178,7 +191,8 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
   const [approvalStatus, setApprovalStatus] = useState<string>('ALL');
   const [week, setWeek] = useState('');
   const [month, setMonth] = useState('');
-  const [asOfDate, setAsOfDate] = useState<string>(new Date().toISOString().slice(0, 10));
+  // Today in India: toISOString() gave yesterday's date before 05:30 IST.
+  const [asOfDate, setAsOfDate] = useState<string>(today());
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [sortBy, setSortBy] = useState('age_days');
@@ -191,7 +205,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
   const [isImportOpen, setIsImportOpen] = useState(false);
 
   // Edit Form Fields
-  const [editDecision, setEditDecision] = useState<string>('KEEP_IN_STOCK');
+  const [editDecision, setEditDecision] = useState<DecisionStatus | ''>('');
   const [editLinkedSo, setEditLinkedSo] = useState('');
   const [editBookedQty, setEditBookedQty] = useState('');
   const [editReviewWeek, setEditReviewWeek] = useState('');
@@ -202,8 +216,13 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
 
   // Controlled Import States
   const [importFile, setImportFile] = useState<File | null>(null);
-  const [importPreviewData, setImportPreviewData] = useState<any | null>(null);
-  const [importReason, setImportReason] = useState('Controlled Excel decision import');
+  const [importPreviewData, setImportPreviewData] = useState<ImportPreview | null>(null);
+  const [importReason, setImportReason] = useState('');
+  const [importErrors, setImportErrors] = useState<string[]>([]);
+
+  // A System Admin's verdict on a scrap proposal
+  const [verdict, setVerdict] = useState<{ row: MovementDecisionRow; action: 'approve' | 'reject' } | null>(null);
+  const [verdictReason, setVerdictReason] = useState('');
 
   /* ── Queries ── */
 
@@ -249,112 +268,104 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
 
   /* ── Mutations ── */
 
+  const refreshWorkspace = () => {
+    void qc.invalidateQueries({ queryKey: ['movement-decisions-list'] });
+    void qc.invalidateQueries({ queryKey: ['movement-decisions-summary'] });
+    void qc.invalidateQueries({ queryKey: ['movement-decisions-audits'] });
+  };
+
   const updateMutation = useMutation({
-    mutationFn: (body: any) => api.post(`/inventory/movement-decisions/${encodeURIComponent(editingRow!.item_code)}`, body),
+    mutationFn: (body: object) => api.post(`/inventory/movement-decisions/${encodeURIComponent(editingRow!.item_code)}`, body),
     onSuccess: () => {
-      toast.success(`Stock decision successfully saved for ${editingRow!.item_code}.`);
+      toast.success(`Stock decision saved for ${editingRow!.item_code}.`);
       setEditingRow(null);
-      void qc.invalidateQueries({ queryKey: ['movement-decisions-list'] });
-      void qc.invalidateQueries({ queryKey: ['movement-decisions-summary'] });
+      refreshWorkspace();
     },
     onError: (err) => {
-      toast.fromError(err, 'Failed to save stock decision');
+      toast.fromError(err, 'The stock decision was not saved');
     },
   });
 
+  // Through the app's upload helper, which carries the sign-in (the screen read a token from
+  // localStorage that is never stored there, so every preview was refused).
   const importPreviewMutation = useMutation({
-    mutationFn: async (file: File) => {
-      const formData = new FormData();
-      formData.append('file', file);
-      const res = await fetch('/api/v1/inventory/movement-decisions/import-preview', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem('token') || ''}`,
-        },
-        body: formData,
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.message || 'Import preview failed');
-      return data.data;
-    },
+    mutationFn: (file: File) => uploadFile<ImportPreview>('/inventory/movement-decisions/import-preview', file),
     onSuccess: (data) => {
       setImportPreviewData(data);
-      toast.info(`Dry run complete: ${data.validRowsCount} valid rows ready, ${data.rejectedRowsCount} rejected.`);
+      setImportErrors([]);
     },
     onError: (err) => {
-      toast.fromError(err, 'Import preview failed');
+      toast.fromError(err, 'The file could not be checked');
     },
   });
 
   const importCommitMutation = useMutation({
-    mutationFn: (payload: { rows: any[]; reason: string }) => api.post<{ committedCount: number; skippedCount: number }>('/inventory/movement-decisions/import-commit', payload),
+    mutationFn: (payload: ReturnType<typeof importCommitBody>) =>
+      api.post<ImportResult>('/inventory/movement-decisions/import-commit', payload),
     onSuccess: (data) => {
-      toast.success(`Successfully imported ${data.committedCount} decision records. Live stock quantities untouched.`);
+      toast.success('Import finished', importOutcome(data));
       setIsImportOpen(false);
       setImportFile(null);
       setImportPreviewData(null);
-      void qc.invalidateQueries({ queryKey: ['movement-decisions-list'] });
-      void qc.invalidateQueries({ queryKey: ['movement-decisions-summary'] });
+      setImportReason('');
+      setImportErrors([]);
+      refreshWorkspace();
     },
     onError: (err) => {
-      toast.fromError(err, 'Import commit failed');
+      setImportErrors(importProblems(err));
+      toast.fromError(err, 'The import was not saved');
+    },
+  });
+
+  const verdictMutation = useMutation({
+    mutationFn: ({ row, action, reason }: { row: MovementDecisionRow; action: 'approve' | 'reject'; reason: string }) =>
+      api.post(`/inventory/movement-decisions/${encodeURIComponent(row.item_code)}/${action}`, scrapVerdictBody(row, reason)),
+    onSuccess: (_data, v) => {
+      toast.success(`Scrap proposal ${v.action === 'approve' ? 'approved' : 'rejected'} for ${v.row.item_code}. No stock was moved.`);
+      setVerdict(null);
+      setVerdictReason('');
+      refreshWorkspace();
+    },
+    onError: (err) => {
+      toast.fromError(err, 'The scrap proposal was not decided');
+      // A proposal changed or decided meanwhile: show the list as it now is.
+      refreshWorkspace();
     },
   });
 
   /* ── Handlers ── */
 
   const openEditModal = (row: MovementDecisionRow) => {
+    const form = initialDecisionForm(row, today());
     setEditingRow(row);
-    setEditDecision(row.decision_status === 'PENDING' ? 'KEEP_IN_STOCK' : row.decision_status);
-    setEditLinkedSo(row.linked_so_no || '');
-    setEditBookedQty(row.booked_qty ? String(row.booked_qty) : '');
-    setEditReviewWeek(row.review_week || '');
-    setEditPlanDate(row.plan_date ? String(row.plan_date).slice(0, 10) : '');
-    setEditActualDate(row.actual_decision_date ? String(row.actual_decision_date).slice(0, 10) : new Date().toISOString().slice(0, 10));
-    setEditRemarks(row.remarks || '');
-    setEditReason('');
+    setEditDecision(form.decision);
+    setEditLinkedSo(form.linkedSo);
+    setEditBookedQty(form.bookedQty);
+    setEditReviewWeek(form.reviewWeek);
+    setEditPlanDate(form.planDate);
+    setEditActualDate(form.actualDate);
+    setEditRemarks(form.remarks);
+    setEditReason(form.reason);
   };
 
   const submitEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingRow) return;
-
-    if (editDecision === 'BOOKED_IN_ORDER') {
-      if (!editLinkedSo.trim()) {
-        toast.error('Linked Sales Order No. is required for Booked in Open Order.');
-        return;
-      }
-      if (!editBookedQty || Number(editBookedQty) <= 0) {
-        toast.error('Booked Quantity must be greater than zero.');
-        return;
-      }
-      const liveStock = Number(editingRow.live_stock_qty);
-      if (Number(editBookedQty) > liveStock && liveStock > 0) {
-        toast.error(`Booked quantity (${editBookedQty}) cannot exceed live stock quantity (${liveStock}).`);
-        return;
-      }
+    const request = decisionRequest({
+      decision: editDecision, linkedSo: editLinkedSo, bookedQty: editBookedQty, reviewWeek: editReviewWeek,
+      planDate: editPlanDate, actualDate: editActualDate, remarks: editRemarks, reason: editReason,
+    }, editingRow);
+    if ('error' in request) {
+      toast.error(request.error);
+      return;
     }
-
-    updateMutation.mutate({
-      category: editingRow.category,
-      decisionStatus: editDecision,
-      reviewWeek: editReviewWeek,
-      planDate: editPlanDate || null,
-      actualDecisionDate: editActualDate || null,
-      linkedSoNo: editLinkedSo,
-      bookedQty: editBookedQty ? Number(editBookedQty) : 0,
-      remarks: editRemarks,
-      reason: editReason || 'Updated via workspace',
-      decisionOwnerName: user?.employeeName || 'Authorized User',
-    });
+    updateMutation.mutate(request.body);
   };
 
+  // An authenticated download: window.open sent no sign-in, so every export was refused.
   const handleExport = (format: 'xlsx' | 'csv', preset: string = 'FILTERED') => {
-    const params = new URLSearchParams(queryParams.slice(1));
-    params.set('format', format);
-    params.set('preset', preset);
-    window.open(`/api/v1/inventory/movement-decisions/export?${params.toString()}`, '_blank');
     setIsExportOpen(false);
+    void download(exportPath(queryParams, format, preset), `Stock_Movement_Decisions_${today()}.${format}`, 'The export could not be downloaded');
   };
 
   const resetFilters = () => {
@@ -381,8 +392,8 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
       header: 'Category',
       width: '100px',
       render: (r) => (
-        <Badge tone={CATEGORY_TONES[r.category] || 'neutral'} plain>
-          {r.category}
+        <Badge tone={CATEGORY_TONES[r.category] || 'neutral'} plain title={categoryIdentity(r.category).label}>
+          {categoryIdentity(r.category).code}
         </Badge>
       ),
     },
@@ -392,14 +403,14 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
       render: (r) => (
         <div>
           <div className="row" style={{ gap: 6, alignItems: 'center' }}>
-            <span className="cell-code font-semibold">{r.item_code}</span>
+            <span className="cell-code" style={{ fontWeight: 'var(--fw-semibold)' }}>{r.item_code}</span>
             {r.series && (
               <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
                 ({r.series})
               </span>
             )}
           </div>
-          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-body)', marginTop: 2 }}>
+          <div style={{ fontSize: 'var(--text-sm)', color: 'var(--text-2)', marginTop: 2 }}>
             {r.item_description}
           </div>
         </div>
@@ -438,6 +449,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
       header: 'Stock Age & Status',
       render: (r) => {
         const mMeta = MOVEMENT_META[r.movement_status] || MOVEMENT_META.NO_HISTORY;
+        const source = ageSource(r.ageing_verification_status);
         return (
           <div>
             <div className="row" style={{ gap: 6, alignItems: 'center' }}>
@@ -452,19 +464,9 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
               <Badge tone={mMeta.tone} plain>
                 {mMeta.label}
               </Badge>
-              {r.ageing_verification_status === 'LEDGER_VERIFIED' ? (
-                <span className="badge badge-subtle" style={{ color: 'var(--teal-700)', background: 'var(--teal-50)', fontSize: '11px', padding: '1px 6px', borderRadius: 4 }}>
-                  Ledger verified
-                </span>
-              ) : r.ageing_verification_status === 'SOURCE_UNVERIFIED' ? (
-                <span className="badge badge-subtle" style={{ color: 'var(--warning-800)', background: 'var(--warning-50)', fontSize: '11px', padding: '1px 6px', borderRadius: 4 }}>
-                  Unverified (Sheet)
-                </span>
-              ) : (
-                <span className="badge badge-subtle" style={{ color: 'var(--text-muted)', background: 'var(--bg-inset)', fontSize: '11px', padding: '1px 6px', borderRadius: 4 }}>
-                  No movement
-                </span>
-              )}
+              <Badge tone={source.tone} title={source.hint} dot={false}>
+                {source.label}
+              </Badge>
             </div>
           </div>
         );
@@ -480,7 +482,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
               <div style={{ fontWeight: 500 }}>{formatDate(r.last_movement_date)}</div>
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
                 {r.last_movement_direction === 'IN' ? '▲ Inward: ' : '▼ Outward: '}
-                {r.last_movement_type?.replace(/_/g, ' ')} ({qty(r.last_movement_qty)})
+                {movementMeta(r.last_movement_type, r.last_movement_direction).label} ({qty(r.last_movement_qty)})
               </div>
             </>
           ) : (
@@ -504,7 +506,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
               <div style={{ fontSize: 'var(--text-xs)', marginTop: 2, fontWeight: 500 }}>
                 SO: <span className="cell-code">{r.linked_so_no}</span>
               </div>
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--info-700)' }}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--tone-info-fg)' }}>
                 Booked: {qty(r.booked_qty)} {r.primary_uom}
               </div>
             </div>
@@ -521,11 +523,19 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
       header: 'Management Decision',
       render: (r) => {
         const dMeta = DECISION_META[r.decision_status] || DECISION_META.PENDING;
+        const approval = approvalNote(r);
         return (
           <div>
             <Badge tone={dMeta.tone}>
               {dMeta.label}
             </Badge>
+            {approval && (
+              <div style={{ marginTop: 4 }}>
+                <Badge tone={approval.tone} plain>
+                  {approval.label}
+                </Badge>
+              </div>
+            )}
             {r.review_week && (
               <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 2 }}>
                 Week: {r.review_week}
@@ -537,7 +547,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
               </div>
             )}
             {r.remarks && (
-              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-body)', marginTop: 2, maxWidth: 200, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={r.remarks}>
+              <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-2)', marginTop: 2, maxWidth: 200, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={r.remarks}>
                 {r.remarks}
               </div>
             )}
@@ -560,7 +570,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
           >
             Audit
           </Button>
-          {can('inventory.view') && (
+          {canDecide && (
             <Button
               variant="secondary"
               size="sm"
@@ -569,6 +579,26 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
             >
               Set Decision
             </Button>
+          )}
+          {canApproveScrap && awaitsScrapApproval(r) && (
+            <>
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<CheckCircle2 size={13} />}
+                onClick={() => { setVerdictReason(''); setVerdict({ row: r, action: 'approve' }); }}
+              >
+                Approve Scrap
+              </Button>
+              <Button
+                variant="ghost-danger"
+                size="sm"
+                icon={<XCircle size={13} />}
+                onClick={() => { setVerdictReason(''); setVerdict({ row: r, action: 'reject' }); }}
+              >
+                Reject
+              </Button>
+            </>
           )}
         </div>
       ),
@@ -609,7 +639,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
         </div>
 
         <div className="row" style={{ gap: 'var(--sp-2)' }}>
-          {can('inventory.adjust') && (
+          {canDecide && (
             <Button
               variant="secondary"
               size="sm"
@@ -617,6 +647,8 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
               onClick={() => {
                 setImportFile(null);
                 setImportPreviewData(null);
+                setImportReason('');
+                setImportErrors([]);
                 setIsImportOpen(true);
               }}
             >
@@ -637,12 +669,8 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
 
               {isExportOpen && (
                 <div
-                  className="dropdown-menu"
-                  style={{
-                    position: 'absolute', right: 0, top: '100%', marginTop: 4, zIndex: 100,
-                    background: 'var(--bg-surface)', border: '1px solid var(--border)',
-                    borderRadius: 'var(--radius-md)', boxShadow: 'var(--shadow-md)', minWidth: 220, padding: 4,
-                  }}
+                  className="menu"
+                  style={{ position: 'absolute', right: 0, top: '100%', marginTop: 4, zIndex: 100, minWidth: 220 }}
                 >
                   <button type="button" className="menu-item" onClick={() => handleExport('xlsx', 'FILTERED')}>
                     <FileSpreadsheet size={14} /> Export Filtered (Excel .xlsx)
@@ -746,7 +774,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                       padding: '4px 10px', borderRadius: 'var(--radius-full)',
                       border: isSelected ? '1px solid var(--brand-600)' : '1px solid var(--border)',
                       background: isSelected ? 'var(--brand-50)' : 'var(--bg-surface)',
-                      color: isSelected ? 'var(--brand-800)' : 'var(--text-body)',
+                      color: isSelected ? 'var(--brand-800)' : 'var(--text-2)',
                       fontWeight: isSelected ? 600 : 400,
                       fontSize: 'var(--text-xs)',
                       cursor: 'pointer',
@@ -789,19 +817,15 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
       <Card>
         <CardBody style={{ padding: 'var(--sp-3) var(--sp-4)' }}>
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 'var(--sp-3)' }}>
-            <div>
-              <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Search Item / SO / Remarks</label>
-              <div className="input-group">
-                <Input
-                  placeholder="Code, name, series, SO..."
-                  value={search}
-                  onChange={(e) => { setSearch(e.target.value); setPage(1); }}
-                />
-              </div>
-            </div>
+            <Field label="Search Item / SO / Remarks">
+              <Input
+                placeholder="Code, name, series, SO..."
+                value={search}
+                onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+              />
+            </Field>
 
-            <div>
-              <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Age Band</label>
+            <Field label="Age Band">
               <Select
                 value={ageBand}
                 onChange={(e) => { setAgeBand(e.target.value); setPage(1); }}
@@ -815,33 +839,30 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 <option value="365_PLUS">365+ Days (Critical Stagnant)</option>
                 <option value="CUSTOM">Custom Day Range</option>
               </Select>
-            </div>
+            </Field>
 
             {ageBand === 'CUSTOM' && (
               <div className="row" style={{ gap: 6 }}>
-                <div>
-                  <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Min Days</label>
+                <Field label="Min Days">
                   <Input
                     type="number"
                     placeholder="Min"
                     value={minDays}
                     onChange={(e) => { setMinDays(e.target.value); setPage(1); }}
                   />
-                </div>
-                <div>
-                  <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Max Days</label>
+                </Field>
+                <Field label="Max Days">
                   <Input
                     type="number"
                     placeholder="Max"
                     value={maxDays}
                     onChange={(e) => { setMaxDays(e.target.value); setPage(1); }}
                   />
-                </div>
+                </Field>
               </div>
             )}
 
-            <div>
-              <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Movement Speed</label>
+            <Field label="Movement Speed">
               <Select
                 value={movementStatus}
                 onChange={(e) => { setMovementStatus(e.target.value); setPage(1); }}
@@ -853,10 +874,9 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 <option value="NON_MOVING">Non-Moving (&gt;180d)</option>
                 <option value="NO_HISTORY">No Ledger History</option>
               </Select>
-            </div>
+            </Field>
 
-            <div>
-              <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Decision Status</label>
+            <Field label="Decision Status">
               <Select
                 value={decisionStatus}
                 onChange={(e) => { setDecisionStatus(e.target.value); setPage(1); }}
@@ -869,10 +889,9 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 <option value="SCRAP_PROPOSAL">Scrap Proposal</option>
                 <option value="REVIEW_REQUIRED">Review Required</option>
               </Select>
-            </div>
+            </Field>
 
-            <div>
-              <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Open Order Demand</label>
+            <Field label="Open Order Demand">
               <Select
                 value={demandStatus}
                 onChange={(e) => { setDemandStatus(e.target.value); setPage(1); }}
@@ -881,10 +900,9 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 <option value="BOOKED">Booked in Open SO</option>
                 <option value="UNBOOKED">Unbooked</option>
               </Select>
-            </div>
+            </Field>
 
-            <div>
-              <label className="label" style={{ fontSize: 'var(--text-xs)' }}>Sort By</label>
+            <Field label="Sort By">
               <div className="row" style={{ gap: 4 }}>
                 <Select
                   value={sortBy}
@@ -904,7 +922,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                   {sortDir === 'asc' ? '↑' : '↓'}
                 </Button>
               </div>
-            </div>
+            </Field>
 
             <div className="row" style={{ alignItems: 'flex-end' }}>
               <Button variant="ghost" size="sm" onClick={resetFilters}>
@@ -988,6 +1006,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
           open={Boolean(editingRow)}
           onClose={() => setEditingRow(null)}
           title={`Review & Decision: ${editingRow.item_code}`}
+          busy={updateMutation.isPending}
         >
           <form onSubmit={submitEdit}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
@@ -999,18 +1018,21 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 }}
               >
                 <div><strong>Description:</strong> {editingRow.item_description}</div>
-                <div><strong>Category:</strong> {editingRow.category} ({editingRow.series || 'No series'})</div>
+                <div><strong>Category:</strong> {categoryIdentity(editingRow.category).label} ({editingRow.series || 'No series'})</div>
                 <div><strong>Live Stock:</strong> {qty(editingRow.live_stock_qty)} {editingRow.primary_uom} {Number(editingRow.live_stock_kg) > 0 ? `(${qty(editingRow.live_stock_kg)} kg)` : ''}</div>
                 <div><strong>Valuation:</strong> {money(editingRow.stock_valuation)} (@ ₹{Number(editingRow.valuation_rate).toFixed(2)})</div>
-                <div><strong>Stock Age:</strong> {editingRow.age_days} days ({editingRow.ageing_verification_status})</div>
-                <div><strong>Movement:</strong> {editingRow.movement_status}</div>
+                <div><strong>Stock Age:</strong> {editingRow.age_days} days ({ageSource(editingRow.ageing_verification_status).label.toLowerCase()})</div>
+                <div><strong>Movement:</strong> {(MOVEMENT_META[editingRow.movement_status] || MOVEMENT_META.NO_HISTORY).label}</div>
               </div>
 
               <Field label="Decision Action" required>
                 <Select
                   value={editDecision}
-                  onChange={(e) => setEditDecision(e.target.value)}
+                  onChange={(e) => setEditDecision(e.target.value as DecisionStatus | '')}
+                  required
                 >
+                  {/* A pending item has no decision until one is chosen (it opened as Keep in Stock). */}
+                  <option value="" disabled>Choose a decision</option>
                   <option value="KEEP_IN_STOCK">Keep in Stock — Retain for regular production/sales</option>
                   <option value="BOOKED_IN_ORDER">Booked in Open Order — Reserved for active sales order demand</option>
                   <option value="CONSUME_TRANSFER">Use / Consume / Transfer — Plan for consumption or internal transfer</option>
@@ -1021,21 +1043,13 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
 
               {/* Conditional warning for SCRAP_PROPOSAL */}
               {editDecision === 'SCRAP_PROPOSAL' && (
-                <div
-                  style={{
-                    background: 'var(--danger-50)', border: '1px solid var(--danger-200)',
-                    padding: 'var(--sp-3)', borderRadius: 'var(--radius-md)', color: 'var(--danger-900)',
-                    display: 'flex', gap: 8, alignItems: 'flex-start', fontSize: 'var(--text-sm)',
-                  }}
-                >
-                  <ShieldAlert size={18} style={{ color: 'var(--danger-700)', flexShrink: 0, marginTop: 2 }} />
-                  <div>
-                    <strong>Production Safety Guarantee:</strong>
-                    <div style={{ marginTop: 2 }}>
-                      A Scrap Proposal records an administrative recommendation only. It does <strong>NOT</strong> delete stock, alter physical quantities, or make automatic stock ledger deductions. Authorized physical adjustments require approval through Count Adjustments.
-                    </div>
+                <Banner tone="danger" block>
+                  <div className="banner-title">Stock stays as it is</div>
+                  <div className="banner-text">
+                    A Scrap Proposal records a recommendation only. It does <strong>not</strong> delete stock, change quantities or post to the stock ledger.
+                    It waits for a System Admin&apos;s approval, and approval does not move stock either: a physical write-off is entered as its own approved stock adjustment.
                   </div>
-                </div>
+                </Banner>
               )}
 
               {/* Conditional fields for BOOKED_IN_ORDER */}
@@ -1103,12 +1117,13 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 />
               </Field>
 
-              <Field label="Reason for this change (Audit Log)">
+              <Field label="Reason for this decision" required hint="Kept in the item’s decision history.">
                 <Textarea
                   placeholder="State the commercial or technical justification..."
                   rows={2}
                   value={editReason}
                   onChange={(e) => setEditReason(e.target.value)}
+                  required
                 />
               </Field>
 
@@ -1155,27 +1170,27 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                   >
                     <div className="row" style={{ justifyContent: 'space-between', fontSize: 'var(--text-xs)' }}>
                       <span style={{ fontWeight: 600, color: 'var(--brand-800)' }}>
-                        {a.action_type} · {a.changed_by_name || 'System User'}
+                        {historyAction(a.action_type)} · {a.changed_by_name || 'System'}
                       </span>
                       <span style={{ color: 'var(--text-muted)' }}>
-                        {new Date(a.created_at).toLocaleString()}
+                        {formatDateTime(a.created_at)}
                       </span>
                     </div>
                     <div style={{ fontSize: 'var(--text-sm)', marginTop: 4 }}>
                       Status: <Badge tone={DECISION_META[a.new_status]?.tone || 'neutral'} plain>{DECISION_META[a.new_status]?.label || a.new_status}</Badge>
-                      {a.previous_status && (
+                      {a.previous_status && a.previous_status !== a.new_status && (
                         <span style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)', marginLeft: 6 }}>
                           (previously: {DECISION_META[a.previous_status]?.label || a.previous_status})
                         </span>
                       )}
                     </div>
                     {a.new_so_no && (
-                      <div style={{ fontSize: 'var(--text-xs)', marginTop: 2, color: 'var(--info-700)' }}>
+                      <div style={{ fontSize: 'var(--text-xs)', marginTop: 2, color: 'var(--tone-info-fg)' }}>
                         SO: {a.new_so_no} · Booked: {qty(a.new_booked_qty)}
                       </div>
                     )}
                     {a.new_remarks && (
-                      <div style={{ fontSize: 'var(--text-xs)', marginTop: 2, color: 'var(--text-body)' }}>
+                      <div style={{ fontSize: 'var(--text-xs)', marginTop: 2, color: 'var(--text-2)' }}>
                         Remarks: {a.new_remarks}
                       </div>
                     )}
@@ -1203,20 +1218,16 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
           open={isImportOpen}
           onClose={() => setIsImportOpen(false)}
           title="Controlled Stock Decision Import"
+          busy={importCommitMutation.isPending || importPreviewMutation.isPending}
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
-            <div
-              style={{
-                background: 'var(--info-50)', border: '1px solid var(--info-200)',
-                padding: 'var(--sp-3)', borderRadius: 'var(--radius-md)', fontSize: 'var(--text-xs)',
-                color: 'var(--info-900)',
-              }}
-            >
-              <strong>Data Integrity Guarantee:</strong>
-              <div style={{ marginTop: 2 }}>
-                This import updates <strong>management review decisions, planning dates, and remarks ONLY</strong>. It matches items by Record ID or (Item Code, Category). It will <strong>NEVER</strong> alter live stock quantities or modify inventory transaction balances.
+            <Banner tone="info" block>
+              <div className="banner-title">Decisions only</div>
+              <div className="banner-text">
+                This import updates review decisions, planning dates and remarks only. It matches each row by Item Code and Category
+                (or Record ID), and never changes live stock or any stock balance. Every row is checked again when you import.
               </div>
-            </div>
+            </Banner>
 
             <Field label="Choose Excel (.xlsx) or CSV file">
               <input
@@ -1226,6 +1237,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                   const f = e.target.files?.[0] || null;
                   setImportFile(f);
                   setImportPreviewData(null);
+                  setImportErrors([]);
                 }}
               />
             </Field>
@@ -1237,38 +1249,63 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 loading={importPreviewMutation.isPending}
                 onClick={() => importPreviewMutation.mutate(importFile)}
               >
-                Run Validation Dry-Run / Preview
+                Check the File
               </Button>
             )}
 
-            {/* Dry run preview result */}
+            {importErrors.length > 0 && (
+              <Banner tone="danger" block>
+                <div className="banner-title">Nothing was imported</div>
+                {importErrors.map((msg, i) => (
+                  <div key={i} className="banner-text">{msg}</div>
+                ))}
+              </Banner>
+            )}
+
+            {/* The preview: what the import saves, and every row it does not, with the reason */}
             {importPreviewData && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                <div className="row" style={{ gap: 8, fontSize: 'var(--text-sm)' }}>
-                  <Badge tone="success">{importPreviewData.validRowsCount} Valid Rows</Badge>
-                  {importPreviewData.rejectedRowsCount > 0 ? (
-                    <Badge tone="danger">{importPreviewData.rejectedRowsCount} Rejected Rows</Badge>
-                  ) : (
-                    <Badge tone="success">0 Rejections</Badge>
+                <div className="row" style={{ gap: 8, fontSize: 'var(--text-sm)', flexWrap: 'wrap' }}>
+                  <Badge tone="success">{importPreviewData.changedRowsCount} to import</Badge>
+                  {importPreviewData.unchangedRowsCount > 0 && (
+                    <Badge tone="neutral">{importPreviewData.unchangedRowsCount} already as saved</Badge>
+                  )}
+                  {importPreviewData.rejectedRowsCount > 0 && (
+                    <Badge tone="danger">{importPreviewData.rejectedRowsCount} refused</Badge>
+                  )}
+                  {importPreviewData.skippedRowsCount > 0 && (
+                    <Badge tone="warning">{importPreviewData.skippedRowsCount} left out</Badge>
                   )}
                 </div>
 
                 {importPreviewData.rejectedRowsCount > 0 && (
-                  <div style={{ maxHeight: 120, overflowY: 'auto', border: '1px solid var(--danger-200)', background: 'var(--danger-50)', padding: 8, borderRadius: 4, fontSize: '11px' }}>
-                    <strong>Rejection Details:</strong>
-                    {importPreviewData.rejectedRows.map((rej: any, i: number) => (
-                      <div key={i} style={{ color: 'var(--danger-800)', marginTop: 2 }}>
-                        Row {rej.rowNumber} ({rej.itemCode || 'No Code'}): {rej.reason}
+                  <div style={{ maxHeight: 140, overflowY: 'auto', border: '1px solid var(--danger-200)', background: 'var(--danger-50)', padding: 8, borderRadius: 4, fontSize: 'var(--text-xs)' }}>
+                    <strong>Refused rows (correct them in the file and check it again):</strong>
+                    {importPreviewData.rejectedRows.map((rej) => (
+                      <div key={rej.rowNumber} style={{ color: 'var(--danger-800)', marginTop: 2 }}>
+                        Row {rej.rowNumber} ({rej.itemCode || 'no item code'}): {rej.reason}
                       </div>
                     ))}
                   </div>
                 )}
 
-                <Field label="Reason for this bulk update (Audit log)">
+                {importPreviewData.skippedRowsCount > 0 && (
+                  <div style={{ maxHeight: 120, overflowY: 'auto', border: '1px solid var(--warning-200)', background: 'var(--warning-50)', padding: 8, borderRadius: 4, fontSize: 'var(--text-xs)' }}>
+                    <strong>Left out (the rest of the file is still imported):</strong>
+                    {importPreviewData.skippedRows.map((s) => (
+                      <div key={s.rowNumber} style={{ color: 'var(--warning-800)', marginTop: 2 }}>
+                        Row {s.rowNumber} ({s.itemCode}): {s.reason}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <Field label="Reason for this import" required hint="Kept in the decision history of every item it changes.">
                   <Input
                     value={importReason}
                     onChange={(e) => setImportReason(e.target.value)}
-                    placeholder="e.g. Monthly stock committee review import"
+                    placeholder="e.g. Monthly stock committee review"
+                    required
                   />
                 </Field>
 
@@ -1276,19 +1313,49 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                   <Button variant="secondary" onClick={() => setIsImportOpen(false)}>
                     Cancel
                   </Button>
+                  {importErrors.length > 0 && importFile && (
+                    <Button
+                      variant="secondary"
+                      icon={<Search size={14} />}
+                      loading={importPreviewMutation.isPending}
+                      onClick={() => importPreviewMutation.mutate(importFile)}
+                    >
+                      Check the File Again
+                    </Button>
+                  )}
                   <Button
                     variant="primary"
-                    disabled={importPreviewData.validRowsCount === 0}
+                    disabled={importPreviewData.changedRowsCount === 0 || !importReason.trim()}
                     loading={importCommitMutation.isPending}
-                    onClick={() => importCommitMutation.mutate({ rows: importPreviewData.preview, reason: importReason })}
+                    onClick={() => importCommitMutation.mutate(importCommitBody(importPreviewData, importReason))}
                   >
-                    Commit {importPreviewData.validRowsCount} Decisions
+                    Import {importPreviewData.changedRowsCount} Decision{importPreviewData.changedRowsCount === 1 ? '' : 's'}
                   </Button>
                 </div>
               </div>
             )}
           </div>
         </Modal>
+      )}
+
+      {/* ── A System Admin's verdict on a scrap proposal ── */}
+      {verdict && (
+        <ConfirmDialog
+          open={Boolean(verdict)}
+          onClose={() => setVerdict(null)}
+          onConfirm={() => verdictMutation.mutate({ row: verdict.row, action: verdict.action, reason: verdictReason })}
+          title={verdict.action === 'approve' ? 'Approve scrap proposal' : 'Reject scrap proposal'}
+          message={verdict.action === 'approve'
+            ? `Approve the scrap proposal for ${verdict.row.item_code} (${categoryIdentity(verdict.row.category).label})? Approval records the decision only: no stock is moved. A physical write-off is entered as its own approved stock adjustment.`
+            : `Reject the scrap proposal for ${verdict.row.item_code} (${categoryIdentity(verdict.row.category).label})? It stays a rejected proposal until someone sets a new decision.`}
+          confirmLabel={verdict.action === 'approve' ? 'Approve' : 'Reject'}
+          variant={verdict.action === 'approve' ? 'primary' : 'danger'}
+          loading={verdictMutation.isPending}
+          requireReason={verdict.action === 'reject'}
+          reasonLabel="Reason for rejecting"
+          reasonValue={verdictReason}
+          onReasonChange={setVerdictReason}
+        />
       )}
     </div>
   );

@@ -49,7 +49,11 @@ interface Item {
 }
 
 interface ItemDetail extends Item {
-  summary: { po_count: number; total_ordered_qty: string; total_received_qty: string; pending_qty: string; total_value: string; avg_rate: string; min_rate: string | null; max_rate: string | null };
+  /**
+   * The value and rates come only to users who may see purchase values (purchase orders or analysis);
+   * for anyone else they are absent and rateHistory and suppliers are empty (GET /items/:id).
+   */
+  summary: { po_count: number; total_ordered_qty: string; total_received_qty: string; pending_qty: string; total_value?: string; avg_rate?: string; min_rate?: string | null; max_rate?: string | null };
   /** open_pending_qty: what this order still has to deliver, 0 unless it is issued and open (migration 031). */
   rateHistory: { po_date: string; po_no: string; po_id: number; final_rate: string; rate: string; discount_pct: string; po_qty: string; open_pending_qty: string; supplier_name: string; supplier_id: number }[];
   suppliers: { supplier_id: number; supplier_name: string; po_count: number; total_qty: string; total_value: string; avg_rate: string }[];
@@ -346,7 +350,9 @@ export default function Items() {
                 value={qty(detail.data.summary.pending_qty)}
                 tone={Number(detail.data.summary.pending_qty) > 0 ? 'warning' : 'default'}
               />
-              <StatTile label="Purchase value" value={money(detail.data.summary.total_value)} />
+              {detail.data.summary.total_value !== undefined && (
+                <StatTile label="Purchase value" value={money(detail.data.summary.total_value)} />
+              )}
             </div>
 
             <div>
@@ -359,12 +365,16 @@ export default function Items() {
                 <DetailItem label="Main group">{text(detail.data.main_group_name)}</DetailItem>
                 <DetailItem label="Sub main group">{text(detail.data.sub_main_group_name)}</DetailItem>
                 <DetailItem label="HSN code" mono>{text(detail.data.hsn_code)}</DetailItem>
-                <DetailItem label="Average purchase rate">{money(detail.data.summary.avg_rate)}</DetailItem>
-                <DetailItem label="Rate range">
-                  {detail.data.summary.min_rate
-                    ? `${money(detail.data.summary.min_rate)} – ${money(detail.data.summary.max_rate)}`
-                    : '—'}
-                </DetailItem>
+                {detail.data.summary.avg_rate !== undefined && (
+                  <>
+                    <DetailItem label="Average purchase rate">{money(detail.data.summary.avg_rate)}</DetailItem>
+                    <DetailItem label="Rate range">
+                      {detail.data.summary.min_rate
+                        ? `${money(detail.data.summary.min_rate)} – ${money(detail.data.summary.max_rate)}`
+                        : '—'}
+                    </DetailItem>
+                  </>
+                )}
                 <DetailItem label="Min stock">{detail.data.min_stock != null ? qty(detail.data.min_stock) : '—'}</DetailItem>
                 <DetailItem label="Max stock">{detail.data.max_stock != null ? qty(detail.data.max_stock) : '—'}</DetailItem>
                 <DetailItem label="Reorder level">{detail.data.reorder_level != null ? qty(detail.data.reorder_level) : '—'}</DetailItem>

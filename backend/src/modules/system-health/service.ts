@@ -26,6 +26,7 @@ import { INVENTORY_CATEGORIES, type InventoryCategory } from '../../domain/inven
 import { isSyncEnabled, isSyncRunning, syncConfig, DRY_RUN_MESSAGE, type SyncConfig } from '../google-sync/engine.js';
 import { syncIntervalMinutes, armedSyncIntervalMinutes } from '../google-sync/scheduler.js';
 import { activeInventorySync } from '../inventory/sync-engine.js';
+import { parseIntervalMinutes } from '../inventory/scheduler.js';
 import { googleDbConfig } from '../google-db/client.js';
 import { issueText } from './issue-texts.js';
 
@@ -105,7 +106,6 @@ export interface HealthDiagnostics {
 
 /** A run is late once it is older than this many intervals. */
 const STALE_AFTER_INTERVALS = 3;
-const INVENTORY_DEFAULT_INTERVAL_MINUTES = 30;
 const ALL_TABS = '(all tabs)';
 /** `detail @> $1` holds for a dry run's job: the engine gives every sheet it read DRY_RUN_MESSAGE. */
 const DRY_RUN_DETAIL = JSON.stringify([{ message: DRY_RUN_MESSAGE }]);
@@ -177,13 +177,10 @@ export async function inventorySchedule(): Promise<{ automatic: boolean; interva
   );
   const get = (key: string) => rows.find((r) => r.key === key)?.value;
   const enabled = get('inventory_sync.enabled');
-  const raw = get('inventory_sync.interval_minutes');
-  const minutes = typeof raw === 'number' ? raw
-    : typeof raw === 'string' && raw.trim() !== '' ? Number(raw.trim())
-      : Number.NaN;
   return {
     automatic: enabled !== false && enabled !== 'false',
-    intervalMinutes: Number.isFinite(minutes) && minutes >= 1 ? minutes : INVENTORY_DEFAULT_INTERVAL_MINUTES,
+    // The scheduler's own rule (10 to 240 whole minutes), so 'late' and nextRunAt match what it does.
+    intervalMinutes: parseIntervalMinutes(get('inventory_sync.interval_minutes')),
   };
 }
 

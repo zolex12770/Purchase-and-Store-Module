@@ -475,7 +475,10 @@ router.post(
           errors.push({ field: f.headers[0]!, message: 'This column is required.' });
           continue;
         }
-        if (value === '') { data[f.field] = f.lookup ? null : ''; continue; }
+        // A blank cell, or a column the file leaves out, changes nothing: an update keeps
+        // the saved value and a new record takes the column's default. It wrote '' (or no
+        // lookup) over the saved value, and '' into Standard Rate, which a number refuses.
+        if (value === '') continue;
         if (f.maxLength && value.length > f.maxLength) {
           errors.push({ field: f.headers[0]!, message: `Must be ${f.maxLength} characters or fewer.` });
           continue;
@@ -658,12 +661,20 @@ router.get(
       [id],
     );
 
+    // An error names its column by the usual header; the file may have used another of the
+    // column's names (Cost Center, Rate, Email …), and its value is read under that one.
+    const originalValue = (raw: Record<string, string>, column: string): string => {
+      const field = entity.fields.find((f) => f.headers[0] === column);
+      const header = pickHeader(Object.keys(raw), field?.headers ?? [column]);
+      return header ? raw[header] ?? '' : '';
+    };
+
     const lines = ['Row,Column,Problem,Original Value'];
     for (const r of rows) {
       for (const e of r.errors ?? []) {
         lines.push([
           csvEscape(r.row_number), csvEscape(e.field), csvEscape(e.message),
-          csvEscape((r.raw_data ?? {})[e.field] ?? ''),
+          csvEscape(originalValue(r.raw_data ?? {}, e.field)),
         ].join(','));
       }
     }
@@ -675,6 +686,15 @@ router.get(
 );
 
 /* ── POST /io/import/:id/commit ─────────────────────────────────────────────── */
+
+/** The refusal for a preview that can no longer be committed, in the words of its status. */
+function notCommittable(status: string) {
+  if (status === 'COMMITTED') {
+    return BusinessRuleError('This import has already been committed, so it was not imported a second time.');
+  }
+  if (status === 'EXPIRED') return BusinessRuleError('This import preview has expired. Please upload the file again.');
+  return BusinessRuleError(`This import has already been ${status.toLowerCase()}.`);
+}
 
 router.post(
   '/import/:id/commit',
@@ -696,9 +716,7 @@ router.post(
     if (!req.user!.permissions.has(entity.permission)) {
       throw AuthorizationError(`You do not have permission to import ${entity.title} (${entity.permission}).`);
     }
-    if (job.status !== 'PREVIEW') {
-      throw BusinessRuleError(`This import has already been ${job.status.toLowerCase()}.`);
-    }
+    if (job.status !== 'PREVIEW') throw notCommittable(job.status);
     if (new Date(job.expires_at) < new Date()) {
       await query("UPDATE import_jobs SET status = 'EXPIRED' WHERE id = $1", [id]);
       throw BusinessRuleError('This import preview has expired. Please upload the file again.');
@@ -713,6 +731,17 @@ router.post(
     }
 
     const result = await withTransaction(async (tx) => {
+      // The preview is claimed where its rows are written. Two commits of one preview (a
+      // double click, two tabs) both passed the status check above and both wrote the rows;
+      // the second now finds the job taken and writes nothing.
+      const claimed = await txQueryOne<{ id: number }>(
+        tx, "UPDATE import_jobs SET status = 'COMMITTING' WHERE id = $1 AND status = 'PREVIEW' RETURNING id", [id],
+      );
+      if (!claimed) {
+        const current = await txQueryOne<{ status: string }>(tx, 'SELECT status FROM import_jobs WHERE id = $1', [id]);
+        throw notCommittable(current?.status ?? 'COMMITTED');
+      }
+
       const rows = await txQuery<{ id: number; row_number: number; action: string; parsed_data: Record<string, unknown> }>(
         tx,
         "SELECT id, row_number, action, parsed_data FROM import_rows WHERE job_id = $1 AND status = 'VALID' ORDER BY row_number",
@@ -734,12 +763,43 @@ router.post(
         }
       }
 
+      // supplier_code is required and has no default, so every new supplier in an import
+      // failed (migration 002). A new one is given the next SUP-#### code, as the supplier
+      // screen gives one (supplier.routes.ts generateSupplierCode). The table is locked first,
+      // so no supplier saved meanwhile can take a code given here, and a code already in
+      // use in any letter case is passed over.
+      let nextSupplierCode: (() => string) | null = null;
+      if (entity.key === 'suppliers' && rows.some((r) => r.action !== 'UPDATE')) {
+        await tx.query('LOCK TABLE suppliers IN SHARE ROW EXCLUSIVE MODE');
+        const top = await txQueryOne<{ max_num: string | null }>(
+          tx,
+          `SELECT MAX(CAST(substring(supplier_code FROM 'SUP-([0-9]+)$') AS BIGINT)) AS max_num
+             FROM suppliers WHERE supplier_code ~ '^SUP-[0-9]+$'`,
+        );
+        const taken = new Set((await txQuery<{ code: string }>(
+          tx, 'SELECT upper(supplier_code) AS code FROM suppliers WHERE deleted_at IS NULL',
+        )).map((r) => r.code));
+        let n = Number(top?.max_num ?? 0);
+        nextSupplierCode = () => {
+          let code: string;
+          do {
+            n += 1;
+            code = `SUP-${String(n).padStart(4, '0')}`;
+          } while (taken.has(code));
+          taken.add(code);
+          return code;
+        };
+      }
+
       let inserted = 0;
       let updated = 0;
 
       for (const row of rows) {
         const data = row.parsed_data ?? {};
-        const fields = entity.fields.map((f) => f.field).filter((f) => data[f] !== undefined);
+        // Only the cells the file filled are written (see the preview). A preview saved before
+        // that rule holds '' or null for a blank cell; those are left out too.
+        const fields = entity.fields.map((f) => f.field)
+          .filter((f) => data[f] !== undefined && data[f] !== null && data[f] !== '');
         const values = fields.map((f) => data[f]);
 
         if (row.action === 'UPDATE') {
@@ -751,15 +811,21 @@ router.post(
           );
           updated += 1;
         } else {
+          const insertFields = [...fields];
+          const insertValues = [...values];
+          if (nextSupplierCode) {
+            insertFields.push('supplier_code');
+            insertValues.push(nextSupplierCode());
+          }
           // Users need a password; imported accounts get a locked placeholder that
           // must be reset by an administrator before first use.
           const extraCols = entity.table === 'users' ? ', password_hash, is_active, must_change_password' : '';
           const extraVals = entity.table === 'users' ? ", '!', FALSE, TRUE" : '';
-          const placeholders = fields.map((_, i) => `$${i + 1}`).join(',');
+          const placeholders = insertFields.map((_, i) => `$${i + 1}`).join(',');
           await tx.query(
-            `INSERT INTO ${entity.table} (${fields.map((f) => `"${f}"`).join(',')}${extraCols}, created_by, updated_by)
-             VALUES (${placeholders}${extraVals}, $${fields.length + 1}, $${fields.length + 1})`,
-            [...values, req.user!.id],
+            `INSERT INTO ${entity.table} (${insertFields.map((f) => `"${f}"`).join(',')}${extraCols}, created_by, updated_by)
+             VALUES (${placeholders}${extraVals}, $${insertFields.length + 1}, $${insertFields.length + 1})`,
+            [...insertValues, req.user!.id],
           );
           inserted += 1;
         }
@@ -770,7 +836,7 @@ router.post(
         `UPDATE import_jobs
             SET status = 'COMMITTED', mode = $2, inserted_rows = $3, updated_rows = $4,
                 committed_at = now(), message = $5
-          WHERE id = $1`,
+          WHERE id = $1 AND status = 'COMMITTING'`,
         [id, mode, inserted, updated,
          `Imported ${inserted + updated} row(s): ${inserted} created, ${updated} updated.`],
       );
@@ -806,6 +872,10 @@ router.get(
     const key = req.params.entity ?? '';
     const entity = IMPORT_ENTITIES[key];
     if (!entity) throw NotFoundError('Import target');
+    // The preview's right: the template was open to anyone signed in.
+    if (!req.user!.permissions.has(entity.permission)) {
+      throw AuthorizationError(`You do not have permission to import ${entity.title} (${entity.permission}).`);
+    }
 
     const wb = new ExcelJS.Workbook();
     const ws = wb.addWorksheet(entity.title.slice(0, 31));
@@ -821,7 +891,7 @@ router.get(
       };
       if (field) {
         cell.note = [
-          field.required ? 'REQUIRED' : 'Optional',
+          field.required ? 'REQUIRED' : 'Optional. A blank cell leaves the saved value unchanged.',
           field.lookup ? `Must match an existing ${field.lookup.replace(/_/g, ' ').toLowerCase()} value.` : '',
           field.numeric ? 'Numeric value.' : '',
         ].filter(Boolean).join('\n');
@@ -859,7 +929,10 @@ router.get(
         })),
       note:
         'Only master data can be imported. Indents, purchase orders and GRNs must be created ' +
-        'through their workflows so numbering, approval and quantity controls are applied.',
+        'through their workflows so numbering, approval and quantity controls are applied. ' +
+        'A blank cell, or a column left out of the file, never clears a saved value: an existing ' +
+        'record keeps it, and a new record takes the usual default. A new supplier is given the ' +
+        'next supplier code.',
     });
   }),
 );
