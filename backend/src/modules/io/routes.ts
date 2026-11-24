@@ -35,10 +35,35 @@ const upload = multer({
 
 /* ═══════════════════════════════ EXPORT ═══════════════════════════════════ */
 
-/** The file format only: the filters are the exported list's own (DatasetDef.schema). */
+/**
+ * The file format and, optionally, the columns to write: the filters are the exported list's own
+ * (DatasetDef.schema). `columns` is a comma-separated list of the dataset's column keys, written in
+ * the order given (the table's "visible columns" export, WP-COLS). Absent = every column of the
+ * dataset, in dataset order (the "all columns" export, as before). Keys are checked against the
+ * dataset in the handler, which names the allowed ones on a 422.
+ */
 const exportFormatSchema = z.object({
   format: z.enum(['xlsx', 'csv']).default('xlsx'),
+  columns: z.union([z.string(), z.array(z.string())]).optional()
+    .transform((v) => {
+      if (v === undefined) return undefined;
+      const list = (Array.isArray(v) ? v : v.split(',')).map((x) => x.trim()).filter((x) => x.length > 0);
+      return list.length > 0 ? list : undefined;
+    }),
 });
+
+/** The columns an export writes: the requested ones (validated, de-duplicated, in the order asked), else all. */
+export function selectExportColumns(all: ColumnDef[], requested: string[] | undefined, datasetKey: string): ColumnDef[] {
+  if (!requested) return all;
+  const byKey = new Map(all.map((c) => [c.key, c]));
+  const unknown = requested.filter((k) => !byKey.has(k));
+  if (unknown.length > 0) {
+    throw ValidationError(`Unknown column${unknown.length === 1 ? '' : 's'} for the ${datasetKey} export: ${unknown.join(', ')}.`, [
+      { field: 'columns', message: `Allowed: ${all.map((c) => c.key).join(', ')}.` },
+    ]);
+  }
+  return [...new Set(requested)].map((k) => byKey.get(k)!);
+}
 
 async function companyBranding(): Promise<{ name: string; brand: string }> {
   const rows = await query<{ key: string; value: unknown }>(
@@ -63,7 +88,7 @@ const FILTER_LABELS: Record<string, string> = {
   excludeCancelled: 'Cancelled excluded', eligibleOnly: 'Awaiting purchase order only',
 };
 /** Paging, sorting and the file format are not filters. */
-const NOT_FILTERS = new Set(['format', 'page', 'pageSize', 'sortBy', 'sortDir', 'dateFrom', 'dateTo', 'search', 'ids']);
+const NOT_FILTERS = new Set(['format', 'columns', 'page', 'pageSize', 'sortBy', 'sortDir', 'dateFrom', 'dateTo', 'search', 'ids']);
 /** Switches a list turns on with 'true'; 'false' is the same as leaving them off. */
 const SWITCHES = new Set(['overdue', 'pendingOnly', 'excludeCancelled', 'eligibleOnly']);
 /** Filters whose value is written in the words the list shows for it. */
@@ -138,7 +163,9 @@ router.get(
       throw AuthorizationError(`You do not have permission to export ${dataset.title} (${dataset.permission}).`);
     }
 
-    const { format } = parsedQuery<z.infer<typeof exportFormatSchema>>(res);
+    const { format, columns: requestedColumns } = parsedQuery<z.infer<typeof exportFormatSchema>>(res);
+    // Checked before any row is read: an unknown key is the caller's mistake (422), never a partial file.
+    const columns = selectExportColumns(dataset.columns, requestedColumns, dataset.key);
     // The exported list's own query schema: a value the list would refuse is refused here
     // too (422), and every filter the list applies is applied to the file.
     const f = dataset.schema.parse(req.query) as Record<string, unknown>;
@@ -164,9 +191,9 @@ router.get(
       lines.push(csvEscape(filterText));
       lines.push(csvEscape(`Generated: ${stamp.toLocaleString('en-IN')} · ${rows.length} record(s)`));
       lines.push('');
-      lines.push(dataset.columns.map((c) => csvEscape(c.header)).join(','));
+      lines.push(columns.map((c) => csvEscape(c.header)).join(','));
       for (const row of rows) {
-        lines.push(dataset.columns.map((c) => csvEscape(formatCell(row[c.key], c))).join(','));
+        lines.push(columns.map((c) => csvEscape(formatCell(row[c.key], c))).join(','));
       }
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
       res.setHeader('Content-Disposition', `attachment; filename="zolex-${key}-${fileStamp}.csv"`);
@@ -180,26 +207,26 @@ router.get(
     wb.created = stamp;
     const ws = wb.addWorksheet(dataset.title.slice(0, 31));
 
-    const lastCol = dataset.columns.length;
+    const lastCol = columns.length;
     const titleRow = ws.addRow([`${branding.brand} — ${branding.name}`]);
     titleRow.font = { bold: true, size: 15, color: { argb: 'FF0B2A4A' } };
-    ws.mergeCells(1, 1, 1, lastCol);
+    if (lastCol > 1) ws.mergeCells(1, 1, 1, lastCol); // one chosen column: nothing to merge
 
     const subtitle = ws.addRow([dataset.title]);
     subtitle.font = { bold: true, size: 12, color: { argb: 'FF1E5B8C' } };
-    ws.mergeCells(2, 1, 2, lastCol);
+    if (lastCol > 1) ws.mergeCells(2, 1, 2, lastCol); // one chosen column: nothing to merge
 
     const filterRow = ws.addRow([filterText]);
     filterRow.font = { size: 9, italic: true, color: { argb: 'FF5A6B7B' } };
-    ws.mergeCells(3, 1, 3, lastCol);
+    if (lastCol > 1) ws.mergeCells(3, 1, 3, lastCol); // one chosen column: nothing to merge
 
     const genRow = ws.addRow([`Generated: ${stamp.toLocaleString('en-IN')}  ·  ${rows.length} record(s)`]);
     genRow.font = { size: 9, color: { argb: 'FF5A6B7B' } };
-    ws.mergeCells(4, 1, 4, lastCol);
+    if (lastCol > 1) ws.mergeCells(4, 1, 4, lastCol); // one chosen column: nothing to merge
 
     ws.addRow([]);
 
-    const header = ws.addRow(dataset.columns.map((c) => c.header));
+    const header = ws.addRow(columns.map((c) => c.header));
     header.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
     header.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
     header.height = 26;
@@ -209,9 +236,9 @@ router.get(
     });
 
     for (const row of rows) {
-      const added = ws.addRow(dataset.columns.map((c) => formatCell(row[c.key], c)));
+      const added = ws.addRow(columns.map((c) => formatCell(row[c.key], c)));
       added.eachCell((cell, i) => {
-        const col = dataset.columns[i - 1];
+        const col = columns[i - 1];
         if (!col) return;
         if (col.type === 'money') cell.numFmt = '#,##0.00';
         else if (col.type === 'number') cell.numFmt = '#,##0.####';
@@ -219,7 +246,7 @@ router.get(
       });
     }
 
-    ws.columns.forEach((col, i) => { col.width = dataset.columns[i]?.width ?? 18; });
+    ws.columns.forEach((col, i) => { col.width = columns[i]?.width ?? 18; });
     ws.views = [{ state: 'frozen', ySplit: 6 }];
     ws.autoFilter = { from: { row: 6, column: 1 }, to: { row: 6, column: lastCol } };
 

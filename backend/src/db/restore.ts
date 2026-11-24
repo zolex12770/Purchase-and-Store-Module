@@ -74,6 +74,8 @@ export const NOT_BACKED_UP: Readonly<Record<string, string>> = {
   google_db_outbox: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
   google_db_rows: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
   google_db_state: 'Google replica bookkeeping (operational state of the sheet mirror, not business records)',
+  // Migration 051 (WP-COLS). A restore's DELETE FROM users removes the rows through ON DELETE CASCADE.
+  user_table_preferences: 'per-user table layouts (UI state); a restore resets table layouts to their defaults',
 };
 
 /** How a restore keeps a table that the backup does not hold (KEPT_WHEN_NOT_IN_BACKUP). */

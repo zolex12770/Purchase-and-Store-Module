@@ -41,6 +41,7 @@ import dataManagementRoutes from './modules/admin/data-management.routes.js';
 import integrityRoutes from './modules/admin/integrity.routes.js';
 import gstinRoutes from './modules/gstin/routes.js';
 import systemHealthRoutes from './modules/system-health/routes.js';
+import meRoutes from './modules/me/routes.js';
 import { getDatabase } from './db/index.js';
 
 /** Routes that parse their own JSON body (both mounts of data-management; Express matches paths case-insensitively). */
@@ -233,6 +234,8 @@ export function createApp(): Express {
   guarded.use('/data-management', dataManagementRoutes);
   guarded.use('/gstin', gstinRoutes);
   guarded.use('/system-health', systemHealthRoutes);
+  // The signed-in user's own table layouts (WP-COLS, migration 051): scoped to req.user.id, no permission code.
+  guarded.use('/me', meRoutes);
 
   api.use(guarded);
   app.use('/api/v1', api);
