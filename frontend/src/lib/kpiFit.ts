@@ -48,7 +48,7 @@ export function estimateTextWidth(text: string, fontPx: number): number {
 export function wrapLines(text: string, availablePx: number, fontPx: number): string[] {
   const lines: string[] = [];
   let line = '';
-  const push = () => { if (line !== '') lines.push(line); line = ''; };
+  const push = () => { const t = line.trimEnd(); if (t !== '') lines.push(t); line = ''; };
   for (const word of text.split(/(\s+)/)) {
     if (word === '') continue;
     const candidate = line + word;

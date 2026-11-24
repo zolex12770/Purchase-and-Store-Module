@@ -195,7 +195,8 @@ export function KpiCard({
           <span className="row" style={{ gap: 6, color: 'var(--text-4)' }}>
             —<AlertTriangle size={16} style={{ color: 'var(--tone-danger-fg)' }} aria-label="Could not be computed" />
           </span>
-        ) : <FitText text={shown} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
+        ) : missing ? <span title="Not available" style={{ color: 'var(--text-4)' }}>{MISSING_VALUE}</span>
+          : <FitText text={shown} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
       </div>
 
       <div className="kpi-foot">
