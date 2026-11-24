@@ -191,7 +191,7 @@ export function orderSelfReferences<T extends Record<string, unknown>>(table: st
       }
       onChain.add(id);
       chain.push(row);
-      const ref = row[column];
+      const ref: unknown = row[column];
       row = ref === null || ref === undefined ? undefined : byId.get(String(ref));
     }
     for (const r of chain.reverse()) {

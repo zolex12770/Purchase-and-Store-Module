@@ -98,6 +98,9 @@ interface SupplierRow {
 
 const SUPPLIER_COLUMNS = `id, supplier_code, supplier_name, verification_status, origin, is_active, merged_into_supplier_id`;
 
+/** The suffix a holder's name gets when another record already holds the plain name: ' [UNV-0007]'. */
+const HOLDER_SUFFIX_PATTERN = String.raw` \[UNV-[0-9]+\]$`;
+
 /** How many MERGED links are followed before giving up (a correction never builds chains; this only bounds a bad row). */
 const MAX_ALIAS_HOPS = 5;
 
@@ -233,10 +236,16 @@ export async function resolveSheetSupplier(
   const candidates = await findCandidates(tx, sourceValue, ambiguous);
   if (!opts.allowHolder) return none('NO_MASTER_MATCH', candidates);
 
-  // Reuse the holder of this name: an active one first, then the oldest.
-  const holders = same
-    .filter((s) => s.verification_status === 'UNVERIFIED' && s.origin === 'SYNC_UNMATCHED')
-    .sort((a, b) => Number(b.is_active) - Number(a.is_active) || Number(a.id) - Number(b.id));
+  // Reuse the holder of this name: an active one first, then the oldest. A holder named apart
+  // with its code (see below) is the holder of the name without that suffix.
+  const holders = await txQuery<SupplierRow>(
+    tx,
+    `SELECT ${SUPPLIER_COLUMNS} FROM suppliers
+      WHERE deleted_at IS NULL AND origin = 'SYNC_UNMATCHED' AND verification_status = 'UNVERIFIED'
+        AND supplier_name_key(regexp_replace(supplier_name, $2, '')) = $1
+      ORDER BY is_active DESC, id`,
+    [key, HOLDER_SUFFIX_PATTERN],
+  );
   if (holders.length > 0) {
     return {
       supplierId: Number(holders[0]!.id), verification: 'UNVERIFIED', matchedBy: 'UNVERIFIED_HOLDER',
