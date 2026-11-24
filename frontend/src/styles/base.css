@@ -1020,7 +1020,9 @@ input[type="number"] {
   margin-bottom: var(--space-4);
   scrollbar-width: thin;
 }
-.stat-strip > * { flex: 1 1 0; min-width: 132px; }
+/* A cell keeps its compact default width and grows with its figure (the strip scrolls
+   sideways); past 22rem its text wraps instead (Release 1: no figure is ever clipped). */
+.stat-strip > * { flex: 1 0 auto; min-width: 132px; max-width: 22rem; }
 .stat-strip > * + * { border-left: 1px solid var(--border-subtle); }
 .stat-cell {
   padding: var(--space-3) var(--space-4);
@@ -1035,28 +1037,33 @@ input[type="number"] {
 .kpi-label {
   flex: 1 1 auto; min-width: 0;
   font-size: var(--fs-12); font-weight: var(--fw-medium); color: var(--text-3); line-height: 1.35;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  overflow-wrap: anywhere;          /* a long label wraps; it is never cut */
   min-height: calc(2 * 1.35em);   /* cards in a row align on the value */
 }
 .kpi-icon { color: var(--text-3); flex-shrink: 0; display: grid; place-items: center; }
-.kpi-value { font-size: var(--fs-28); font-weight: var(--fw-bold); color: var(--text-1); line-height: 1.1; letter-spacing: -0.02em; font-variant-numeric: var(--numeric); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 31px; display: flex; align-items: center; }
+/* The figure fits its card (KpiCard.tsx FitText): smaller, then compact, then wrapped -
+   never cut with an ellipsis. */
+.kpi-value { font-size: var(--fs-28); font-weight: var(--fw-bold); color: var(--text-1); line-height: 1.1; letter-spacing: -0.02em; font-variant-numeric: var(--numeric); min-width: 0; min-height: 31px; display: flex; flex-wrap: wrap; align-items: center; overflow-wrap: anywhere; }
 .kpi-card.is-compact .kpi-value { font-size: var(--fs-22); min-height: 25px; }
 .kpi-foot { display: flex; align-items: center; gap: var(--space-1-5); min-height: 20px; }
 .kpi-delta { display: inline-flex; align-items: center; gap: 2px; height: 20px; padding: 0 6px; border-radius: var(--radius-full); font-size: var(--fs-11); font-weight: var(--fw-semibold); font-variant-numeric: var(--numeric); }
 .kpi-delta.tone-success { background: var(--tone-success-bg); color: var(--tone-success-fg); }
 .kpi-delta.tone-danger { background: var(--tone-danger-bg); color: var(--tone-danger-fg); }
 .kpi-delta.tone-neutral { background: var(--tone-neutral-bg); color: var(--tone-neutral-fg); }
-.kpi-error { font-size: var(--fs-12); color: var(--tone-danger-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kpi-error { font-size: var(--fs-12); color: var(--tone-danger-fg); min-width: 0; overflow-wrap: anywhere; }
 .kpi-chevron { color: var(--text-4); transition: color var(--dur-1) var(--ease-standard); }
 .kpi-card.card-clickable:hover .kpi-chevron { color: var(--text-link); }
-.stat-label { font-size: var(--fs-12); font-weight: var(--fw-medium); color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.stat-value { font-size: var(--fs-18); font-weight: var(--fw-bold); color: var(--text-1); font-variant-numeric: var(--numeric); letter-spacing: -0.01em; line-height: 1.3; white-space: nowrap; }
-.stat-sub { font-size: var(--fs-12); color: var(--text-4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat-label { font-size: var(--fs-12); font-weight: var(--fw-medium); color: var(--text-3); min-width: 0; overflow-wrap: anywhere; }
+.stat-value { font-size: var(--fs-18); font-weight: var(--fw-bold); color: var(--text-1); font-variant-numeric: var(--numeric); letter-spacing: -0.01em; line-height: 1.3; min-width: 0; overflow-wrap: anywhere; }
+.stat-sub { font-size: var(--fs-12); color: var(--text-4); min-width: 0; overflow-wrap: anywhere; }
 .stat-value.tone-success { color: var(--value-positive); }
 .stat-value.tone-warning, .stat-value.tone-pending { color: var(--value-pending); }
 .stat-value.tone-danger { color: var(--value-negative); }
 .stat-value.tone-info { color: var(--tone-info-fg); }
-.stat-value.is-error { color: var(--text-4); }
+.stat-value.is-error, .stat-value.is-missing { color: var(--text-4); }
+/* FitText: one line while it fits; wraps only when even the compact form is too wide. */
+.fit-text { display: inline-block; max-width: 100%; white-space: nowrap; vertical-align: bottom; }
+.fit-text.is-wrapped { white-space: normal; overflow-wrap: anywhere; }
 
 /* StatTile (v2 grid tile). Quiet by default; clickable only when it acts. */
 .stat-tile {
@@ -1084,11 +1091,20 @@ input[type="number"] {
   box-shadow: inset 0 -2px 0 var(--accent), var(--shadow-1);
 }
 .stat-tile .stat-value { font-size: var(--fs-18); }
+.stat-tile { min-width: 0; }
+
+/* StatGrid: compact default tile width, never wider than the container. */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--tile-min, 168px)), 1fr));
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
 
 /* FilterTiles: a radiogroup of tiles that filter the current view. */
 .filter-tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr));
   gap: var(--space-2);
   margin-bottom: var(--space-4);
 }
