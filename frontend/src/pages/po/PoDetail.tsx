@@ -12,6 +12,7 @@ import {
   ArrowLeft, Pencil, Send, Ban, Eye, Download, Printer, Truck, Trash2, Lock, GitMerge, FileText, AlertTriangle, ArrowRight,
 } from 'lucide-react';
 import { api, fetchHtml, downloadFile } from '../../lib/api';
+import { ItemHistoryModal, ItemHistoryButton } from '../../components/ItemHistoryModal';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
@@ -140,6 +141,7 @@ export default function PoDetail() {
   const qc = useQueryClient();
 
   const [action, setAction] = useState<ActionKind | null>(null);
+  const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [reason, setReason] = useState('');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
@@ -462,6 +464,7 @@ export default function PoDetail() {
                       >
                         {l.item_code}
                       </div>
+                      <ItemHistoryButton onOpen={() => setHistoryItemId(l.item_id)} />
                       <div className="cell-wrap cell-strong">{l.item_description}</div>
                       {l.item_specification && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
@@ -679,6 +682,7 @@ export default function PoDetail() {
           />
         )}
       </Modal>
+      <ItemHistoryModal itemId={historyItemId} context="po" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }

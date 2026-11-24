@@ -17,7 +17,7 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { History } from 'lucide-react';
 import { api, qs } from '../lib/api';
-import { Drawer, Select, LoadingBlock, ErrorState, EmptyState, StatusBadge, MovementChip, Checkbox, Banner } from './ui';
+import { Button, Drawer, Select, LoadingBlock, ErrorState, EmptyState, StatusBadge, MovementChip, Checkbox, Banner } from './ui';
 import { StatStrip } from './KpiCard';
 import { formatDate, money, qty } from '../lib/format';
 import {
@@ -232,5 +232,18 @@ export function ItemHistoryModal({
         </div>
       )}
     </Drawer>
+  );
+}
+
+/**
+ * The History button of a document's line. It stops the click, so a line that opens the
+ * Item Master on click (Indent and GRN detail) does not navigate away as well.
+ */
+export function ItemHistoryButton({ onOpen }: { onOpen: () => void }) {
+  return (
+    <Button
+      variant="ghost" size="sm" title="Item history" aria-label="Item history" icon={<History size={13} />}
+      onClick={(e) => { e.stopPropagation(); onOpen(); }}
+    />
   );
 }

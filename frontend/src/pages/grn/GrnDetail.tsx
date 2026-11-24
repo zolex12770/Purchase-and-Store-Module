@@ -14,6 +14,7 @@ import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Pencil, Send, Ban, Printer, Trash2, ShoppingCart, FileDown, Tag } from 'lucide-react';
 import { api } from '../../lib/api';
+import { ItemHistoryModal, ItemHistoryButton } from '../../components/ItemHistoryModal';
 import { useSubmitOnce, useSubmitGuard, isOutcomeUnknown } from '../../lib/submission';
 import { statusMeta } from '../../lib/status';
 import { grnSavedStep } from '../../lib/grnPick';
@@ -141,6 +142,7 @@ function GrnDetailView() {
   const qc = useQueryClient();
 
   const [action, setAction] = useState<ActionKind | null>(null);
+  const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [reason, setReason] = useState('');
   // A post or cancel whose answer never came: said inside the dialog, beside the button
   // to press again, as on Receive Material (a toast stays until closed and can cover it).
@@ -431,7 +433,7 @@ function GrnDetailView() {
                       </td>
                     )}
                     <td style={{ maxWidth: 300 }}>
-                      <div className="cell-code">{l.item_code}</div>
+                      <div className="cell-code row" style={{ gap: 4 }}>{l.item_code}<ItemHistoryButton onOpen={() => setHistoryItemId(l.item_id)} /></div>
                       <div className="cell-wrap cell-strong">{l.item_description}</div>
                       {l.item_specification && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
@@ -549,6 +551,7 @@ function GrnDetailView() {
           )}
         </>}
       />
+      <ItemHistoryModal itemId={historyItemId} context="grn" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }

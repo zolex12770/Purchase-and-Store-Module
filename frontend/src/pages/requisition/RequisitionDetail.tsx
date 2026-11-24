@@ -19,6 +19,7 @@ import {
   Trash2, History, PackageCheck, TriangleAlert, FileText, Download, Undo2, Layers,
 } from 'lucide-react';
 import { api, ApiError, downloadFile, fetchHtml } from '../../lib/api';
+import { ItemHistoryModal, ItemHistoryButton } from '../../components/ItemHistoryModal';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
 import { mayChangeRequisition, maySubmitRequisition } from '../../lib/requisitionAccess';
@@ -103,6 +104,7 @@ export default function RequisitionDetail() {
   const qc = useQueryClient();
 
   const [action, setAction] = useState<ActionKind | null>(null);
+  const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [reason, setReason] = useState('');
   const [issueOpen, setIssueOpen] = useState(searchParams.get('issue') === '1');
 
@@ -440,7 +442,9 @@ export default function RequisitionDetail() {
                 {data.lines.map((l) => (
                   <tr key={l.requisition_line_id}>
                     <td className="cell-muted num">{l.line_no}</td>
-                    <td className="cell-code">{l.item_code}</td>
+                    <td className="cell-code">
+                      <div className="row" style={{ gap: 4 }}>{l.item_code}<ItemHistoryButton onOpen={() => setHistoryItemId(l.item_id)} /></div>
+                    </td>
                     <td style={{ minWidth: 200, maxWidth: 340 }}>
                       <div className="cell-strong cell-wrap">{l.item_description}</div>
                       {l.main_group_name && <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>{l.main_group_name}</div>}
@@ -779,6 +783,7 @@ export default function RequisitionDetail() {
           />
         )}
       </Modal>
+      <ItemHistoryModal itemId={historyItemId} context="requisition" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }
