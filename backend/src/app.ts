@@ -37,6 +37,7 @@ import googleDbRoutes from './modules/google-db/routes.js';
 import qcRoutes from './modules/qc/routes.js';
 import inventoryRoutes from './modules/inventory/routes.js';
 import dataManagementRoutes from './modules/admin/data-management.routes.js';
+import integrityRoutes from './modules/admin/integrity.routes.js';
 import gstinRoutes from './modules/gstin/routes.js';
 import systemHealthRoutes from './modules/system-health/routes.js';
 import { getDatabase } from './db/index.js';
@@ -223,6 +224,9 @@ export function createApp(): Express {
   guarded.use('/google-db', googleDbRoutes);
   guarded.use('/qc', qcRoutes);
   guarded.use('/inventory', inventoryRoutes);
+  // Read-only integrity report (system.admin): before the data-management router so its
+  // paths never reach that router's handlers.
+  guarded.use('/admin/data-management/integrity', integrityRoutes);
   guarded.use('/admin/data-management', dataManagementRoutes);
   guarded.use('/data-management', dataManagementRoutes);
   guarded.use('/gstin', gstinRoutes);
