@@ -411,7 +411,11 @@ export async function restoreFromPayload(
           return JSON.stringify(v);
         }
         if (v === null || v === undefined) return null;
-        // A non-json column holding an object can only be an array/composite.
+        // Non-json array columns (e.g. TEXT[] on indent_approvals, migration 050)
+        // must be formatted as PostgreSQL array literals: JSON.stringify produces "[]",
+        // which Postgres refuses as "malformed array literal: \"[]\"".
+        if (Array.isArray(v)) return '{' + v.map((x) => JSON.stringify(String(x))).join(',') + '}';
+        // A non-json column holding an object can only be a composite/record.
         if (typeof v === 'object') return JSON.stringify(v);
         return v;
       });
