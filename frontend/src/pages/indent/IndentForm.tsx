@@ -538,7 +538,7 @@ export default function IndentForm() {
       </div>
       </div>
 
-      <ItemHistoryModal itemId={historyItemId} onClose={() => setHistoryItemId(null)} />
+      <ItemHistoryModal itemId={historyItemId} context="indent" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }

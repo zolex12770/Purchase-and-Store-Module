@@ -1952,7 +1952,7 @@ function GrnFormView() {
         />
       )}
 
-      <ItemHistoryModal itemId={historyItemId} onClose={() => setHistoryItemId(null)} />
+      <ItemHistoryModal itemId={historyItemId} context="grn" onClose={() => setHistoryItemId(null)} />
     </>
   );
 }
