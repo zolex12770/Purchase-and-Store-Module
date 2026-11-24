@@ -55,8 +55,11 @@ async function main(): Promise<void> {
     // As a real restore does: a copy kept with --keep is then planned like the original.
     await analyseDatabase('verify-restore');
     const problems: string[] = [];
+    // Rows a restore adds itself for a backup older than migrations 047/048 (restore.ts rerunSchemaBackfills).
+    const added = (table: string) => result.backfilled
+      .filter((s) => s.table === table && s.kind === 'added').reduce((n, s) => n + s.rows, 0);
     for (const table of BACKUP_TABLES) {
-      const expected = Array.isArray(payload.data[table]) ? payload.data[table]!.length : 0;
+      const expected = (Array.isArray(payload.data[table]) ? payload.data[table]!.length : 0) + added(table);
       const [row] = await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM ${table}`);
       if (Number(row?.n) !== expected) problems.push(`${table}: file ${expected}, restored ${row?.n}`);
     }
@@ -65,7 +68,8 @@ async function main(): Promise<void> {
     console.log(ok
       ? `RESTORABLE — ${result.totalRows} rows across ${BACKUP_TABLES.length} tables restored and counted in ${((Date.now() - started) / 1000).toFixed(1)} s.` +
         (result.notInBackup.length ? ` (File predates: ${result.notInBackup.join(', ')}.)` : '') +
-        (result.keptAsTheyWere.length ? ` (Not in the file, kept as they were: ${result.keptAsTheyWere.map((k) => `${k.table} (${k.rows} rows)`).join(', ')}.)` : '')
+        (result.keptAsTheyWere.length ? ` (Not in the file, kept as they were: ${result.keptAsTheyWere.map((k) => `${k.table} (${k.rows} rows)`).join(', ')}.)` : '') +
+        (result.backfilled.length ? ` (Migration steps the file predates, run again: ${result.backfilled.map((s) => `${s.step} (${s.rows} rows)`).join(', ')}.)` : '')
       : `NOT RESTORABLE — ${problems.join('; ')}`);
   } catch (err) {
     // eslint-disable-next-line no-console

@@ -109,6 +109,9 @@ async function main(): Promise<void> {
     logger.warn(`This backup predates ${result.notInBackup.join(', ')} — those tables are now empty.`);
   }
   if (result.keptAsTheyWere.length > 0) logger.warn(keptNote(result.keptAsTheyWere).trim());
+  for (const step of result.backfilled) {
+    logger.info(`Backup predates migration step "${step.step}": run again, ${step.rows} ${step.table} row(s) ${step.kind}.`);
+  }
   await closeDatabase();
 }
 

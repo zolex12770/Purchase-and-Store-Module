@@ -51,6 +51,10 @@ const MODULES: ModuleDef[] = [
     actions: {
       view: 'View suppliers', create: 'Create suppliers', edit: 'Edit suppliers',
       delete: 'Deactivate/delete suppliers', import: 'Import suppliers', export: 'Export suppliers',
+      // Release 1 (migration 047): correct, confirm as new or dismiss a PO/GRN whose supplier is not a
+      // verified Supplier Master record. New to the catalogue, so seedRoles grants it to the roles that
+      // list it by default (SUPER_ADMIN, PURCHASE_HEAD) on their existing databases too.
+      approve: 'Correct supplier mapping exceptions',
     },
   },
   {
@@ -231,7 +235,7 @@ export const ROLES: RoleDef[] = [
       'grn.view', 'grn.export', 'grn.print', 'grn.analyze',
       'qc.view', 'auto_indent.view', 'auto_indent.approve',
       'inventory.view', 'inventory.export',
-      'item.export', 'supplier.export',
+      'item.export', 'supplier.export', 'supplier.approve',
       // A Purchase Head is very often ALSO a department HOD — same
       // "explicit permission, never a blanket role check" self-approval
       // policy as Indent applies here (requisition/routes.ts).

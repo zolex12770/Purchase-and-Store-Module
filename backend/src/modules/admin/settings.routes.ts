@@ -36,6 +36,8 @@ const VALUE_RULES: Record<string, { check: (v: unknown) => boolean; rule: string
   'inventory_sync.enabled': { check: (v) => typeof v === 'boolean', rule: 'on or off (true or false)' },
   'google_sync.interval_minutes': { check: (v) => Number.isInteger(v) && (v as number) >= 5 && (v as number) <= 120, rule: 'a whole number of minutes from 5 to 120' },
   'inventory_sync.interval_minutes': { check: (v) => Number.isInteger(v) && (v as number) >= 10 && (v as number) <= 240, rule: 'a whole number of minutes from 10 to 240' },
+  // Read once per sync run by the GRN tab (migration 048).
+  'google_sync.grn_mode': { check: (v) => v === 'INGEST' || v === 'RECONCILE', rule: 'INGEST or RECONCILE' },
 };
 
 router.get(

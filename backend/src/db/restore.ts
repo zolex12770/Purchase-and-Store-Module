@@ -10,6 +10,10 @@
  */
 import type { Queryable } from './driver.js';
 import { txQuery, withSnapshot } from './index.js';
+import {
+  BACKFILL_047_SUPPLIER_CLASSIFICATION, BACKFILL_047_PO_SOURCE_VALUE, BACKFILL_047_GRN_SOURCE_VALUE,
+  BACKFILL_047_REGISTER_SEED, BACKFILL_048_RUN_4856, BACKFILL_048_GRN_MODE,
+} from './schema-backfills.js';
 
 /**
  * Dump/restore order. Restoring walks it forwards and truncating walks it
@@ -18,6 +22,9 @@ import { txQuery, withSnapshot } from './index.js';
 export const BACKUP_TABLES = [
   'permissions', 'roles', 'role_permissions',
   'lookups', 'users', 'user_roles',
+  // Sync runs reference only users. Suppliers, items and GRN headers name the run that made them
+  // (migration 048, source_job_id), so the runs are restored before them.
+  'google_sync_jobs',
   'suppliers', 'items',
   // The GSTIN register (migrations 041–043). It references only users (ON DELETE SET NULL): left
   // out, backups lacked every saved taxpayer record, and a restore's DELETE FROM users blanked who
@@ -29,6 +36,9 @@ export const BACKUP_TABLES = [
   // The store receipts the GRN link repair held back (migration 030). Left out, a
   // restore would show every PO with such a receipt as genuinely pending again.
   'store_grn_link_holds',
+  // The supplier mapping exception register (migration 047). It references suppliers, users, PO
+  // and GRN headers, so it comes after all of them and is cleared before them.
+  'supplier_mapping_exceptions',
   'requisition_headers', 'requisition_lines', 'requisition_approvals',
   'requisition_issues', 'requisition_issue_lines',
   'direct_issue_headers', 'direct_issue_lines',
@@ -43,7 +53,7 @@ export const BACKUP_TABLES = [
   // every decision, and once one existed every restore failed at DELETE FROM items.
   'inventory_stock_decisions', 'inventory_stock_decision_audits',
   'document_sequences', 'app_settings', 'google_sheet_mappings',
-  'google_sync_jobs', 'google_sync_errors',
+  'google_sync_errors',
   'import_jobs', 'import_rows',
   'audit_logs', 'backup_metadata',
 ] as const;
@@ -149,6 +159,49 @@ const DEFERRED_COLUMNS: Record<string, string[]> = {
   lookups: ['created_by', 'updated_by', 'parent_id'],
 };
 
+/**
+ * Columns that reference a row of their own table, where the referenced row must be inserted first.
+ * A merged supplier (migration 047) points at the supplier it was merged into; that column cannot be
+ * held back and filled in later like the lookups' columns above, because a CHECK ties it to the
+ * record's verification status (MERGED exactly when it names a target). The rows are put in order
+ * instead: every record after the record it points at.
+ */
+const SELF_REFERENCES: Record<string, string> = {
+  suppliers: 'merged_into_supplier_id',
+};
+
+/**
+ * Orders `rows` so that a row whose `column` names another row of the same list comes after that
+ * row; the order is otherwise kept. A reference to a row not in the list is left to the foreign key
+ * (it fails, as it should). A loop of references cannot be restored and is refused by name.
+ */
+export function orderSelfReferences<T extends Record<string, unknown>>(table: string, rows: T[], column: string): T[] {
+  const byId = new Map(rows.map((r) => [String(r.id), r]));
+  const placed = new Set<string>();
+  const out: T[] = [];
+  for (const start of rows) {
+    // Walk up the chain of references from this row, then place the chain from the top down.
+    const chain: T[] = [];
+    const onChain = new Set<string>();
+    let row: T | undefined = start;
+    while (row && !placed.has(String(row.id))) {
+      const id = String(row.id);
+      if (onChain.has(id)) {
+        throw new Error(`${table} ${id} is part of a loop of ${column} references; this backup cannot be restored as it is.`);
+      }
+      onChain.add(id);
+      chain.push(row);
+      const ref = row[column];
+      row = ref === null || ref === undefined ? undefined : byId.get(String(ref));
+    }
+    for (const r of chain.reverse()) {
+      placed.add(String(r.id));
+      out.push(r);
+    }
+  }
+  return out;
+}
+
 /** table -> set of columns whose type is json/jsonb, read from the live catalogue. */
 async function loadJsonColumns(tx: Queryable): Promise<Map<string, Set<string>>> {
   const rows = await txQuery<{ table_name: string; column_name: string }>(
@@ -209,6 +262,66 @@ export interface RestoreResult {
    * none could be kept.
    */
   keptAsTheyWere: { table: string; rows: number; usersCleared: number; dropped?: number }[];
+  /**
+   * The data steps of later migrations that were run again because the backup predates them
+   * (db/schema-backfills.ts), with the rows each one changed or added. A table such a step fills
+   * from the restored data (the supplier exception register) is not reported in `notInBackup`.
+   */
+  backfilled: { step: string; table: string; rows: number; kind: 'updated' | 'added' }[];
+}
+
+/**
+ * Runs again the data steps of migrations 047 and 048 that a backup taken before them lacks, on the
+ * rows just restored. Without this, a restore of any backup made before 047 would bring every
+ * record the Google sync made back as a VERIFIED supplier (the column default), with no document
+ * on the exception register. Each step runs only when the backup lacks what it fills in.
+ */
+async function rerunSchemaBackfills(
+  tx: Queryable,
+  payload: BackupPayload,
+): Promise<{ step: string; table: string; rows: number; kind: 'updated' | 'added'; rebuildsTable?: boolean }[]> {
+  const inPayload = (t: string) => Object.prototype.hasOwnProperty.call(payload.data, t);
+  // A table the backup holds rows of, whose rows lack the column (it was dumped before the column existed).
+  const lacks = (table: string, column: string) => {
+    const first = payload.data[table]?.[0];
+    return Boolean(first) && !Object.prototype.hasOwnProperty.call(first, column);
+  };
+  const done: { step: string; table: string; rows: number; kind: 'updated' | 'added'; rebuildsTable?: boolean }[] = [];
+  // How many rows a statement changed or added (the embedded driver reports only returned rows).
+  const changed = async (sql: string) => Number((await txQuery<{ n: number }>(
+    tx, `WITH changed AS (${sql} RETURNING 1) SELECT COUNT(*)::int AS n FROM changed`,
+  ))[0]?.n ?? 0);
+  const run = async (step: string, table: string, statements: readonly string[], rebuildsTable = false) => {
+    let rows = 0;
+    for (const sql of statements) rows += await changed(sql);
+    done.push({ step, table, rows, kind: rebuildsTable ? 'added' : 'updated', ...(rebuildsTable ? { rebuildsTable } : {}) });
+  };
+
+  if (lacks('suppliers', 'verification_status')) {
+    await run('047 supplier classification', 'suppliers', BACKFILL_047_SUPPLIER_CLASSIFICATION);
+  }
+  if (lacks('purchase_order_headers', 'supplier_source_value')) {
+    await run('047 PO supplier source value', 'purchase_order_headers', [BACKFILL_047_PO_SOURCE_VALUE]);
+  }
+  if (lacks('grn_headers', 'supplier_source_value')) {
+    await run('047 GRN supplier source value', 'grn_headers', [BACKFILL_047_GRN_SOURCE_VALUE]);
+  }
+  if (!inPayload('supplier_mapping_exceptions')) {
+    await run('047 supplier exception register', 'supplier_mapping_exceptions', BACKFILL_047_REGISTER_SEED, true);
+  }
+  if (lacks('grn_headers', 'source_job_id')) {
+    await run('048 run #4856 GRN headers', 'grn_headers', [BACKFILL_048_RUN_4856.grn_headers]);
+  }
+  if (lacks('items', 'source_job_id')) {
+    await run('048 run #4856 items', 'items', [BACKFILL_048_RUN_4856.items]);
+  }
+  if (lacks('suppliers', 'source_job_id')) {
+    await run('048 run #4856 suppliers', 'suppliers', [BACKFILL_048_RUN_4856.suppliers]);
+  }
+  // A setting the restored settings lack would be missing until the next start's seed.
+  const mode = await changed(BACKFILL_048_GRN_MODE);
+  if (mode > 0) done.push({ step: '048 GRN tab mode setting', table: 'app_settings', rows: mode, kind: 'added' });
+  return done;
 }
 
 /**
@@ -266,6 +379,8 @@ export async function restoreFromPayload(
       rows = keep.map((r) => ({ ...r, ...Object.fromEntries(rule.userColumns.map((c) => [c, gone(r, c) ? null : r[c]])) }));
     }
     if (parentTables.has(table)) idsAfter[table] = new Set(rows.map((r) => String(r.id)));
+    const selfRef = SELF_REFERENCES[table];
+    if (selfRef && rows.length > 0) rows = orderSelfReferences(table, rows, selfRef);
     if (rows.length === 0) {
       restored[table] = 0;
       continue;
@@ -337,10 +452,14 @@ export async function restoreFromPayload(
                      1))`,
   );
 
+  const backfilled = await rerunSchemaBackfills(tx, payload);
+  const rebuiltTables = new Set(backfilled.filter((b) => b.rebuildsTable).map((b) => b.table));
+
   return {
     restored,
     totalRows: Object.values(restored).reduce((a, b) => a + b, 0),
-    notInBackup: BACKUP_TABLES.filter((t) => !inPayload(t) && !kept[t]),
+    notInBackup: BACKUP_TABLES.filter((t) => !inPayload(t) && !kept[t] && !rebuiltTables.has(t)),
+    backfilled: backfilled.map(({ step, table, rows, kind }) => ({ step, table, rows, kind })),
     keptAsTheyWere: BACKUP_TABLES.filter((t) => Boolean(kept[t])).map((t) => ({
       table: t, rows: restored[t] ?? 0, usersCleared: usersCleared[t] ?? 0,
       ...(KEPT_WHEN_NOT_IN_BACKUP[t]?.belongsTo ? { dropped: dropped[t] ?? 0 } : {}),

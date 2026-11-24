@@ -227,6 +227,11 @@ const DEFAULT_SETTINGS: { key: string; value: unknown; description: string }[] =
   { key: 'google_sync.interval_minutes', value: 15, description: 'Poll interval while sync is ON.' },
   { key: 'google_sync.sheet_id', value: env.GOOGLE_SHEET_ID, description: 'Source spreadsheet ID.' },
   {
+    // Migration 048 seeds the same row (owner default D-A); the seed only adds it where it is missing.
+    key: 'google_sync.grn_mode', value: 'INGEST',
+    description: 'Store GRN tab: INGEST imports a store GRN the ERP lacks as a posted GRN (with every check); RECONCILE only compares the tab with the ERP and reports differences.',
+  },
+  {
     key: 'inventory_sync.enabled', value: true,
     description: 'Read the five inventory spreadsheets automatically while Live Sync is ON.',
   },
