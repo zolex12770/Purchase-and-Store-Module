@@ -509,9 +509,10 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
        WHERE (sl.txn_type IN ('GRN_INWARD', 'GRN_REVERSAL')
               AND NOT EXISTS (SELECT 1 FROM grn_headers h WHERE h.id = sl.reference_id AND h.grn_no = sl.reference_no))
           OR (sl.txn_type IN ('REQUISITION_ISSUE', 'REQUISITION_REVERSAL')
-              AND NOT EXISTS (SELECT 1 FROM requisition_headers h WHERE h.id = sl.reference_id))
+              AND NOT EXISTS (SELECT 1 FROM requisition_issues ri WHERE ri.issue_slip_no = sl.reference_no)
+              AND NOT EXISTS (SELECT 1 FROM requisition_headers h WHERE h.id = sl.reference_id AND sl.reference_type = 'REQUISITION'))
           OR (sl.txn_type IN ('DIRECT_ISSUE', 'DIRECT_ISSUE_REVERSAL')
-              AND NOT EXISTS (SELECT 1 FROM direct_issue_headers h WHERE h.id = sl.reference_id))
+              AND NOT EXISTS (SELECT 1 FROM direct_issue_headers h WHERE h.id = sl.reference_id OR h.issue_no = sl.reference_no))
           OR (sl.txn_type IN ('STOCK_ADJUSTMENT', 'STOCK_ADJUSTMENT_REVERSAL')
               AND NOT EXISTS (SELECT 1 FROM stock_adjustments h WHERE h.id = sl.reference_id))`,
   },
@@ -560,7 +561,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
     cause: 'Sheet indents arrive PENDING_APPROVAL (the mapping has no approval column) and the PO import links by number without a status check.',
     decides: 'Owner: repeat the historical approval of ordered sheet indents (as on 21-Oct)? Then an authorised correction.',
     sql: String.raw`
-      SELECT ph.po_no || ' <- ' || ih.indent_no AS doc_no,
+      SELECT ph.po_no || ' / ' || pol.item_code || ' <- ' || ih.indent_no AS doc_no,
              'Indent ' || ih.status || ', PO ' || ph.status AS detail,
              'po' AS entity, ph.id AS entity_id, NULL::numeric AS rank
         FROM po_indent_sources pis
@@ -609,7 +610,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
     cause: 'Back-entry in the sheet.',
     decides: 'Owner (informational).',
     sql: String.raw`
-      SELECT ph.po_no || ' <- ' || ih.indent_no AS doc_no,
+      SELECT ph.po_no || ' / ' || pol.item_code || ' <- ' || ih.indent_no AS doc_no,
              'PO ' || to_char(ph.po_date, 'YYYY-MM-DD') || ', indent ' || to_char(ih.indent_date, 'YYYY-MM-DD') AS detail,
              'po' AS entity, ph.id AS entity_id, (ih.indent_date - ph.po_date)::numeric AS rank
         FROM po_indent_sources pis
@@ -717,7 +718,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
     cause: 'The sheet row had no rate at first import; an existing line is never updated by the sync.',
     decides: 'Purchase / owner: enter the rate (an authorised correction when the sync already reports it, see the next check).',
     sql: String.raw`
-      SELECT ph.po_no || ' / ' || pol.item_code AS doc_no, 'PO ' || ph.status || ', qty ' || ${q('pol.po_qty')} AS detail,
+      SELECT ph.po_no || ' / ' || pol.item_code AS doc_no, 'Line ' || pol.line_no || ', PO ' || ph.status || ', qty ' || ${q('pol.po_qty')} AS detail,
              'po' AS entity, ph.id AS entity_id, NULL::numeric AS rank
         FROM purchase_order_lines pol JOIN purchase_order_headers ph ON ph.id = pol.po_id
        WHERE ph.status NOT IN ('DRAFT', 'CANCELLED') AND pol.rate = 0`,
@@ -731,7 +732,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
       SELECT doc_no, detail, entity, entity_id, rank FROM (
         SELECT DISTINCT ON (pol.id)
                ph.po_no || ' / ' || pol.item_code AS doc_no,
-               'ERP rate 0, the sheet says ' || (e.incoming_value ->> 'rate') || ' (sync error #' || e.id || ')' AS detail,
+               'Line ' || pol.line_no || ': ERP rate 0, the sheet says ' || (e.incoming_value ->> 'rate') || ' (sync error #' || e.id || ')' AS detail,
                'po' AS entity, ph.id AS entity_id, NULL::numeric AS rank
           FROM purchase_order_lines pol
           JOIN purchase_order_headers ph ON ph.id = pol.po_id
@@ -1220,9 +1221,9 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         JOIN requisition_headers rh ON rh.id = ri.requisition_id
         JOIN (SELECT requisition_issue_id, SUM(issue_qty) AS qty FROM requisition_issue_lines GROUP BY requisition_issue_id) il
              ON il.requisition_issue_id = ri.id
-        LEFT JOIN (SELECT reference_id, reference_no, SUM(outward_qty - inward_qty) AS qty FROM stock_ledger
-                    WHERE txn_type = 'REQUISITION_ISSUE' GROUP BY reference_id, reference_no) l
-             ON l.reference_id = ri.requisition_id AND l.reference_no = ri.issue_slip_no
+        LEFT JOIN (SELECT reference_no, SUM(outward_qty - inward_qty) AS qty FROM stock_ledger
+                    WHERE txn_type = 'REQUISITION_ISSUE' GROUP BY reference_no) l
+             ON l.reference_no = ri.issue_slip_no
        WHERE ri.status = 'POSTED' AND abs(il.qty - COALESCE(l.qty, 0)) > 0.0001`,
   },
   {
