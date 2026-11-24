@@ -11,7 +11,7 @@ import { useAuth } from './lib/auth';
 import { AppShell } from './layout/AppShell';
 import { SCREEN_ACCESS } from './layout/navModel';
 import { LoadingBlock, EmptyState, Button, Spinner } from './components/ui';
-import { ErrorBoundary } from './components/ErrorBoundary';
+import { RouteErrorBoundary } from './components/ErrorBoundary';
 import { ShieldAlert, Compass, Home as HomeIcon } from 'lucide-react';
 
 /* Public */
@@ -171,7 +171,8 @@ export default function App() {
         element={
           <RequireAuth>
             <Suspense fallback={<LoadingBlock height={400} />}>
-              <ErrorBoundary>
+              {/* Cleared on every route change; details for system.admin only. */}
+              <RouteErrorBoundary>
                 <Routes>
                   {/* Home is everyone's landing page: it shows only the work cards the
                       signed-in user's permissions allow, so it needs no guard of its own. */}
@@ -243,7 +244,7 @@ export default function App() {
 
                 <Route path="*" element={<NotFound />} />
               </Routes>
-            </ErrorBoundary>
+            </RouteErrorBoundary>
           </Suspense>
           </RequireAuth>
         }
