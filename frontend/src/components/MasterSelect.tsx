@@ -44,14 +44,14 @@ export function ItemSelect({
 
   const options = useMemo<Option[]>(
     () => (data ?? [])
-      .filter((it) => (!excludeIds?.has(it.id) || it.id === value) && (!indentTypeId || it.indent_type_id === indentTypeId || it.indent_type_id == null))
+      .filter((it) => !excludeIds?.has(it.id) || it.id === value)
       .map((it) => ({
         value: it.id,
         label: it.item_code,
         sublabel: it.item_description,
         meta: [it.uom_code, it.live_stock_qty != null ? `Stock: ${Number(it.live_stock_qty).toFixed(1)}` : null].filter(Boolean).join(' · ') || undefined,
       })),
-    [data, excludeIds, value, indentTypeId],
+    [data, excludeIds, value],
   );
 
   return (
@@ -66,7 +66,7 @@ export function ItemSelect({
           placeholder={placeholder}
           disabled={disabled}
           invalid={invalid}
-          emptyText={masterSearchEmptyText('item', term.trim(), error)}
+          emptyText={masterSearchEmptyText('item', term.trim(), error, indentTypeId)}
           onChange={(v) => {
             if (v === null) { onChange(null, null); return; }
             const id = Number(v);

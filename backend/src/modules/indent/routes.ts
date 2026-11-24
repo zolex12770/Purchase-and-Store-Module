@@ -444,9 +444,10 @@ async function resolveLineItems(tx: Parameters<typeof txQuery>[0], lines: Indent
     indent_type_id: number | null; indent_type_name: string | null;
   }>(
     tx,
-    `SELECT i.*, it.name AS indent_type_name
+    `SELECT i.*, it.name AS indent_type_name, mg.name AS main_group_name
        FROM items i
        LEFT JOIN lookups it ON it.id = i.indent_type_id
+       LEFT JOIN lookups mg ON mg.id = i.main_group_id
       WHERE i.id = ANY($1) AND i.deleted_at IS NULL`,
     [ids],
   );
@@ -492,11 +493,11 @@ router.post(
       const itemMap = await resolveLineItems(tx, body.lines);
 
       // Indent Type item validation (domain/indent-item-type.ts)
-      let indentType: { id: number; name: string } | null = null;
+      let indentType: { id: number; name: string; code?: string } | null = null;
       if (body.indentTypeId) {
-        const itRow = await txQueryOne<{ id: number; name: string }>(
+        const itRow = await txQueryOne<{ id: number; name: string; code: string }>(
           tx,
-          "SELECT id, name FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL",
+          "SELECT id, name, code FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL",
           [body.indentTypeId],
         );
         if (itRow) indentType = itRow;
@@ -622,11 +623,11 @@ router.put(
       const itemMap = await resolveLineItems(tx, body.lines);
 
       // Indent Type item validation with grandfathered items check
-      let indentType: { id: number; name: string } | null = null;
+      let indentType: { id: number; name: string; code?: string } | null = null;
       if (body.indentTypeId) {
-        const itRow = await txQueryOne<{ id: number; name: string }>(
+        const itRow = await txQueryOne<{ id: number; name: string; code: string }>(
           tx,
-          "SELECT id, name FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL",
+          "SELECT id, name, code FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL",
           [body.indentTypeId],
         );
         if (itRow) indentType = itRow;

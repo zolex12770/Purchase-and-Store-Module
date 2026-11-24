@@ -121,13 +121,14 @@ export interface ItemOption {
   item_type_name?: string | null;
   main_group_id?: number | null;
   main_group_name?: string | null;
+  total_count?: number;
 }
 
 /** `enabled` as for useSupplierSearch: a filter bar without an item filter, or a user without item.view, asks nothing. */
-export function useItemSearch(term: string, enabled = true, indentTypeId?: number | null) {
+export function useItemSearch(term: string, enabled = true, indentTypeId?: number | null, limit = 250, offset = 0) {
   return useQuery({
-    queryKey: ['items', 'search', term, indentTypeId],
-    queryFn: () => api.get<ItemOption[]>(`/items/search${qs({ q: term, limit: 50, indentTypeId: indentTypeId ?? undefined })}`),
+    queryKey: ['items', 'search', term, indentTypeId, limit, offset],
+    queryFn: () => api.get<ItemOption[]>(`/items/search${qs({ q: term || undefined, limit, offset, indentTypeId: indentTypeId ?? undefined })}`),
     staleTime: 60 * 1000,
     enabled,
   });
@@ -177,13 +178,19 @@ const MASTER_RIGHT: Record<MasterKind, string> = { item: 'item.view', supplier: 
  * search is said so: a 403 from /items/search read as "No item found" (C40, S1-D10:
  * a HOD-only account may raise a requisition, but its role holds no item.view).
  */
-export function masterSearchEmptyText(kind: MasterKind, term: string, error: unknown): string {
+export function masterSearchEmptyText(kind: MasterKind, term: string, error: unknown, indentTypeId?: number | null): string {
   const plural = kind === 'item' ? 'items' : 'suppliers';
   if (error instanceof ApiError && error.status === 403) {
     return `You cannot search ${plural}: your role does not include ${MASTER_RIGHT[kind]}. Ask your administrator for it.`;
   }
   if (error) return `Could not search ${plural}. ${error instanceof Error ? error.message : ''}`.trim();
+  if (kind === 'item' && indentTypeId != null && !term) {
+    return 'No items available for this Indent Type.';
+  }
   if (!term) return kind === 'item' ? 'Type the item code or name to search.' : 'Type the supplier name to search.';
+  if (kind === 'item' && indentTypeId != null) {
+    return 'No items matching your search for this Indent Type.';
+  }
   return kind === 'item' ? 'No item found. Check the item code or name.' : 'No supplier found. Check the name.';
 }
 

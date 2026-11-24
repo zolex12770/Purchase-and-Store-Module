@@ -165,14 +165,15 @@ router.get(
   requirePermission('item.view'),
   validateQuery(z.object({
     q: z.string().trim().max(120).optional(),
-    limit: z.coerce.number().int().min(1).max(100).default(20),
+    limit: z.coerce.number().int().min(1).max(5000).default(50),
+    offset: z.coerce.number().int().min(0).default(0),
     ids: csvIdArray,
     indentTypeId: z.coerce.number().int().positive().optional(),
     category: z.string().trim().optional(),
   })),
   asyncHandler(async (_req, res) => {
-    const { q, limit, ids, indentTypeId, category } = parsedQuery<{
-      q?: string; limit: number; ids?: number[]; indentTypeId?: number; category?: string;
+    const { q, limit, offset, ids, indentTypeId, category } = parsedQuery<{
+      q?: string; limit: number; offset: number; ids?: number[]; indentTypeId?: number; category?: string;
     }>(res);
 
     const params: unknown[] = [];
@@ -189,8 +190,65 @@ router.get(
         conditions.push(`(lower(i.item_code) LIKE ${p} OR lower(i.item_description) LIKE ${p} OR lower(COALESCE(i.item_specification, '')) LIKE ${p})`);
       }
       if (indentTypeId) {
+        const itRow = await queryOne<{ id: number; code: string; name: string }>(
+          `SELECT id, code, name FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL`,
+          [indentTypeId],
+        );
         params.push(indentTypeId);
-        conditions.push(`(i.indent_type_id = $${params.length} OR i.indent_type_id IS NULL)`);
+        const idParam = `$${params.length}`;
+
+        if (itRow) {
+          const code = (itRow.code || '').toUpperCase();
+          const name = (itRow.name || '').toUpperCase();
+
+          if (code.includes('RAW_MATERIAL') || code.includes('NON_CONSUMABLE') || name.includes('RAW MATERIAL') || name.includes('NON CONSUMABLE')) {
+            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'RM'))`);
+          } else if (code.includes('TRADING') || name.includes('TRADING')) {
+            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'TRADING'))`);
+          } else if (code.includes('PACKING') || name.includes('PACKING')) {
+            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND (
+              lower(COALESCE(mg.name, '')) IN ('label', 'box', 'bag', 'wooden pallet', 'cap', 'ld plain bag', 'corrugated box', 'tape', 'stretch film', 'volte box', 'jar')
+              OR lower(i.item_description) LIKE '%packing%'
+              OR lower(i.item_description) LIKE '%corrugated%'
+              OR lower(i.item_description) LIKE '%box%'
+              OR lower(i.item_description) LIKE '%bag%'
+              OR lower(i.item_description) LIKE '%pallet%'
+              OR lower(i.item_description) LIKE '%label%'
+              OR lower(i.item_description) LIKE '%tape%'
+            )))`);
+          } else if (code.includes('CHEMICAL') || name.includes('CHEMICAL')) {
+            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND (
+              lower(COALESCE(mg.name, '')) LIKE '%chemical%'
+              OR lower(COALESCE(mg.name, '')) LIKE '%oil%'
+              OR lower(i.item_description) LIKE '%chemical%'
+              OR lower(i.item_description) LIKE '%acid%'
+              OR lower(i.item_description) LIKE '%thinner%'
+              OR lower(i.item_description) LIKE '%oil%'
+              OR lower(i.item_description) LIKE '%lubricant%'
+              OR lower(i.item_description) LIKE '%grease%'
+            )))`);
+          } else if (code.includes('CAPITAL') || name.includes('CAPITAL')) {
+            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND (
+              lower(COALESCE(mg.name, '')) LIKE '%die%'
+              OR lower(COALESCE(mg.name, '')) LIKE '%machine%'
+              OR lower(COALESCE(mg.name, '')) LIKE '%it division%'
+              OR lower(i.item_description) LIKE '%machine%'
+              OR lower(i.item_description) LIKE '%equipment%'
+            )))`);
+          } else if (code.includes('SEMI_FINISHED') || code.includes('WIP') || name.includes('SEMI FINISHED')) {
+            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'WIP'))`);
+          } else if (code.includes('CONSUMABLE') || code.includes('NEW_REQUIREMENT') || code.includes('SPARES') || code.includes('OTHER') || name.includes('CONSUMABLE') || name.includes('NEW REQUIREMENT') || name.includes('STORES') || name.includes('OTHER')) {
+            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND NOT (
+              lower(COALESCE(mg.name, '')) IN ('label', 'box', 'bag', 'wooden pallet', 'cap', 'ld plain bag', 'corrugated box', 'tape', 'stretch film', 'volte box', 'jar')
+              OR lower(i.item_description) LIKE '%corrugated box%'
+              OR lower(i.item_description) LIKE '%wooden pallet%'
+            )))`);
+          } else {
+            conditions.push(`i.indent_type_id = ${idParam}`);
+          }
+        } else {
+          conditions.push(`i.indent_type_id = ${idParam}`);
+        }
       }
       if (category && category.trim()) {
         params.push(`%${category.trim().toLowerCase()}%`);
@@ -201,6 +259,8 @@ router.get(
 
     params.push(limit);
     const limitParam = `$${params.length}`;
+    params.push(offset);
+    const offsetParam = `$${params.length}`;
 
     const rows = await query(
       `SELECT i.id, i.item_code, i.item_description, i.item_specification, i.standard_rate,
@@ -209,7 +269,8 @@ router.get(
               i.department_id, i.cost_centre_id, i.min_stock, i.max_stock,
               i.indent_type_id, ind.name AS indent_type_name,
               i.item_type_id, it.name AS item_type_name,
-              i.main_group_id, mg.name AS main_group_name
+              i.main_group_id, mg.name AS main_group_name,
+              COUNT(*) OVER()::int AS total_count
          FROM items i
          LEFT JOIN lookups u   ON u.id   = i.uom_id
          LEFT JOIN lookups ind ON ind.id = i.indent_type_id
@@ -217,7 +278,8 @@ router.get(
          LEFT JOIN lookups mg  ON mg.id  = i.main_group_id
         WHERE ${conditions.join(' AND ')}
         ORDER BY i.item_code
-        LIMIT ${limitParam}`,
+        LIMIT ${limitParam}
+        OFFSET ${offsetParam}`,
       params,
     );
     sendOk(res, rows);

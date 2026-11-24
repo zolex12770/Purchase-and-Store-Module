@@ -38,6 +38,69 @@ export interface TypedItem {
   item_code: string;
   indent_type_id: number | null;
   indent_type_name: string | null;
+  inventory_category?: string | null;
+  main_group_name?: string | null;
+  item_description?: string;
+}
+
+export function isItemCompatibleWithIndentType(
+  item: TypedItem,
+  indentType: { id: number; name: string; code?: string } | null,
+): TypeMatch {
+  if (!indentType) return 'MATCH';
+  if (item.indent_type_id != null) {
+    return Number(item.indent_type_id) === Number(indentType.id) ? 'MATCH' : 'OTHER_TYPE';
+  }
+
+  // Category / Group inference when indent_type_id is null on the item
+  const code = (indentType.code || '').toUpperCase();
+  const name = (indentType.name || '').toUpperCase();
+  const cat = (item.inventory_category || '').toUpperCase();
+  const desc = (item.item_description || '').toLowerCase();
+  const mg = (item.main_group_name || '').toLowerCase();
+
+  const isPackingItem = ['label', 'box', 'bag', 'wooden pallet', 'cap', 'ld plain bag', 'corrugated box', 'tape', 'stretch film', 'volte box', 'jar'].some((p) => mg.includes(p)) ||
+    desc.includes('packing') || desc.includes('corrugated') || desc.includes('box') || desc.includes('bag') || desc.includes('pallet') || desc.includes('label') || desc.includes('tape');
+
+  const isChemicalItem = mg.includes('chemical') || mg.includes('oil') || desc.includes('chemical') || desc.includes('acid') || desc.includes('thinner') || desc.includes('oil') || desc.includes('lubricant') || desc.includes('grease');
+
+  if (code.includes('RAW_MATERIAL') || code.includes('NON_CONSUMABLE') || name.includes('RAW MATERIAL') || name.includes('NON CONSUMABLE')) {
+    if (cat === 'RM') return 'MATCH';
+    if (cat === 'TRADING' || cat === 'WIP' || cat === 'FG') return 'OTHER_TYPE';
+    return 'OTHER_TYPE';
+  }
+
+  if (code.includes('TRADING') || name.includes('TRADING')) {
+    if (cat === 'TRADING') return 'MATCH';
+    if (cat === 'RM' || cat === 'WIP') return 'OTHER_TYPE';
+    return 'OTHER_TYPE';
+  }
+
+  if (code.includes('PACKING') || name.includes('PACKING')) {
+    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
+    if (cat === 'GENERAL' && isPackingItem) return 'MATCH';
+    return 'OTHER_TYPE';
+  }
+
+  if (code.includes('CHEMICAL') || name.includes('CHEMICAL')) {
+    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
+    if (cat === 'GENERAL' && isChemicalItem) return 'MATCH';
+    return 'OTHER_TYPE';
+  }
+
+  if (code.includes('SEMI_FINISHED') || code.includes('WIP') || name.includes('SEMI FINISHED')) {
+    if (cat === 'WIP') return 'MATCH';
+    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
+    return 'OTHER_TYPE';
+  }
+
+  if (code.includes('CONSUMABLE') || code.includes('NEW_REQUIREMENT') || code.includes('SPARES') || code.includes('OTHER') || name.includes('CONSUMABLE') || name.includes('NEW REQUIREMENT') || name.includes('STORES') || name.includes('OTHER')) {
+    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
+    if (cat === 'GENERAL') return 'MATCH';
+    return 'OTHER_TYPE';
+  }
+
+  return 'UNMAPPED';
 }
 
 export interface LineTypeIssue {
@@ -63,7 +126,7 @@ export interface TypeCheckResult {
 export function checkIndentItemTypes(
   lines: readonly { itemId: number }[],
   items: ReadonlyMap<number, TypedItem>,
-  indentType: { id: number; name: string } | null,
+  indentType: { id: number; name: string; code?: string } | null,
   rule: ItemTypeRule,
   grandfathered: ReadonlySet<number> = new Set(),
 ): TypeCheckResult {
@@ -73,12 +136,12 @@ export function checkIndentItemTypes(
     if (grandfathered.has(line.itemId)) return;
     const item = items.get(line.itemId);
     if (!item) return;
-    const match = typeMatchOf(item.indent_type_id, indentType.id);
+    const match = isItemCompatibleWithIndentType(item, indentType);
     if (match === 'OTHER_TYPE') {
       out.errors.push({
         index, itemId: item.id, itemCode: item.item_code, reason: 'ITEM_TYPE_MISMATCH',
         itemTypeName: item.indent_type_name,
-        message: `${item.item_code} is a ${item.indent_type_name ?? 'different type'} item, not ${indentType.name}. ` +
+        message: `${item.item_code} is a ${item.indent_type_name ?? 'different category'} item, not ${indentType.name}. ` +
           'Choose an item of this indent\'s type, or change the indent type.',
       });
     } else if (match === 'UNMAPPED') {

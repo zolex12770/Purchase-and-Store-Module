@@ -79,25 +79,36 @@ export function ItemPickerDialog({
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
   const [selectedIndex, setSelectedIndex] = useState<number>(-1);
+  const [page, setPage] = useState(1);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
+  const PAGE_SIZE = 250;
   const debouncedSearch = useDebounced(search.trim(), 200);
 
+  // Reset page when search, category, or indentTypeId changes
+  useEffect(() => {
+    setPage(1);
+  }, [debouncedSearch, category, indentTypeId, open]);
+
   const { data: items = [], isLoading, error } = useQuery({
-    queryKey: ['items', 'picker-search', debouncedSearch, indentTypeId, category],
+    queryKey: ['items', 'picker-search', debouncedSearch, indentTypeId, category, page],
     queryFn: () =>
       api.get<ItemOption[]>(
         `/items/search${qs({
           q: debouncedSearch || undefined,
           indentTypeId: indentTypeId ?? undefined,
           category: category || undefined,
-          limit: 100,
+          limit: PAGE_SIZE,
+          offset: (page - 1) * PAGE_SIZE,
         })}`,
       ),
     enabled: open,
     staleTime: 30 * 1000,
   });
+
+  const totalCount = items[0]?.total_count ?? (items.length < PAGE_SIZE && page === 1 ? items.length : 0);
+  const totalPages = Math.max(1, Math.ceil((totalCount || items.length) / PAGE_SIZE));
 
   // Filter out excluded items if any (e.g. items already present on lines)
   const availableItems = useMemo(
@@ -184,16 +195,41 @@ export function ItemPickerDialog({
       subtitle="Search by item code, description, or specification. Use arrow keys to navigate and Enter to select."
       footer={
         <div className="row justify-between items-center w-full" style={{ width: '100%' }}>
-          <div className="row items-center" style={{ gap: 12, fontSize: 'var(--text-sm)', color: 'var(--text-muted)' }}>
+          <div className="row items-center" style={{ gap: 12, fontSize: 'var(--text-sm)', color: 'var(--text-muted)', minWidth: 0, flex: 1 }}>
             {activeItem ? (
-              <span>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 Selected: <strong style={{ color: 'var(--text-normal)' }}>{activeItem.item_code}</strong> — {activeItem.item_description} ({activeItem.uom_code || '—'})
               </span>
             ) : (
               <span>No item selected</span>
             )}
           </div>
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row items-center" style={{ gap: 8 }}>
+            {totalPages > 1 && (
+              <div className="row items-center" style={{ gap: 6, marginRight: 8 }}>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={page <= 1 || isLoading}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  Previous
+                </Button>
+                <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', minWidth: 70, textAlign: 'center' }}>
+                  Page {page} of {totalPages}
+                </span>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={page >= totalPages || isLoading}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                >
+                  Next
+                </Button>
+              </div>
+            )}
             <Button variant="secondary" onClick={onClose}>
               Cancel
             </Button>
@@ -272,7 +308,11 @@ export function ItemPickerDialog({
           </div>
 
           <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-            {isLoading ? 'Searching…' : `${availableItems.length} found`}
+            {isLoading
+              ? 'Searching…'
+              : totalCount > 0
+              ? `Showing ${(page - 1) * PAGE_SIZE + 1}–${Math.min(page * PAGE_SIZE, totalCount)} of ${totalCount} items`
+              : `${availableItems.length} found`}
           </div>
         </div>
 
@@ -297,9 +337,17 @@ export function ItemPickerDialog({
           ) : availableItems.length === 0 ? (
             <div style={{ padding: 48, textAlign: 'center', color: 'var(--text-muted)' }}>
               <Package size={32} style={{ margin: '0 auto 8px', opacity: 0.5 }} />
-              <div style={{ fontWeight: 600 }}>No matching items found</div>
+              <div style={{ fontWeight: 600 }}>
+                {indentTypeId != null && !search && !category
+                  ? 'No items available for this Indent Type.'
+                  : 'No matching items found'}
+              </div>
               <div style={{ fontSize: 'var(--text-sm)', marginTop: 4 }}>
-                {search || category ? 'Try adjusting your search terms or filters.' : 'Item Master contains no items matching the current criteria.'}
+                {search || category
+                  ? 'Try adjusting your search terms or filters.'
+                  : indentTypeId != null
+                  ? 'No items in the Item Master are mapped to this Indent Type.'
+                  : 'Item Master contains no items matching the current criteria.'}
               </div>
             </div>
           ) : (

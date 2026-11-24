@@ -982,13 +982,13 @@ export function SearchSelect({
   // With a server search the rows handed in ARE the matches; filtering them
   // again here would hide a hit the server found on a field this box cannot see.
   const filtered = onSearch
-    ? options.slice(0, 60)
+    ? options.slice(0, 300)
     : term.trim()
       ? options.filter((o) => {
           const t = term.toLowerCase();
           return o.label.toLowerCase().includes(t) || (o.sublabel ?? '').toLowerCase().includes(t);
-        }).slice(0, 60)
-      : options.slice(0, 60);
+        }).slice(0, 300)
+      : options.slice(0, 300);
 
   // Kept in a ref so the effect below depends on the typed term alone — a
   // caller passing a fresh inline function must not re-trigger the search.
