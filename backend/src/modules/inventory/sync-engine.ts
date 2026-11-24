@@ -32,7 +32,7 @@
  * `dryRun` performs the whole run and rolls it back, returning the report.
  */
 import crypto from 'node:crypto';
-import { withTransaction, txQuery, query, type Queryable } from '../../db/index.js';
+import { withTransaction, txQuery, query, queryOne, type Queryable } from '../../db/index.js';
 import { requireGoogleKeyFile, keyFileReadFailure } from '../../config/google.js';
 import { logger } from '../../core/logger.js';
 import { INVENTORY_CATEGORIES, type InventoryCategory } from '../../domain/inventory.js';
@@ -127,6 +127,8 @@ export interface SyncOptions {
   trigger?: 'MANUAL' | 'SCHEDULED';
   /** Replaces the Google read — tests supply sheet contents directly. */
   reader?: (cfg: CategorySheetConfig) => Promise<CategoryRead>;
+  /** Force sync even if Live Sync is switched OFF (for one-off maintenance). */
+  force?: boolean;
 }
 
 /* ── Google read ────────────────────────────────────────────────────────────── */
@@ -940,6 +942,18 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
   const cfg = INVENTORY_SHEETS[category];
   const result = emptyResult(cfg, opts.runId ?? newRunId(), !!opts.dryRun);
   const started = Date.now();
+
+  const enabledRow = await queryOne<{ value: unknown }>(
+    "SELECT value FROM app_settings WHERE key = 'google_sync.enabled'",
+  ).catch(() => null);
+  const isEnabled = enabledRow?.value === true || enabledRow?.value === 'true';
+  if (!isEnabled && !opts.force) {
+    result.status = 'FAILED';
+    result.errorMessage = 'Google Sheets Live Sync is switched OFF. Inventory sync is disabled.';
+    result.durationMs = Date.now() - started;
+    logger.info(`Inventory sync ${result.runId} ${category}: Live Sync is switched OFF, skipping.`);
+    return result;
+  }
 
   let read: CategoryRead;
   try {

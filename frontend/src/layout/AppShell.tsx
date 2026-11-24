@@ -30,6 +30,7 @@ import {
 } from '../components/ui';
 import { initials } from '../lib/format';
 import { DataStatusBadge } from '../components/health/DataStatusBadge';
+import { LiveSyncHeaderControl } from '../components/sync/LiveSyncHeaderControl';
 import { NAV, findActive, isGroup, navAllowed, type NavGroup, type NavItem } from './navModel';
 
 export { PageHeader } from './PageHeader';
@@ -337,6 +338,7 @@ function TopBar({ section, onSignOut }: { section: string | null; onSignOut: () 
       {section && <span className="topbar-section">{section}</span>}
       <GlobalSearch compact={compact} expanded={searching} onExpandedChange={setSearching} />
       <div className="spacer" />
+      <LiveSyncHeaderControl />
       <DataStatusBadge />
       <NotificationBell />
       <div className="divider-v topbar-divider" style={{ height: 24, alignSelf: 'center' }} />

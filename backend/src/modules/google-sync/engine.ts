@@ -35,6 +35,8 @@ export interface SyncOptions {
   reader?: (sheetName: string) => Promise<string[][]>;
   /** Force GRN mode ('INGEST' | 'RECONCILE') overriding the app_settings default. */
   grnMode?: 'INGEST' | 'RECONCILE';
+  /** Allow sync to execute even when google_sync.enabled is switched OFF (for one-off maintenance/cutover imports). */
+  allowWhenDisabled?: boolean;
 }
 
 export interface SheetOutcome {
@@ -2276,6 +2278,11 @@ export async function runSync(options: SyncOptions): Promise<SyncResult> {
   // this server (409), and so are missing credentials (503 SYNC_NOT_CONFIGURED, S6-D1).
   if (running) {
     throw ConflictError('A synchronisation is already in progress. Please wait for it to finish.');
+  }
+
+  const enabled = await isSyncEnabled();
+  if (!enabled && !options.allowWhenDisabled && !options.reader) {
+    throw ConflictError('Google Sheets Live Sync is currently switched OFF. Enable Live Sync before initiating synchronization.');
   }
 
   const cfg = syncConfig();

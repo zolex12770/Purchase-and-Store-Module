@@ -12,7 +12,7 @@ import {
   listQuerySchema, offsetOf, idParam,
 } from '../../core/http.js';
 import { NotFoundError } from '../../core/errors.js';
-import { requirePermission, hasPermission } from '../../auth/middleware.js';
+import { requirePermission, hasPermission, requireAuth } from '../../auth/middleware.js';
 import { actorFrom, audit } from '../../core/audit.js';
 import {
   isSyncEnabled, setSyncEnabled, syncConfig, runSync, isSyncRunning,
@@ -32,7 +32,7 @@ const maySeeSheetId = (req: Request): boolean =>
 
 router.get(
   '/status',
-  requirePermission('sync.view'),
+  requireAuth,
   asyncHandler(async (req, res) => {
     const cfg = syncConfig();
     const enabled = await isSyncEnabled();
