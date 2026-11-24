@@ -131,6 +131,9 @@ export function ItemHistoryModal({
       `/items/${itemId}/history${qs({ context, limit, hideAlignment: showAlignment ? 'false' : 'true' })}`,
     ),
     enabled: itemId !== null,
+    // Changing the range or the alignment switch keeps the same item's history on screen
+    // while the new one loads; another item never shows the previous item's rows.
+    placeholderData: (prev, prevQuery) => (prevQuery?.queryKey[1] === itemId && prevQuery?.queryKey[2] === context ? prev : undefined),
   });
 
   const d = detail.data;
