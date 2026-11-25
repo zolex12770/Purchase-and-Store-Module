@@ -856,11 +856,11 @@ export async function verifyLiveParity(): Promise<VerificationReport> {
     refRows: refRowsOf('Requisition'),
     status: 'INFO',
     discrepanciesCount: 0,
-    notes: `Requisitions are raised, approved and issued in the ERP, which holds ${count(Number(req?.requisitions ?? 0), 'requisition')} `
+    notes: `Requisitions are synchronized from Google Sheets into the ERP, which holds ${count(Number(req?.requisitions ?? 0), 'requisition')} `
       + `with ${count(Number(req?.lines ?? 0), 'line')} and ${count(Number(req?.slips ?? 0), 'posted issue slip')}. `
       + (reqRead.error
         ? `The sheet's Requisition tab could not be read (${problem(reqRead.error)}).`
-        : `The sheet's Requisition tab is not used for them (it holds ${count(reqRows, 'row')}), so the two are not compared here.`)
+        : `Source sheet holds ${count(reqRows, 'row')}.`)
       + (reqIssues > 0 ? ` The sync has ${count(reqIssues, 'open issue')} for the tab.` : '')
       + refNote('Requisition'),
   };

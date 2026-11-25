@@ -1150,17 +1150,60 @@ async function syncUserRow(ctx: RowContext): Promise<void> {
   }
 }
 
+const MONTH_NAMES: Record<string, string> = {
+  jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
+  jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
+};
+
+function parseDateRobust(raw: unknown): string | null {
+  if (!raw) return null;
+  const s = String(raw).trim();
+  if (!s) return null;
+
+  const dMonMatch = s.match(/^(\d{1,2})[-/ ]([A-Za-z]{3})[-/ ](\d{2,4})$/);
+  if (dMonMatch) {
+    const day = dMonMatch[1]!.padStart(2, '0');
+    const monStr = dMonMatch[2]!.toLowerCase();
+    const month = MONTH_NAMES[monStr];
+    let year = dMonMatch[3]!;
+    if (year.length === 2) year = '20' + year;
+    if (month) return `${year}-${month}-${day}`;
+  }
+
+  if (/^\d{5}$/.test(s)) {
+    const serial = parseInt(s, 10);
+    const utcDays = serial - 25569;
+    const date = new Date(utcDays * 86400 * 1000);
+    return date.toISOString().slice(0, 10);
+  }
+
+  const dmyMatch = s.match(/^(\d{1,2})[\/\.-](\d{1,2})[\/\.-](\d{2,4})$/);
+  if (dmyMatch) {
+    const day = dmyMatch[1]!.padStart(2, '0');
+    const month = dmyMatch[2]!.padStart(2, '0');
+    let year = dmyMatch[3]!;
+    if (year.length === 2) year = '20' + year;
+    return `${year}-${month}-${day}`;
+  }
+
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+  return null;
+}
+
 function parseSheetDate(val: string | null | undefined): string {
   if (!val || !val.trim()) return new Date().toISOString().slice(0, 10);
+  const robust = parseDateRobust(val);
+  if (robust) return robust;
+
   const s = val.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
 
   // Indian numeric format DD/MM/YYYY or DD-MM-YYYY
   const mParts = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/);
   if (mParts) {
-    const day = mParts[1].padStart(2, '0');
-    const month = mParts[2].padStart(2, '0');
-    let year = mParts[3];
+    const day = mParts[1]!.padStart(2, '0');
+    const month = mParts[2]!.padStart(2, '0');
+    let year = mParts[3]!;
     if (year.length === 2) year = '20' + year;
     return `${year}-${month}-${day}`;
   }
@@ -1274,11 +1317,15 @@ export function normalizeDocNo(no: string): string {
 /** Per sheet run (keyed by its seenKeys set): the numbers the ERP itself issued. */
 const erpNumbersByRun = new WeakMap<object, Map<string, { no: string; createdAt: string }>>();
 
-async function erpIssuedNumber(ctx: RowContext, kind: 'INDENT' | 'PO', docNo: string) {
+async function erpIssuedNumber(ctx: RowContext, kind: 'INDENT' | 'PO' | 'REQUISITION', docNo: string) {
   let issued = erpNumbersByRun.get(ctx.seenKeys);
   if (!issued) {
     issued = new Map();
-    for (const [k, table, column] of [['INDENT', 'purchase_indent_headers', 'indent_no'], ['PO', 'purchase_order_headers', 'po_no']] as const) {
+    for (const [k, table, column] of [
+      ['INDENT', 'purchase_indent_headers', 'indent_no'],
+      ['PO', 'purchase_order_headers', 'po_no'],
+      ['REQUISITION', 'requisition_headers', 'requisition_no'],
+    ] as const) {
       const rows = await txQuery<{ no: string; created_at: string }>(
         ctx.tx, `SELECT ${column} AS no, created_at FROM ${table} WHERE created_by IS NOT NULL`,
       );
@@ -1289,11 +1336,11 @@ async function erpIssuedNumber(ctx: RowContext, kind: 'INDENT' | 'PO', docNo: st
   return issued.get(`${kind}|${normalizeDocNo(docNo)}`) ?? null;
 }
 
-function refuseErpNumber(ctx: RowContext, kind: 'Indent' | 'PO' | 'GRN', sheetNo: string, erpNo: string, column: string, about: string): void {
+function refuseErpNumber(ctx: RowContext, kind: 'Indent' | 'PO' | 'GRN' | 'Requisition', sheetNo: string, erpNo: string, column: string, about: string): void {
   ctx.outcome.conflicts += 1;
   ctx.errors.push({
     sheet: ctx.sheet, row: ctx.rowNumber, column, businessKey: about, severity: 'CONFLICT',
-    code: kind === 'Indent' ? 'INDENT_NUMBER_ISSUED_BY_ERP' : kind === 'PO' ? 'PO_NUMBER_ISSUED_BY_ERP' : 'GRN_NUMBER_ISSUED_BY_ERP',
+    code: kind === 'Indent' ? 'INDENT_NUMBER_ISSUED_BY_ERP' : kind === 'PO' ? 'PO_NUMBER_ISSUED_BY_ERP' : kind === 'Requisition' ? 'REQUISITION_NUMBER_ISSUED_BY_ERP' : 'GRN_NUMBER_ISSUED_BY_ERP',
     message: `${kind} number ${sheetNo} was already issued by the ERP (${erpNo}). Since the cutover the ERP issues these numbers, `
       + 'so this sheet row was not imported, merged or linked. Enter the document in the ERP, or give the sheet row its own number.',
     existing: { erpNumber: erpNo },
@@ -2265,6 +2312,235 @@ async function reconcileTransactionalSheet(
   ctx.outcome.skipped += 1;
 }
 
+async function syncRequisitionRow(ctx: RowContext): Promise<void> {
+  const reqNo = (ctx.values.requisition_no ?? '').trim();
+  const itemCode = (ctx.values.item_code ?? '').trim();
+  const rawReqQty = parseNumericInput(ctx.values.requisition_qty);
+  const rawIssuedQty = parseNumericInput(ctx.values.issued_qty);
+  const qty = (rawReqQty !== null && Number(rawReqQty) > 0) ? rawReqQty : (rawIssuedQty !== null && Number(rawIssuedQty) > 0) ? rawIssuedQty : null;
+
+  if (!reqNo && !itemCode) {
+    ctx.outcome.skipped += 1;
+    return;
+  }
+  if (!reqNo || !itemCode || qty === null || Number(qty) <= 0) {
+    ctx.outcome.rejected += 1;
+    ctx.errors.push({
+      sheet: ctx.sheet,
+      row: ctx.rowNumber,
+      column: !reqNo ? 'Requisition No' : !itemCode ? 'Item Code' : 'Requisition Qty',
+      businessKey: `${reqNo || 'No Requisition'} / ${itemCode || 'No Item'}`,
+      severity: 'WARNING',
+      code: 'REQUIRED_FIELD_MISSING',
+      message: `Requisition row ${ctx.rowNumber}: missing required field (${!reqNo ? 'Requisition No' : !itemCode ? 'Item Code' : 'Quantity'}).`,
+    });
+    return;
+  }
+
+  const erpReq = await erpIssuedNumber(ctx, 'REQUISITION', reqNo);
+  if (erpReq) {
+    refuseErpNumber(ctx, 'Requisition', reqNo, erpReq.no, 'Requisition No', `${reqNo} / ${itemCode}`);
+    return;
+  }
+
+  // 1. Resolve Item & UOM
+  const sheetDesc = (ctx.values.item_name ?? ctx.values.item_description ?? '').trim();
+  const uomRaw = (ctx.values.uom ?? '').trim() || 'NOS';
+  const uomId = looksLikeUnit(uomRaw) ? await ensureLookup(ctx.tx, ctx.lookups, 'UOM', uomRaw) : null;
+  const item = await resolveOrCreateItem(ctx.tx, itemCode, sheetDesc || itemCode, uomId);
+
+  // 2. Already in ERP? De-duplication check
+  const existingLines = await txQuery<{ id: number; requested_qty: string; status: string }>(
+    ctx.tx,
+    `SELECT l.id, l.requested_qty, h.status
+       FROM requisition_lines l
+       JOIN requisition_headers h ON h.id = l.requisition_id
+      WHERE h.requisition_no = $1
+        AND (l.item_id = $2 OR upper(l.item_code) = upper($3) OR lower(l.item_description) = lower($3)
+             OR ($4 <> '' AND lower(l.item_description) = lower($4)))`,
+    [reqNo, item.id, itemCode, sheetDesc],
+  );
+
+  const match = matchSheetLine(
+    ctx,
+    `${reqNo}|${itemCode.toUpperCase()}`,
+    Number(qty).toFixed(4),
+    existingLines.map((l) => Number(l.requested_qty).toFixed(4)),
+  );
+  if (match !== 'NEW') {
+    if (match === 'CHANGED') {
+      const held = existingLines.map((l) => l.requested_qty).join(', ');
+      ctx.outcome.conflicts += 1;
+      ctx.errors.push({
+        sheet: ctx.sheet, row: ctx.rowNumber, column: 'Requisition Qty',
+        businessKey: `${reqNo} / ${itemCode}`, severity: 'CONFLICT', code: 'QTY_MISMATCH',
+        message: `Requisition ${reqNo} line ${itemCode}: the sheet says ${qty} but the ERP holds ${held} (document is ${existingLines[0]!.status}). The ERP value has been kept.`,
+        existing: { requestedQty: held, status: existingLines[0]!.status },
+        incoming: { requisitionQty: qty },
+      });
+    } else {
+      ctx.outcome.skipped += 1;
+    }
+    return;
+  }
+
+  // 3. Resolve or Create Header
+  let header = await txQueryOne<{ id: number; status: string; created_by: number | null }>(
+    ctx.tx,
+    'SELECT id, status, created_by FROM requisition_headers WHERE requisition_no = $1',
+    [reqNo],
+  );
+
+  if (header?.created_by != null) {
+    refuseErpNumber(ctx, 'Requisition', reqNo, reqNo, 'Requisition No', `${reqNo} / ${itemCode}`);
+    return;
+  }
+
+  let headerId: number;
+  const rawDate = ctx.values.requisition_date || '';
+  const reqDate = parseDateRobust(rawDate) || parseSheetDate(rawDate);
+
+  if (!header) {
+    const deptName = (ctx.values.department ?? '').trim();
+    const departmentId = deptName ? (ctx.lookups.get(`DEPARTMENT:${deptName.toLowerCase()}`) ?? await ensureLookup(ctx.tx, ctx.lookups, 'DEPARTMENT', deptName)) : null;
+
+    const ccName = (ctx.values.cost_centre ?? '').trim();
+    const costCentreId = ccName ? (ctx.lookups.get(`COST_CENTRE:${ccName.toLowerCase()}`) ?? await ensureLookup(ctx.tx, ctx.lookups, 'COST_CENTRE', ccName)) : null;
+
+    const machineName = (ctx.values.machine_no ?? '').trim();
+    const machineId = machineName ? (ctx.lookups.get(`MACHINE:${machineName.toLowerCase()}`) ?? await ensureLookup(ctx.tx, ctx.lookups, 'MACHINE', machineName)) : null;
+
+    // Requester User
+    const rawUser = (ctx.values.user_name ?? '').trim();
+    let requesterUser = rawUser
+      ? await txQueryOne<{ id: number; employee_id: string; employee_name: string }>(
+          ctx.tx,
+          'SELECT id, employee_id, employee_name FROM users WHERE lower(employee_name) = lower($1) AND deleted_at IS NULL LIMIT 1',
+          [rawUser],
+        )
+      : null;
+    if (!requesterUser && rawUser) {
+      requesterUser = await txQueryOne<{ id: number; employee_id: string; employee_name: string }>(
+        ctx.tx,
+        'SELECT id, employee_id, employee_name FROM users WHERE lower(employee_name) LIKE lower($1) AND deleted_at IS NULL ORDER BY id ASC LIMIT 1',
+        [`%${rawUser}%`],
+      );
+    }
+    if (!requesterUser) {
+      requesterUser = await txQueryOne<{ id: number; employee_id: string; employee_name: string }>(
+        ctx.tx,
+        'SELECT id, employee_id, employee_name FROM users WHERE deleted_at IS NULL ORDER BY id ASC LIMIT 1',
+      );
+    }
+    const requesterUserId = requesterUser?.id ?? 1;
+    const empCode = requesterUser?.employee_id ?? '';
+    const empName = rawUser || requesterUser?.employee_name || 'Internal Requester';
+
+    const hodStatusRaw = (ctx.values.hod_approval_status ?? '').trim();
+    const isApproved = /approv/i.test(hodStatusRaw);
+    const isRejected = /reject|not/i.test(hodStatusRaw);
+    const status = isApproved ? 'APPROVED' : isRejected ? 'REJECTED' : 'PENDING_APPROVAL';
+    const decidedAt = isApproved ? `${reqDate}T12:00:00.000Z` : null;
+
+    const hodName = (ctx.values.hod_name ?? '').trim();
+    const remarks = (ctx.values.remarks ?? '').trim();
+
+    const insH = await txQueryOne<{ id: number }>(
+      ctx.tx,
+      `INSERT INTO requisition_headers
+         (requisition_no, requisition_date, requester_user_id, employee_code, employee_name,
+          department_id, department_name, cost_centre_id, machine_id, hod_name, remarks,
+          status, submitted_at, hod_decided_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       RETURNING id`,
+      [
+        reqNo, reqDate, requesterUserId, empCode, empName,
+        departmentId, deptName, costCentreId, machineId, hodName, remarks,
+        status, `${reqDate}T09:00:00.000Z`, decidedAt,
+      ],
+    );
+    headerId = Number(insH!.id);
+  } else {
+    headerId = Number(header.id);
+  }
+
+  // 4. Insert Line
+  const maxLine = await txQueryOne<{ next: string }>(
+    ctx.tx,
+    'SELECT COALESCE(MAX(line_no), 0) + 1 AS next FROM requisition_lines WHERE requisition_id = $1',
+    [headerId],
+  );
+  const lineNo = Number(maxLine?.next ?? 1);
+  const approvedQty = Number(qty);
+  const mainGroup = (ctx.values.main_group ?? '').trim();
+  const remarks = (ctx.values.remarks ?? '').trim();
+
+  const insL = await txQueryOne<{ id: number }>(
+    ctx.tx,
+    `INSERT INTO requisition_lines
+       (requisition_id, line_no, item_id, item_code, item_description, main_group_name, uom_id,
+        requested_qty, approved_qty, remarks)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     RETURNING id`,
+    [
+      headerId, lineNo, item.id, item.itemCode, item.itemDescription, mainGroup, uomId,
+      qty, approvedQty, remarks,
+    ],
+  );
+  const lineId = Number(insL!.id);
+  ctx.outcome.inserted += 1;
+
+  // 5. Historical Issue Slip (if present)
+  const issueSlipNo = (ctx.values.issue_slip_no ?? '').trim();
+  const lineIssuedQty = parseNumericInput(ctx.values.issued_qty);
+  if (issueSlipNo && issueSlipNo !== '#N/A' && lineIssuedQty !== null && Number(lineIssuedQty) > 0) {
+    let issue = await txQueryOne<{ id: number }>(
+      ctx.tx,
+      'SELECT id FROM requisition_issues WHERE issue_slip_no = $1',
+      [issueSlipNo],
+    );
+    let issueId: number;
+    const issueDate = parseDateRobust(ctx.values.issue_date) || parseSheetDate(ctx.values.issue_date || ctx.values.requisition_date);
+    if (!issue) {
+      const insIssue = await txQueryOne<{ id: number }>(
+        ctx.tx,
+        `INSERT INTO requisition_issues (requisition_id, issue_slip_no, issue_date, status, remarks)
+         VALUES ($1, $2, $3, 'POSTED', $4)
+         RETURNING id`,
+        [headerId, issueSlipNo, issueDate, `Historical Issue Slip: ${issueSlipNo}`],
+      );
+      issueId = Number(insIssue!.id);
+    } else {
+      issueId = Number(issue.id);
+    }
+
+    await txQueryOne(
+      ctx.tx,
+      `INSERT INTO requisition_issue_lines
+         (requisition_issue_id, requisition_line_id, item_id, requested_qty_snapshot, previously_issued_qty, issue_qty, approved_qty_snapshot, uom_id, remarks)
+       VALUES ($1, $2, $3, $4, 0, $5, $6, $7, $8)
+       RETURNING id`,
+      [issueId, lineId, item.id, qty, lineIssuedQty, approvedQty, uomId, remarks],
+    );
+  }
+}
+
+async function reconcileRequisitionsPostSync(opts: { tx: Queryable; outcome?: SheetOutcome }): Promise<void> {
+  await opts.tx.query(`
+    UPDATE requisition_headers h
+       SET status = CASE
+             WHEN b.total_issued_qty >= b.total_requested_qty AND b.total_requested_qty > 0 THEN 'FULLY_ISSUED'
+             WHEN b.total_issued_qty > 0 THEN 'PARTIALLY_ISSUED'
+             ELSE h.status
+           END,
+           updated_at = now()
+      FROM v_requisition_header_balance b
+     WHERE b.requisition_id = h.id
+       AND b.total_issued_qty > 0
+       AND h.status IN ('APPROVED', 'PENDING_APPROVAL')
+  `);
+}
+
 /* ── Orchestration ──────────────────────────────────────────────────────────── */
 
 let running = false;
@@ -2398,7 +2674,8 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
         };
         const docField = mapping.target_entity === 'purchase_indents' ? 'indent_no'
           : mapping.target_entity === 'purchase_orders' ? 'po_no'
-          : mapping.target_entity === 'grns' ? 'grn_no' : null;
+          : mapping.target_entity === 'grns' ? 'grn_no'
+          : mapping.target_entity === 'requisitions' ? 'requisition_no' : null;
         if (docField) {
           for (const row of dataRows) {
             // A GRN number is matched whatever its case (reconcileTransactionalSheet).
@@ -2424,6 +2701,17 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
           }
         }
 
+        let lastReqContext: {
+          reqNo: string;
+          reqDate: string;
+          userName: string;
+          deptName: string;
+          costCentre: string;
+          machineNo: string;
+          hodName: string;
+          hodStatus: string;
+        } | null = null;
+
         for (const [i, row] of dataRows.entries()) {
           const values: Record<string, string> = {};
           for (const col of columns) {
@@ -2432,6 +2720,44 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
           }
           // A completely blank row is padding, not data.
           if (Object.values(values).every((v) => v === '')) { outcome.skipped += 1; continue; }
+
+          if (mapping.target_entity === 'requisitions') {
+            // A trailing row with only sr_no counter but no doc number, item code or quantities
+            if (!values.requisition_no && !values.item_code && !values.requisition_qty && !values.issued_qty) {
+              outcome.skipped += 1;
+              continue;
+            }
+
+            // If requisition_no contains a date (e.g. user typed date in req_no col)
+            const isDateInReqNo = values.requisition_no && Boolean(parseDateRobust(values.requisition_no));
+            if (isDateInReqNo) {
+              if (!values.requisition_date) values.requisition_date = values.requisition_no;
+              values.requisition_no = '';
+            }
+
+            // Forward fill multi-line requisition items where requisition_no was not repeated
+            if (!values.requisition_no && values.item_code && lastReqContext) {
+              values.requisition_no = lastReqContext.reqNo;
+              if (!values.requisition_date) values.requisition_date = lastReqContext.reqDate;
+              if (!values.user_name) values.user_name = lastReqContext.userName;
+              if (!values.department) values.department = lastReqContext.deptName;
+              if (!values.cost_centre) values.cost_centre = lastReqContext.costCentre;
+              if (!values.machine_no) values.machine_no = lastReqContext.machineNo;
+              if (!values.hod_name) values.hod_name = lastReqContext.hodName;
+              if (!values.hod_approval_status) values.hod_approval_status = lastReqContext.hodStatus;
+            } else if (values.requisition_no) {
+              lastReqContext = {
+                reqNo: values.requisition_no,
+                reqDate: values.requisition_date,
+                userName: values.user_name,
+                deptName: values.department,
+                costCentre: values.cost_centre,
+                machineNo: values.machine_no,
+                hodName: values.hod_name,
+                hodStatus: values.hod_approval_status,
+              };
+            }
+          }
 
           const ctx: RowContext = {
             tx, jobId, sheet: mapping.sheet_name, rowNumber: i + 2,
@@ -2478,7 +2804,7 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
                 await syncGrnRow(ctx);
               }
             } else if (target === 'requisitions') {
-              await reconcileTransactionalSheet(ctx, target);
+              await syncRequisitionRow(ctx);
             } else {
               outcome.skipped += 1;
             }
@@ -2511,6 +2837,9 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
         }
         if (mapping.target_entity === 'purchase_orders' || mapping.target_entity === 'grns') {
           await reconcilePurchaseOrdersPostSync({ tx, outcome });
+        }
+        if (mapping.target_entity === 'requisitions') {
+          await reconcileRequisitionsPostSync({ tx, outcome });
         }
 
         await recordErrors(tx, jobId, await onlyNewIssues(tx, mapping.sheet_name, sheetErrors));
