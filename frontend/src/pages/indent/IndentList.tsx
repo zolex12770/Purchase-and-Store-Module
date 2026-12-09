@@ -7,24 +7,31 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Download, CheckCircle2, XCircle, RotateCcw, Printer, ExternalLink } from 'lucide-react';
+import { Plus, Download, CheckCircle2, XCircle, RotateCcw, Printer, ExternalLink, ListChecks } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
-import { useDownload } from '../../lib/useDownload';
+import { useDownload, listExportPath } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
-import { useFilters } from '../../lib/useFilters';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
+import { canPermanentlyDelete } from '../../lib/permanentDelete';
+import { useFilters, filterIdentity } from '../../lib/useFilters';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge, ConfirmDialog } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
+import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { IndentSubRow } from '../../components/DocumentSubRows';
 import { StatTile, LineScopeNote } from '../../components/KpiCard';
 import { qty, formatDate, count, text, money } from '../../lib/format';
+import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+import { useFinancialYears, fyLabel } from '../../lib/financialYear';
 
 interface IndentRow {
   id: number;
   indent_no: string;
+  /** p8: the indent's financial year ('2026-27'): numbers restart every 1 April. */
+  financial_year?: string | null;
   indent_date: string;
   status: string;
   indent_type_name: string | null;
@@ -32,6 +39,8 @@ interface IndentRow {
   cost_centre_name: string | null;
   suggested_supplier_name: string | null;
   requested_by_name: string | null;
+  /** p3-flow: Requested By (requester_name), else who raised it. */
+  requester_display?: string | null;
   approved_by_name: string | null;
   rejection_reason: string | null;
   line_count: number;
@@ -42,7 +51,18 @@ interface IndentRow {
   eligible_line_count: number;
   age_days: number;
   remarks: string;
+  uom_totals?: UomTotalRow[];
 }
+
+/** The indent's HOD line-approval roll-up (backend v_indent_header_balance.approval_state). */
+const APPROVAL_OPTIONS = [
+  { value: 'PENDING_HOD', label: 'Pending HOD approval' },
+  { value: 'PARTIALLY_PENDING', label: 'Partly approved' },
+  { value: 'APPROVED', label: 'Approved' },
+  { value: 'REJECTED', label: 'Rejected' },
+  { value: 'DRAFT', label: 'Draft' },
+  { value: 'CANCELLED', label: 'Cancelled' },
+];
 
 const STATUS_TABS = [
   { key: '', label: 'All' },
@@ -57,14 +77,18 @@ const STATUS_TABS = [
 export default function IndentList() {
   const navigate = useNavigate();
   const { can } = useAuth();
+  // p7-del: Admin / Super Admin see the permanent delete (lib/permanentDelete.ts).
+  const isAdmin = canPermanentlyDelete(can);
   const toast = useToast();
   const download = useDownload();
   const qc = useQueryClient();
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
+  const financialYears = useFinancialYears('indent');
 
   const [action, setAction] = useState<{ row: IndentRow; kind: 'approve' | 'reject' | 'unapprove' } | null>(null);
   const [reason, setReason] = useState('');
   const [quickViewId, setQuickViewId] = useState<number | null>(null);
+  const [softCopy, setSoftCopy] = useState<{ id: number; docNo: string } | null>(null);
 
   const activeStatus = (filters.status as string[] | undefined)?.[0] ?? '';
 
@@ -74,9 +98,13 @@ export default function IndentList() {
     status: filters.status, dateFrom: filters.dateFrom, dateTo: filters.dateTo,
     indentTypeId: filters.indentTypeId, departmentId: filters.departmentId,
     costCentreId: filters.costCentreId, supplierId: filters.supplierId,
-    itemId: filters.itemId, userId: filters.userId, hodId: filters.hodId,
+    itemId: filters.itemId, uomId: filters.uomId, userId: filters.userId, requesterUserId: filters.requesterUserId, hodId: filters.hodId,
     // KPI card scopes: Total Indents (every one but cancelled), Approved Qty Awaiting PO.
     excludeCancelled: filters.excludeCancelled, eligibleOnly: filters.eligibleOnly,
+    // Owner, 2-Dec (common filters): indent number, HOD approval status.
+    docNo: filters.docNo, approvalStatus: filters.approvalStatus,
+    // p8: financial year(s).
+    fy: filters.fy,
   });
 
   const list = useQuery({
@@ -90,6 +118,7 @@ export default function IndentList() {
         totalOrderedQty: number;
         totalPendingQty: number;
         totalEstimatedValue: number;
+        byUom?: UomTotalRow[];
         /** The item filter narrowed the tiles to that item's lines. */
         lineScoped?: boolean;
       };
@@ -124,6 +153,10 @@ export default function IndentList() {
       ),
     },
     {
+      key: 'fy', header: 'FY', sortKey: 'financialYear', width: '88px',
+      render: (r) => <span className="cell-muted">{text(fyLabel(r.financial_year))}</span>,
+    },
+    {
       key: 'date', header: 'Date', sortKey: 'indentDate', width: '110px',
       render: (r) => (
         <div>
@@ -135,9 +168,9 @@ export default function IndentList() {
     { key: 'type', header: 'Indent Type', render: (r) => text(r.indent_type_name) },
     { key: 'dept', header: 'Department', render: (r) => text(r.department_name) },
     { key: 'cc', header: 'Cost Centre', optional: true, render: (r) => text(r.cost_centre_name) },
-    { key: 'requester', header: 'Requested By', render: (r) => text(r.requested_by_name) },
+    { key: 'requester', header: 'Requested By', render: (r) => text(r.requester_display ?? r.requested_by_name) },
     { key: 'lines', header: 'Lines', align: 'right', render: (r) => <span className="num">{count(r.line_count)}</span> },
-    { key: 'qty', header: 'Indent Qty', align: 'right', render: (r) => <span className="num">{qty(r.total_indent_qty)}</span> },
+    { key: 'qty', header: 'Indent Qty', align: 'right', render: (r) => <span className="num" title={formatUomTooltip(r.uom_totals, 'indentQty')}>{r.uom_totals?.length ? formatUomTotals(r.uom_totals, 'indentQty') : qty(r.total_indent_qty)}</span> },
     {
       key: 'ordered', header: 'Ordered Qty', align: 'right', optional: true,
       render: (r) => <span className="num">{qty(r.total_ordered_qty)}</span>,
@@ -145,8 +178,8 @@ export default function IndentList() {
     {
       key: 'pending', header: 'Pending Qty', align: 'right',
       render: (r) => (
-        <span className="num" style={{ color: Number(r.total_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
-          {qty(r.total_pending_qty)}
+        <span className="num" title={formatUomTooltip(r.uom_totals, 'pendingQty')} style={{ color: Number(r.total_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
+          {r.uom_totals?.length && Number(r.total_pending_qty) > 0 ? formatUomTotals(r.uom_totals, 'pendingQty') : qty(r.total_pending_qty)}
         </span>
       ),
     },
@@ -159,7 +192,7 @@ export default function IndentList() {
       ),
     },
     {
-      key: 'actions', header: '', align: 'right', locked: true, width: '96px',
+      key: 'actions', header: '', align: 'right', locked: true, width: isAdmin ? '128px' : '96px',
       render: (r) => (
         <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
           {r.status === 'PENDING_APPROVAL' && can('indent.approve') && (
@@ -178,14 +211,17 @@ export default function IndentList() {
             <Button
               variant="ghost" size="sm"
               title={Number(r.total_ordered_qty) > 0
-                ? 'Already converted into a purchase order — cancel/short-close that PO first'
+                ? 'On a purchase order: unapprove that PO first (on the purchase order), then this indent'
                 : 'Unapprove'}
-              disabled={Number(r.total_ordered_qty) > 0}
               onClick={() => { setAction({ row: r, kind: 'unapprove' }); setReason(''); }}
             >
               <RotateCcw size={14} style={{ color: 'var(--danger-600)' }} />
             </Button>
           )}
+          <Button variant="ghost" size="sm" title="Preview / Print / Download PDF" onClick={() => setSoftCopy({ id: r.id, docNo: r.indent_no })}>
+            <Printer size={13} />
+          </Button>
+          <PermanentDeleteButton type="indent" id={r.id} docNo={r.indent_no} invalidate={[['indents']]} size="sm" />
           <Button variant="ghost" size="sm" title="Open Indent" onClick={() => navigate(`/indents/${r.id}`)}>
             <ExternalLink size={13} />
           </Button>
@@ -202,6 +238,10 @@ export default function IndentList() {
         breadcrumbs={[{ label: 'Purchase Indent', to: '/indents' }, { label: 'Data' }]}
         actions={
           <>
+            {/* p3-flow: the line-level view (HOD approval, Pending PO Qty) with its own filters and export. */}
+            <Button variant="secondary" size="sm" icon={<ListChecks size={13} />} onClick={() => navigate('/indents/pending-lines')}>
+              Lines pending for PO
+            </Button>
             <Button variant="secondary" size="sm" icon={<Printer size={13} />} onClick={() => window.print()}>Print</Button>
             {can('indent.export') && (
               <Button variant="secondary" size="sm" icon={<Download size={13} />}
@@ -221,9 +261,9 @@ export default function IndentList() {
       {totals && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Total Indents" value={count(totals.indentCount)} sub={`${count(totals.lineCount)} line item(s)`} />
-          <StatTile label="Total Indent Qty" value={qty(totals.totalIndentQty)} />
-          <StatTile label="Ordered Qty" value={qty(totals.totalOrderedQty)} tone="success" />
-          <StatTile label="Pending Qty" value={qty(totals.totalPendingQty)} tone={totals.totalPendingQty > 0 ? 'warning' : 'default'} />
+          <StatTile label="Total Indent Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'indentQty') : qty(totals.totalIndentQty)} sub={formatUomTooltip(totals.byUom, 'indentQty')} />
+          <StatTile label="Ordered Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'orderedQty') : qty(totals.totalOrderedQty)} sub={formatUomTooltip(totals.byUom, 'orderedQty')} tone="success" />
+          <StatTile label="Pending Qty" value={totals.byUom?.length && totals.totalPendingQty > 0 ? formatUomTotals(totals.byUom, 'pendingQty') : qty(totals.totalPendingQty)} sub={formatUomTooltip(totals.byUom, 'pendingQty')} tone={totals.totalPendingQty > 0 ? 'warning' : 'default'} />
           <StatTile label="Estimated Value" value={money(totals.totalEstimatedValue)} />
         </div>
       )}
@@ -243,7 +283,11 @@ export default function IndentList() {
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
-        show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'indentType', 'item']}
+        show={['dateRange', 'docNo', 'financialYear', 'user', 'requester', 'hod', 'department', 'costCentre', 'supplier', 'indentType', 'item', 'uom', 'approvalStatus']}
+        labels={{ docNo: 'Indent no' }}
+        approvalStatusOptions={APPROVAL_OPTIONS}
+        financialYearOptions={financialYears.options}
+        toggles={[{ param: 'eligibleOnly', label: 'Pending for PO', title: 'Indents with approved quantity still waiting for a purchase order' }]}
       />
 
       <DataTable
@@ -265,7 +309,10 @@ export default function IndentList() {
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/indents/${r.id}`)}
         renderSubRow={(r) => <IndentSubRow indentId={r.id} />}
-        onExport={can('indent.export') ? (format) => void download(`/io/export/indents?format=${format}${query.replace('?', '&')}`, `indents.${format}`) : undefined}
+        selectable={can('indent.export')}
+        selectionResetKey={filterIdentity(filters)}
+        exportFormats={['xlsx', 'pdf', 'csv']}
+        onExport={can('indent.export') ? (format, ids) => void download(listExportPath('indents', format, query, ids), `indents.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle="No indents found"
         emptyMessage={activeCount > 0 ? 'No indents match the current filters.' : 'Raise your first purchase indent to start the procurement cycle.'}
@@ -284,8 +331,8 @@ export default function IndentList() {
         variant={action?.kind === 'approve' ? 'success' : action?.kind === 'unapprove' ? 'primary' : 'danger'}
         loading={decide.isPending}
         // The API enforces this too; the dialog simply makes it obvious up front.
-        requireReason={action?.kind === 'reject'}
-        reasonLabel="Rejection reason"
+        requireReason={action?.kind === 'reject' || action?.kind === 'unapprove'}
+        reasonLabel={action?.kind === 'unapprove' ? 'Unapprove reason' : 'Rejection reason'}
         reasonValue={reason}
         onReasonChange={setReason}
         message={
@@ -298,8 +345,9 @@ export default function IndentList() {
             </>
           ) : action?.kind === 'unapprove' ? (
             <>
-              <strong>{action.row.indent_no}</strong> returns directly to <strong>Draft</strong> — fully
-              editable, not rejected — so it can be corrected and resubmitted for approval.
+              <strong>{action.row.indent_no}</strong> returns directly to <strong>Draft</strong>, not rejected.
+              An HOD/Admin can then correct it, and it is approved again as normal. If it is on an issued
+              purchase order, unapprove that order first.
             </>
           ) : (
             <>
@@ -311,6 +359,7 @@ export default function IndentList() {
       />
 
       <DocumentQuickViewModal type="indent" id={quickViewId} onClose={() => setQuickViewId(null)} />
+      <DocumentSoftCopyModal kind="indent" id={softCopy?.id ?? null} docNo={softCopy?.docNo ?? ''} open={softCopy !== null} onClose={() => setSoftCopy(null)} />
     </>
   );
 }

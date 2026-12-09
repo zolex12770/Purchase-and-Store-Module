@@ -875,12 +875,13 @@ interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   /** Reject decimal point, comma, and scientific-notation keys (for countable UOM fields). */
   integerOnly?: boolean;
 }
-export function Input({ invalid, numeric, integerOnly, className = '', onKeyDown, onWheel, ...rest }: InputProps) {
+export function Input({ invalid, numeric, integerOnly, className = '', onKeyDown, onWheel, step, ...rest }: InputProps) {
   return (
     <input
       className={`input ${invalid ? 'input-error' : ''} ${numeric ? 'input-num' : ''} ${className}`}
       aria-invalid={invalid || undefined}
-      step={integerOnly ? 1 : rest.step}
+      // Taken out of `rest`: spread after it, a caller's step overrode integerOnly's step of 1 (lines F15).
+      step={integerOnly ? 1 : step}
       onKeyDown={(e) => {
         // Prevent ArrowUp/ArrowDown from mutating number input values
         if ((rest.type === 'number' || numeric) && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
@@ -901,6 +902,15 @@ export function Input({ invalid, numeric, integerOnly, className = '', onKeyDown
       {...rest}
     />
   );
+}
+
+/**
+ * A line quantity box (owner P0 2026-12-01, lines F3): it holds exactly the text typed. A number
+ * box gave the form an empty value for half-typed input ("8.", "1,000") while still showing it,
+ * and the save then left the line out. lib/quantity.ts checks the text before anything is saved.
+ */
+export function QtyInput(props: Omit<InputProps, 'type' | 'inputMode' | 'numeric' | 'step' | 'min' | 'max'>) {
+  return <Input numeric type="text" inputMode="decimal" autoComplete="off" spellCheck={false} {...props} />;
 }
 
 interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
@@ -947,7 +957,7 @@ export interface Option {
 
 export function SearchSelect({
   value, onChange, options, placeholder = 'Search…', disabled, invalid, emptyText = 'No matches',
-  onSearch, searching, selectedOption,
+  onSearch, searching, selectedOption, clearable,
 }: {
   value: number | string | null;
   onChange: (value: number | string | null, option: Option | null) => void;
@@ -969,6 +979,8 @@ export function SearchSelect({
   searching?: boolean;
   /** The chosen value's own label, for when it is not among the current `options`. */
   selectedOption?: Option | null;
+  /** Allows clearing an optional selection back to null. */
+  clearable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [term, setTerm] = useState('');
@@ -1004,6 +1016,7 @@ export function SearchSelect({
     close();
     triggerRef.current?.focus();
   };
+  const showClear = Boolean(clearable && selected && !disabled);
 
   return (
     <div style={{ position: 'relative' }}>
@@ -1013,7 +1026,15 @@ export function SearchSelect({
         className={`input ${invalid ? 'input-error' : ''}`}
         disabled={disabled}
         onClick={() => setOpen((v) => !v)}
-        style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, textAlign: 'left', width: '100%' }}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          textAlign: 'left',
+          width: '100%',
+          paddingRight: showClear ? 52 : undefined,
+        }}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-controls={open ? listId : undefined}
@@ -1023,6 +1044,38 @@ export function SearchSelect({
         </span>
         <ChevronDown size={14} style={{ flexShrink: 0, color: 'var(--text-3)' }} aria-hidden />
       </button>
+      {showClear && (
+        <button
+          type="button"
+          aria-label={`Clear ${placeholder}`}
+          title="Clear selection"
+          onClick={(e) => {
+            e.stopPropagation();
+            onChange(null, null);
+            close();
+            triggerRef.current?.focus();
+          }}
+          style={{
+            position: 'absolute',
+            right: 28,
+            top: '50%',
+            transform: 'translateY(-50%)',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            width: 20,
+            height: 20,
+            border: 0,
+            background: 'transparent',
+            color: 'var(--text-4)',
+            borderRadius: 'var(--radius-sm)',
+            cursor: 'pointer',
+            padding: 0,
+          }}
+        >
+          <X size={13} aria-hidden />
+        </button>
+      )}
 
       <Popover anchorRef={triggerRef} open={open} onClose={close} matchAnchorWidth minWidth={240}>
         <div style={{ display: 'flex', flexDirection: 'column', maxHeight: 320 }}>
@@ -1204,7 +1257,7 @@ export function ConfirmDialog({
   reasonValue?: string; onReasonChange?: (v: string) => void;
 }) {
   const reason = reasonValue ?? '';
-  const blocked = requireReason && !reason.trim();
+  const blocked = false;
   const destructive = variant === 'danger' || variant === 'ghost-danger';
   return (
     <Modal
@@ -1229,14 +1282,12 @@ export function ConfirmDialog({
         <div style={{ marginTop: 'var(--space-4)' }}>
           <Field
             label={reasonLabel}
-            required
-            error={blocked && reason.length > 0 ? 'A reason is required.' : undefined}
-            hint={`${reason.trim().length} characters · recorded in the audit trail`}
+            hint={reason.trim().length > 0 ? `${reason.trim().length} characters · recorded in the audit trail` : 'Optional — recorded in the audit trail if entered.'}
           >
             <Textarea
               value={reason}
               onChange={(e) => onReasonChange?.(e.target.value)}
-              placeholder="State the reason — this is recorded in the audit trail."
+              placeholder="Optional — state a reason if you wish to record one."
               rows={3}
               autoFocus
             />

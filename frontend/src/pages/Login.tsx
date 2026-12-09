@@ -14,10 +14,12 @@
  */
 import { useState, type FormEvent, type ReactNode } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
-import { Zap, Eye, EyeOff, ArrowRight, ShieldCheck, AlertCircle, KeyRound, Check, X, LogOut } from 'lucide-react';
-import { useAuth, type CurrentUser } from '../lib/auth';
+import { Eye, EyeOff, ArrowRight, ShieldCheck, AlertCircle, KeyRound, Check, X, LogOut, Smartphone, ArrowLeft } from 'lucide-react';
+import { ZolexMark } from '../components/premium/ZolexMark'; // p9
+import { useAuth, isTwoFactorChallenge, type CurrentUser, type TwoFactorChallenge } from '../lib/auth';
 import { ApiError } from '../lib/api';
 import { Button, Field, Input } from '../components/ui';
+import { TwoFactorSetup } from '../components/TwoFactorSetup';
 
 /** The error (or, once a password has been changed, the notice) above a form. */
 function FormAlert({ tone = 'danger', children }: { tone?: 'danger' | 'success'; children: ReactNode }) {
@@ -46,11 +48,13 @@ function FormAlert({ tone = 'danger', children }: { tone?: 'danger' | 'success';
  * on a new session (the change ends every session). The published-password
  * check is the server's; the rules shown here are the ones it states.
  */
-function PasswordChangeStep({ user, knownPassword, onChanged }: {
+function PasswordChangeStep({ user, knownPassword, onChanged, onTwoFactor }: {
   user: CurrentUser;
   /** The password just used to sign in on this screen, if any — not asked for again. */
   knownPassword: string;
   onChanged: (message: string) => void;
+  /** p2-auth: the new session needs the authenticator code (two-factor accounts). */
+  onTwoFactor?: (challenge: TwoFactorChallenge) => void;
 }) {
   const { changePassword, signOut } = useAuth();
   const [typedCurrent, setTypedCurrent] = useState('');
@@ -90,7 +94,7 @@ function PasswordChangeStep({ user, knownPassword, onChanged }: {
 
     setSubmitting(true);
     try {
-      onChanged(await changePassword(currentPassword, newPassword, { continueAs: user.employeeId }));
+      onChanged(await changePassword(currentPassword, newPassword, { continueAs: user.employeeId, onTwoFactor }));
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
@@ -202,8 +206,129 @@ function PasswordChangeStep({ user, knownPassword, onChanged }: {
   );
 }
 
+/**
+ * p2-auth: the second sign-in step for an account with two-factor authentication — the
+ * 6-digit code from the authenticator app, or one recovery code. The challenge lasts five
+ * minutes and allows five tries; when it has expired (or the second factor is locked) the
+ * user goes back to the password form with the reason.
+ */
+function TwoFactorStep({ challenge, onSignedIn, onBack }: {
+  challenge: TwoFactorChallenge;
+  onSignedIn: (user: CurrentUser, recoveryCodesLeft?: number) => void;
+  onBack: (message?: string) => void;
+}) {
+  const { completeTwoFactor } = useAuth();
+  const [useRecovery, setUseRecovery] = useState(false);
+  const [value, setValue] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    const clean = useRecovery ? value.trim() : value.replace(/\s+/g, '');
+    if (!useRecovery && !/^\d{6}$/.test(clean)) { setError('Enter the 6-digit code your authenticator app shows.'); return; }
+    if (useRecovery && clean.replace(/[^A-Za-z0-9]/g, '').length < 8) { setError('Enter one of your recovery codes, e.g. K7QM-2XPA-9RTD.'); return; }
+    setSubmitting(true);
+    try {
+      const res = await completeTwoFactor(challenge.challengeToken, useRecovery ? { recoveryCode: clean } : { code: clean });
+      onSignedIn(res.user, res.recoveryCodesLeft);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        const reason = (err.details as { reason?: string } | undefined)?.reason;
+        if (reason === 'CHALLENGE_EXPIRED' || reason === 'TWO_FACTOR_LOCKED') { onBack(err.message); return; }
+        const left = (err.details as { attemptsLeft?: number } | undefined)?.attemptsLeft;
+        setError(left !== undefined ? `${err.message} ${left} attempt(s) left.` : err.message);
+      } else {
+        setError('Cannot reach the Zolex server. Check that the backend is running.');
+      }
+      setValue('');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <>
+      <div style={{ marginBottom: 'var(--sp-6)' }}>
+        <h2 style={{ fontSize: 'var(--text-2xl)', color: 'var(--ink-900)', letterSpacing: '-0.02em' }}>Two-step verification</h2>
+        <p style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)', marginTop: 5, lineHeight: 1.6 }}>
+          {useRecovery
+            ? 'Enter one of the recovery codes you saved when you set up two-factor authentication. Each code works once.'
+            : 'Open your authenticator app and enter the 6-digit code shown for Zolex ERP.'}
+        </p>
+      </div>
+      {error && <FormAlert>{error}</FormAlert>}
+      <form onSubmit={onSubmit} className="stack" style={{ gap: 'var(--sp-4)' }} noValidate>
+        <Field label={useRecovery ? 'Recovery code' : 'Verification code'} required>
+          <Input
+            key={useRecovery ? 'recovery' : 'totp'}
+            value={value}
+            onChange={(e) => setValue(useRecovery ? e.target.value.slice(0, 20) : e.target.value.replace(/[^\d\s]/g, '').slice(0, 7))}
+            inputMode={useRecovery ? 'text' : 'numeric'}
+            autoComplete="one-time-code"
+            placeholder={useRecovery ? 'XXXX-XXXX-XXXX' : '123456'}
+            autoFocus
+            invalid={Boolean(error)}
+            disabled={submitting}
+            style={{ letterSpacing: useRecovery ? '0.08em' : '0.35em', fontFamily: 'var(--font-mono)', fontSize: 'var(--text-lg)' }}
+          />
+        </Field>
+        <Button type="submit" variant="primary" size="lg" block loading={submitting} icon={<ShieldCheck size={16} />}>
+          {submitting ? 'Verifying…' : 'Verify and sign in'}
+        </Button>
+      </form>
+      <div className="row" style={{ marginTop: 'var(--sp-5)', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+        <button
+          type="button" disabled={submitting}
+          onClick={() => { setUseRecovery((v) => !v); setValue(''); setError(null); }}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--primary-600, var(--text-muted))' }}
+        >
+          {useRecovery ? <><Smartphone size={13} /> Use the authenticator app</> : <><KeyRound size={13} /> Use a recovery code</>}
+        </button>
+        <button
+          type="button" disabled={submitting} onClick={() => onBack()}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}
+        >
+          <ArrowLeft size={13} /> Back to sign-in
+        </button>
+      </div>
+    </>
+  );
+}
+
+/**
+ * p2-auth: an account whose role requires two-factor authentication enrols here, right after
+ * its password sign-in; the API answers nothing else until it has (TWO_FACTOR_ENROLLMENT_REQUIRED).
+ */
+function TwoFactorEnrollStep({ user, onEnrolled }: { user: CurrentUser; onEnrolled: () => void }) {
+  const { signOut } = useAuth();
+  return (
+    <>
+      <div style={{ marginBottom: 'var(--sp-5)' }}>
+        <h2 style={{ fontSize: 'var(--text-2xl)', color: 'var(--ink-900)', letterSpacing: '-0.02em' }}>Set up two-factor authentication</h2>
+        <p style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)', marginTop: 5, lineHeight: 1.6 }}>
+          Signed in as <strong>{user.employeeName}</strong> ({user.employeeId}). Your role requires a second
+          sign-in step with an authenticator app. Nothing else opens until it is set up.
+        </p>
+      </div>
+      <TwoFactorSetup accountName={user.employeeId} onDone={onEnrolled} />
+      <div style={{ marginTop: 'var(--sp-6)', textAlign: 'center' }}>
+        <button
+          type="button" onClick={() => void signOut()}
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}
+        >
+          <LogOut size={13} /> Sign out instead
+        </button>
+      </div>
+    </>
+  );
+}
+
 export default function Login() {
-  const { user, signIn } = useAuth();
+  const { user, signIn, refreshUser } = useAuth();
+  // p2-auth: the second step, while a two-factor sign-in is in progress.
+  const [challenge, setChallenge] = useState<TwoFactorChallenge | null>(null);
   const navigate = useNavigate();
   const location = useLocation();
 
@@ -233,8 +358,15 @@ export default function Login() {
     setSubmitting(true);
     try {
       const signedIn = await signIn(employeeId.trim(), password);
-      if (signedIn.mustChangePassword) {
-        // Stay here: the change-password step replaces this form.
+      if (isTwoFactorChallenge(signedIn)) {
+        // p2-auth: the code step replaces this form; the password is kept for a change owed after it.
+        setChallenge(signedIn);
+        setSignedInWith(password);
+        setPassword('');
+        return;
+      }
+      if (signedIn.mustChangePassword || signedIn.twoFactorEnrollmentRequired) {
+        // Stay here: the change-password (or enrolment) step replaces this form.
         setSignedInWith(password);
         setPassword('');
         return;
@@ -257,9 +389,10 @@ export default function Login() {
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(460px, 100%), 1fr))', minHeight: '100vh' }}>
         {/* ── Brand panel ───────────────────────────────────────────────── */}
         <div
+          className="lux-login-brand"
           style={{
             background: 'var(--grad-brand-deep)', color: '#fff',
-            padding: 'var(--sp-12) var(--sp-10)',
+            padding: 'var(--sp-12) var(--sp-10)', gap: 'var(--sp-8)',
             display: 'flex', flexDirection: 'column', justifyContent: 'space-between',
             position: 'relative', overflow: 'hidden',
           }}
@@ -271,9 +404,9 @@ export default function Login() {
             style={{
               position: 'absolute', inset: '-25%',
               background:
-                'radial-gradient(46% 40% at 22% 18%, rgba(139,92,246,0.42), transparent 62%),' +
-                'radial-gradient(42% 36% at 82% 30%, rgba(31,160,224,0.34), transparent 62%),' +
-                'radial-gradient(48% 42% at 62% 88%, rgba(238,176,42,0.26), transparent 62%)',
+                'radial-gradient(46% 40% at 22% 18%, rgba(225,29,100,0.40), transparent 62%),' +
+                'radial-gradient(42% 36% at 82% 30%, rgba(220,189,173,0.30), transparent 62%),' +
+                'radial-gradient(48% 42% at 62% 88%, rgba(201,144,47,0.28), transparent 62%)',
               backgroundSize: '200% 200%',
               animation: 'zx-gradient-drift 26s var(--ease) infinite',
             }}
@@ -293,8 +426,8 @@ export default function Login() {
           />
 
           <Link to="/" className="row" style={{ gap: 11, textDecoration: 'none', position: 'relative' }}>
-            <span style={{ width: 36, height: 36, borderRadius: 10, background: 'var(--grad-accent)', display: 'grid', placeItems: 'center', boxShadow: '0 3px 14px rgba(238,176,42,0.5)' }}>
-              <Zap size={20} color="#fff" strokeWidth={2.5} />
+            <span style={{ width: 36, height: 36, borderRadius: 10, background: 'var(--lux-metal)', display: 'grid', placeItems: 'center', boxShadow: '0 6px 18px -6px rgba(225,29,100,0.75), inset 0 1px 0 rgba(255,255,255,0.45)' }}>
+              <ZolexMark size={22} />
             </span>
             <span>
               <div style={{ color: '#fff', fontWeight: 700, fontSize: 'var(--text-xl)', letterSpacing: '0.09em', lineHeight: 1 }}>ZOLEX</div>
@@ -312,7 +445,7 @@ export default function Login() {
               Every quantity balances.<br />
               <span
                 style={{
-                  background: 'linear-gradient(100deg, var(--gold-300), var(--violet-300) 60%, var(--sky-300))',
+                  background: 'linear-gradient(100deg, #f3d9a4, #f9a8c9 55%, #fde2ec)',
                   WebkitBackgroundClip: 'text', backgroundClip: 'text',
                   WebkitTextFillColor: 'transparent', color: 'transparent',
                 }}
@@ -325,7 +458,7 @@ export default function Login() {
               Zeeta Electrical Engineering.
             </p>
 
-            <div className="stack" style={{ gap: 'var(--sp-3)', marginTop: 'var(--sp-8)' }}>
+            <div className="stack lux-login-points" style={{ gap: 'var(--sp-3)', marginTop: 'var(--sp-8)' }}>
               {[
                 'Master-driven forms that fill themselves',
                 'Consolidate several indents into one purchase order',
@@ -340,7 +473,7 @@ export default function Login() {
             </div>
           </div>
 
-          <div style={{ position: 'relative', fontSize: 'var(--text-xs)', color: 'rgba(255,255,255,0.45)' }}>
+          <div className="lux-login-foot" style={{ position: 'relative', fontSize: 'var(--text-xs)', color: 'rgba(255,255,255,0.45)' }}>
             Zeeta Electrical Engineering Pvt. Ltd. · Purchase-to-Store ERP v1.0
           </div>
         </div>
@@ -353,11 +486,10 @@ export default function Login() {
           }}
         >
           <div
-            className="card"
+            className="card lux-glass"
             style={{
               width: '100%', maxWidth: 424,
               padding: 'var(--sp-8) var(--sp-7)',
-              boxShadow: 'var(--shadow-xl)',
               borderRadius: 'var(--radius-lg)',
               animation: 'zx-fade-up var(--dur-slow) var(--ease-out)',
               overflow: 'visible',
@@ -368,11 +500,26 @@ export default function Login() {
                 user={user}
                 knownPassword={signedInWith}
                 onChanged={(message) => { setNotice(message); setSignedInWith(''); }}
+                onTwoFactor={(c) => setChallenge(c)}
+              />
+            ) : user?.twoFactorEnrollmentRequired ? (
+              <TwoFactorEnrollStep user={user} onEnrolled={() => { void refreshUser().then(() => navigate(from, { replace: true })); }} />
+            ) : challenge && !user ? (
+              <TwoFactorStep
+                challenge={challenge}
+                onSignedIn={(signedIn, recoveryCodesLeft) => {
+                  setChallenge(null);
+                  if (recoveryCodesLeft !== undefined) {
+                    setNotice(`Signed in with a recovery code. ${recoveryCodesLeft} left — create new ones under My security if you are running low.`);
+                  }
+                  if (!signedIn.mustChangePassword && !signedIn.twoFactorEnrollmentRequired) navigate(from, { replace: true });
+                }}
+                onBack={(message) => { setChallenge(null); setSignedInWith(''); setError(message ?? null); setNotice(null); }}
               />
             ) : (
               <>
                 <div style={{ marginBottom: 'var(--sp-7)' }}>
-                  <h2 style={{ fontSize: 'var(--text-2xl)', color: 'var(--ink-900)', letterSpacing: '-0.02em' }}>Sign in</h2>
+                  <h2 className="lux-title" style={{ fontSize: 'var(--text-2xl)' }}>Sign in</h2>
                   <p style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)', marginTop: 5 }}>
                     Use the Employee ID issued by your administrator.
                   </p>

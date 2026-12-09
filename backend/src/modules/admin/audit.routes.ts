@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { query, queryOne, SqlBuilder } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendPage, validateQuery, parsedQuery,
-  listQuerySchema, offsetOf, idParam, csvArray, csvIdArray,
+  listQuerySchema, offsetOf, idParam, csvArray, csvIdArray, toKolkataStartOfDay, toKolkataEndOfDay,
 } from '../../core/http.js';
 import { NotFoundError } from '../../core/errors.js';
 import { requirePermission } from '../../auth/middleware.js';
@@ -22,8 +22,10 @@ export const listSchema = listQuerySchema.extend({
   userId: csvIdArray,
   source: csvArray,
   result: csvArray,
-  dateFrom: z.string().optional(),
-  dateTo: z.string().optional(),
+  dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.').optional(),
+  dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD.').optional(),
+  sortBy: z.enum(['createdAt', 'action', 'entity', 'actorName', 'result']).optional(),
+  sortDir: z.enum(['asc', 'desc']).default('desc'),
 });
 
 export function buildFilter(q: z.infer<typeof listSchema>): SqlBuilder {
@@ -35,14 +37,15 @@ export function buildFilter(q: z.infer<typeof listSchema>): SqlBuilder {
   const actorIds = q.actorUserId ?? q.userId;
   b.addIn('a.actor_user_id', actorIds);
   b.add('a.entity_id = ?', q.entityId);
-  b.add('a.created_at >= ?', q.dateFrom);
-  // Inclusive end-of-day so a same-day range returns that day's records.
-  if (q.dateTo) b.add("a.created_at < (?::date + interval '1 day')", q.dateTo);
+  // Whole calendar days in India (IST), matching AuditLog DateRangeFilter presets.
+  if (q.dateFrom) b.add('a.created_at >= ?::timestamptz', toKolkataStartOfDay(q.dateFrom));
+  if (q.dateTo) b.add('a.created_at <= ?::timestamptz', toKolkataEndOfDay(q.dateTo));
   if (q.search) {
     const p = b.push(`%${q.search.toLowerCase()}%`);
     b.addRaw(
       `(lower(COALESCE(a.entity_label,'')) LIKE ${p} OR lower(COALESCE(a.message,'')) LIKE ${p} ` +
       `OR lower(COALESCE(a.actor_name,'')) LIKE ${p} OR lower(COALESCE(a.actor_employee_id,'')) LIKE ${p} ` +
+      `OR lower(COALESCE(a.actor_roles,'')) LIKE ${p} OR lower(COALESCE(a.actor_department,'')) LIKE ${p} ` +
       `OR lower(a.entity) LIKE ${p} OR lower(a.action) LIKE ${p})`,
     );
   }
@@ -64,16 +67,25 @@ router.get(
     const limit = b.push(q.pageSize);
     const offset = b.push(offsetOf(q));
 
+    const AUDIT_SORT: Record<NonNullable<typeof q.sortBy>, string> = {
+      createdAt: 'a.created_at',
+      action: 'a.action',
+      entity: 'a.entity',
+      actorName: "COALESCE(a.actor_name, '')",
+      result: 'a.result',
+    };
+    const auditOrder = `${AUDIT_SORT[q.sortBy ?? 'createdAt']} ${q.sortDir === 'asc' ? 'ASC' : 'DESC'}`;
+
     // before_data/after_data are omitted from the list (they can be large) and
     // fetched on demand from the detail endpoint.
     const rows = await query(
       `SELECT a.id, a.action, a.entity, a.entity_id, a.entity_label, a.source, a.result,
               a.message, a.ip_address, a.created_at, a.request_id,
-              a.actor_user_id, a.actor_employee_id, a.actor_name,
+              a.actor_user_id, a.actor_employee_id, a.actor_name, a.actor_roles, a.actor_department,
               (a.before_data IS NOT NULL OR a.after_data IS NOT NULL) AS has_detail
          FROM audit_logs a
          ${b.where()}
-        ORDER BY a.created_at DESC, a.id DESC
+        ORDER BY ${auditOrder}, a.id DESC
         LIMIT ${limit} OFFSET ${offset}`,
       b.params,
     );
@@ -110,7 +122,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const rows = await query(
       `SELECT a.id, a.action, a.entity, a.entity_id, a.entity_label, a.source, a.result,
-              a.message, a.created_at, a.actor_name, a.actor_employee_id,
+              a.message, a.created_at, a.actor_name, a.actor_employee_id, a.actor_roles, a.actor_department,
               a.before_data, a.after_data
          FROM audit_logs a
         WHERE a.entity = $1 AND a.entity_id = $2

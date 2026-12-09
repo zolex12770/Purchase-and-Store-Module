@@ -10,7 +10,13 @@ import { count } from '../../lib/format';
 
 /* ── GET /system-health/status (any signed-in user) ─────────────────────── */
 
-export type DataState = 'UP_TO_DATE' | 'UPDATING' | 'ATTENTION' | 'NOT_CONFIGURED';
+/**
+ * p7/live (3-Dec-2026): the state follows the sheet READS — ERROR (a run failed or a tab
+ * could not be read), DELAYED (no good read within 2 intervals). Refused rows and open
+ * issues no longer make it amber (every run refused some, so it could never be green).
+ * ATTENTION is what servers before p7/live answer.
+ */
+export type DataState = 'UP_TO_DATE' | 'UPDATING' | 'DELAYED' | 'ERROR' | 'ATTENTION' | 'NOT_CONFIGURED';
 
 /** Never carries counts, sheet names or technical text: it is shown to everyone. */
 export interface DataStatus {
@@ -19,6 +25,10 @@ export interface DataStatus {
   checkedAt: string;
   /** When the business data was last refreshed; null before the first refresh. */
   lastUpdatedAt: string | null;
+  /** p7/live: when the business sheet was last read successfully (a run or the unchanged-sheet check). */
+  lastCheckedAt?: string | null;
+  /** p7/live: why the state is not UP_TO_DATE, in plain words; null otherwise. */
+  reason?: string | null;
   canViewDetails: boolean;
 }
 
@@ -33,18 +43,18 @@ export const DATA_ADMIN_RIGHTS = ['sync.admin', 'system.admin'] as const;
 export const isDataAdmin = (can: (permission: string) => boolean): boolean =>
   DATA_ADMIN_RIGHTS.some((p) => can(p));
 
-type LookTone = 'success' | 'info' | 'warning' | 'neutral';
+type LookTone = 'success' | 'info' | 'warning' | 'danger' | 'neutral';
 
 export interface DataStatusLook {
   label: string;
-  /** Badge tone (lib/status Tone): green, blue, amber, grey. */
+  /** Badge tone (lib/status Tone): green, blue, amber, red, grey. */
   tone: LookTone;
   /** The dot's fill and halo (tokens.css §4); no .sync-dot class covers blue or amber. */
   dot: { background: string; boxShadow: string };
 }
 
 /** `warning` is the badge name of the amber tokens, which tokens.css calls `pending`. */
-const TOKEN: Record<LookTone, string> = { success: 'success', info: 'info', warning: 'pending', neutral: 'neutral' };
+const TOKEN: Record<LookTone, string> = { success: 'success', info: 'info', warning: 'pending', danger: 'danger', neutral: 'neutral' };
 
 const look = (label: string, tone: LookTone): DataStatusLook => ({
   label,
@@ -52,10 +62,12 @@ const look = (label: string, tone: LookTone): DataStatusLook => ({
   dot: { background: `var(--tone-${TOKEN[tone]}-solid)`, boxShadow: `0 0 0 3px var(--tone-${TOKEN[tone]}-bg)` },
 });
 
-/** The four states, in the words the top bar shows for them. */
+/** The states, in the words the top bar shows for them. */
 export const DATA_STATE_LOOK: Record<DataState, DataStatusLook> = {
   UP_TO_DATE: look('Data up to date', 'success'),
   UPDATING: look('Updating', 'info'),
+  DELAYED: look('Data update delayed', 'warning'),
+  ERROR: look('Data update failed', 'danger'),
   ATTENTION: look('Needs administrator attention', 'warning'),
   NOT_CONFIGURED: look('Automatic updates are off', 'neutral'),
 };
@@ -85,9 +97,16 @@ export function dataStatusTip(status: DataStatus | undefined, failed: boolean): 
       : 'Checking the data status…';
   }
   const updated = status.lastUpdatedAt ? `Last updated ${formatIst(status.lastUpdatedAt)}` : 'No update has finished yet';
+  // p7/live: the newest good read of the sheet, when it is newer than the last change it brought.
+  const checked = status.lastCheckedAt && status.lastCheckedAt !== status.lastUpdatedAt
+    ? `. Sheet last checked ${formatIst(status.lastCheckedAt)}`
+    : '';
+  // The reason is the server's plain words for a non-green state (never counts or sheet names).
+  const reason = status.state !== 'UP_TO_DATE' && status.state !== 'UPDATING' && status.reason ? `. ${status.reason.replace(/\.$/, '')}` : '';
+  const base = `${updated}${checked}${reason}`;
   return failed
-    ? `${updated}. The latest check did not get through; this is the status as checked at ${formatIst(status.checkedAt)}.`
-    : updated;
+    ? `${base}. The latest check did not get through; this is the status as checked at ${formatIst(status.checkedAt)}.`
+    : base;
 }
 
 /* ── IST ─────────────────────────────────────────────────────────────────── */

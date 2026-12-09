@@ -10,7 +10,8 @@ import { Routes, Route, Navigate, useLocation, useNavigate, useNavigationType } 
 import { useAuth } from './lib/auth';
 import { AppShell } from './layout/AppShell';
 import { SCREEN_ACCESS } from './layout/navModel';
-import { LoadingBlock, EmptyState, Button, Spinner } from './components/ui';
+import { LoadingBlock, EmptyState, Button } from './components/ui';
+import { ZolexMark } from './components/premium/ZolexMark';
 import { RouteErrorBoundary } from './components/ErrorBoundary';
 import { ShieldAlert, Compass, Home as HomeIcon } from 'lucide-react';
 
@@ -21,7 +22,9 @@ import Login from './pages/Login';
 /* Lazily loaded so the initial bundle stays small (SRS §30). */
 const Home           = lazy(() => import('./pages/Home'));
 const Dashboard      = lazy(() => import('./pages/Dashboard'));
+const LiveDashboard  = lazy(() => import('./pages/LiveDashboard')); // p9: the live management Dashboard
 const Suppliers      = lazy(() => import('./pages/masters/Suppliers'));
+const SupplierExceptions = lazy(() => import('./pages/masters/SupplierExceptions')); // WP-SUP register
 const Items          = lazy(() => import('./pages/masters/Items'));
 const Lookups        = lazy(() => import('./pages/masters/Lookups'));
 const StockReconciliation = lazy(() => import('./pages/masters/StockReconciliation'));
@@ -30,13 +33,18 @@ const IndentList     = lazy(() => import('./pages/indent/IndentList'));
 const IndentForm     = lazy(() => import('./pages/indent/IndentForm'));
 const IndentDetail   = lazy(() => import('./pages/indent/IndentDetail'));
 const IndentAnalysis = lazy(() => import('./pages/indent/IndentAnalysis'));
+const IndentPendingLines = lazy(() => import('./pages/indent/IndentPendingLines')); // p3-flow: indent lines pending for PO / HOD queue
 const PoList         = lazy(() => import('./pages/po/PoList'));
 const PoAwaitingIndent = lazy(() => import('./pages/po/PoAwaitingIndent'));
 const PoForm         = lazy(() => import('./pages/po/PoForm'));
 const PoDetail       = lazy(() => import('./pages/po/PoDetail'));
 const PoAnalysis     = lazy(() => import('./pages/po/PoAnalysis'));
+const PoIndentExceptions = lazy(() => import('./pages/po/PoIndentExceptions')); // p3-flow: sheet POs on unapproved indent lines
+const UrsRegister    = lazy(() => import('./pages/urs/UrsRegister')); // every saved URS + new-item lines pending one
+const UrsPage        = lazy(() => import('./pages/urs/UrsPage')); // URS of an indent line or a Direct-PO line (migration 148)
 const GrnList        = lazy(() => import('./pages/grn/GrnList'));
 const GrnPending     = lazy(() => import('./pages/grn/GrnPending'));
+const GrnDue         = lazy(() => import('./pages/grn/GrnDue')); // p3-items: GRN due & pending receipt
 const GrnForm        = lazy(() => import('./pages/grn/GrnForm'));
 const GrnDetail      = lazy(() => import('./pages/grn/GrnDetail'));
 const GrnAnalysis    = lazy(() => import('./pages/grn/GrnAnalysis'));
@@ -47,7 +55,13 @@ const RequisitionDetail   = lazy(() => import('./pages/requisition/RequisitionDe
 const RequisitionAnalysis = lazy(() => import('./pages/requisition/RequisitionAnalysis'));
 const InventoryStockPage  = lazy(() => import('./pages/inventory/InventoryStockPage'));
 const DirectIssuePage     = lazy(() => import('./pages/inventory/DirectIssuePage'));
+// p2-fmsrecon
+const FmsReconciliationPage = lazy(() => import('./pages/inventory/FmsReconciliationPage'));
 const QcPage              = lazy(() => import('./pages/qc/QcPage'));
+const JobWorkPage         = lazy(() => import('./pages/job-work/JobWorkPage'));
+const DocumentsPage       = lazy(() => import('./pages/documents/DocumentsPage')); // p2-docs
+const ReportsPage         = lazy(() => import('./pages/ReportsPage'));
+const HistoryPage         = lazy(() => import('./pages/HistoryPage')); // p3-invsync: Document History
 const Users          = lazy(() => import('./pages/admin/Users'));
 const Roles          = lazy(() => import('./pages/admin/Roles'));
 const AuditLog       = lazy(() => import('./pages/admin/AuditLog'));
@@ -57,13 +71,25 @@ const SyncAdmin      = lazy(() => import('./pages/admin/SyncAdmin'));
 const SystemHealth   = lazy(() => import('./pages/admin/SystemHealth'));
 const SettingsPage   = lazy(() => import('./pages/admin/SettingsPage'));
 const DataManagement = lazy(() => import('./pages/admin/DataManagement'));
+// p2-rbac: User-wise Rights & Access
+const UserRights       = lazy(() => import('./pages/admin/UserRights'));
+const UserRightsDetail = lazy(() => import('./pages/admin/UserRightsDetail'));
+const NotificationsPage         = lazy(() => import('./pages/admin/NotificationsPage'));
+const SessionsSecurityPage      = lazy(() => import('./pages/admin/SecurityPage')); // active sessions & sign-in security (2026-11-28 in-place build)
 const Profile        = lazy(() => import('./pages/Profile'));
+// p2-auth: own security page, administrators' security page, public reset-link page.
+const SecurityPage   = lazy(() => import('./pages/SecurityPage'));
+const SecurityAdmin  = lazy(() => import('./pages/admin/SecurityAdmin'));
+const ResetPassword  = lazy(() => import('./pages/ResetPassword'));
 
+/** p9: the premium loading screen — the ZOLEX monogram on a rose-metal tile, a turning ring. */
 function FullPageLoader() {
   return (
-    <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center' }}>
-      <div className="row" style={{ gap: 10, color: 'var(--text-3)', fontSize: 'var(--fs-14)' }}>
-        <Spinner /> Loading ZOLEX…
+    <div className="lux-boot" role="status" aria-live="polite">
+      <div className="lux-boot-card">
+        <span className="lux-boot-mark"><ZolexMark size={34} /></span>
+        <span className="lux-boot-word">ZOLEX</span>
+        <span className="lux-boot-text">Loading your workspace…</span>
       </div>
     </div>
   );
@@ -78,6 +104,11 @@ function RequireAuth({ children }: { children: ReactNode }) {
   // nothing else until they change it — only the change-password step of the
   // sign-in screen, which then continues to the page they asked for.
   if (!user || user.mustChangePassword) {
+    return <Navigate to="/login" state={{ from: location.pathname + location.search }} replace />;
+  }
+  // p2-auth: likewise an account whose role requires two-factor authentication and has not
+  // enrolled: only the sign-in screen's enrolment step (the API refuses everything else).
+  if (user.twoFactorEnrollmentRequired) {
     return <Navigate to="/login" state={{ from: location.pathname + location.search }} replace />;
   }
 
@@ -144,6 +175,8 @@ function LoginRoute() {
   const location = useLocation();
 
   if (loading) return <FullPageLoader />;
+  // p2-auth: the enrolment step of an account that must set up two-factor authentication.
+  if (user?.twoFactorEnrollmentRequired) return <Login />;
   if (user && !user.mustChangePassword) {
     const from = (location.state as { from?: string } | null)?.from;
     // Only ever an address inside this application.
@@ -164,6 +197,8 @@ export default function App() {
         element={loading ? <FullPageLoader /> : user ? <Navigate to="/home" replace /> : <Landing />}
       />
       <Route path="/login" element={<LoginRoute />} />
+      {/* p2-auth: a one-time password reset link (public: the user is not signed in). */}
+      <Route path="/reset-password" element={<Suspense fallback={<FullPageLoader />}><ResetPassword /></Suspense>} />
 
       {/* ── Authenticated ───────────────────────────────────────────────── */}
       <Route
@@ -178,10 +213,12 @@ export default function App() {
                       signed-in user's permissions allow, so it needs no guard of its own. */}
                   <Route path="/home" element={<Home />} />
                 <Route path="/dashboard" element={guard('dashboard.view', <Dashboard />)} />
+                <Route path="/management-dashboard" element={guard('dashboard.view', <LiveDashboard />)} />
                 <Route path="/profile" element={<ProfileRoute />} />
 
                 <Route path="/masters/suppliers" element={guard('supplier.view', <Suppliers />)} />
                 <Route path="/masters/suppliers/:id" element={guard('supplier.view', <Suppliers />)} />
+                <Route path="/masters/supplier-exceptions" element={guard('supplier.view', <SupplierExceptions />)} />
                 <Route path="/masters/items" element={guard('item.view', <Items />)} />
                 <Route path="/masters/items/:id" element={guard('item.view', <Items />)} />
                 <Route path="/masters/lookups" element={guard('lookup.view', <Lookups />)} />
@@ -191,8 +228,10 @@ export default function App() {
                 <Route path="/indents" element={guard('indent.view', <IndentList />)} />
                 <Route path="/indents/new" element={guard('indent.create', <IndentForm />)} />
                 <Route path="/indents/analysis" element={guardAnalysis('indent', <IndentAnalysis />)} />
+                <Route path="/indents/pending-lines" element={guard('indent.view', <IndentPendingLines />)} />
                 <Route path="/indents/:id" element={guard('indent.view', <IndentDetail />)} />
-                <Route path="/indents/:id/edit" element={guard('indent.edit', <IndentForm />)} />
+                {/* The save accepts the same three rights (PUT /indents/:id): an approved indent is amended with indent.adjust. */}
+                <Route path="/indents/:id/edit" element={<RequirePermission permission="indent.edit" anyOf={['indent.edit', 'indent.approve', 'indent.adjust']}><IndentForm /></RequirePermission>} />
 
                 <Route path="/purchase-orders" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/new" element={guard('po.create', <PoForm />)} />
@@ -200,16 +239,22 @@ export default function App() {
                 <Route path="/purchase-orders/awaiting" element={guard('po.create', <PoAwaitingIndent />)} />
                 <Route path="/purchase-orders/complete" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/analysis" element={guardAnalysis('po', <PoAnalysis />)} />
+                <Route path="/purchase-orders/indent-exceptions" element={guard('po.view', <PoIndentExceptions />)} />
                 <Route path="/purchase-orders/:id" element={guard('po.view', <PoDetail />)} />
-                <Route path="/purchase-orders/:id/edit" element={guard('po.edit', <PoForm />)} />
+                {/* A draft is edited with po.edit; an issued order is amended with po.adjust (PUT /purchase-orders/:id). */}
+                <Route path="/purchase-orders/:id/edit" element={<RequirePermission permission="po.edit" anyOf={['po.edit', 'po.adjust']}><PoForm /></RequirePermission>} />
+                {/* A URS belongs to an indent line or a Direct-PO line: viewed with that document's right (GET /urs/:id checks which). */}
+                <Route path="/urs" element={<RequirePermission permission="indent.view" anyOf={['indent.view', 'po.view']}><UrsRegister /></RequirePermission>} />
+            <Route path="/urs/:id" element={<RequirePermission permission="indent.view" anyOf={['indent.view', 'po.view']}><UrsPage /></RequirePermission>} />
 
                 <Route path="/grn" element={guard('grn.view', <GrnList />)} />
                 <Route path="/grn/new" element={guard('grn.create', <GrnForm />)} />
                 <Route path="/grn/pending" element={guard('grn.create', <GrnPending />)} />
+                <Route path="/grn/due" element={guard('grn.view', <GrnDue />)} />
                 <Route path="/grn/labels" element={guard('grn.view', <GrnLabels />)} />
                 <Route path="/grn/analysis" element={guardAnalysis('grn', <GrnAnalysis />)} />
                 <Route path="/grn/:id" element={guard('grn.view', <GrnDetail />)} />
-                <Route path="/grn/:id/edit" element={guard('grn.edit', <GrnForm />)} />
+                <Route path="/grn/:id/edit" element={<RequirePermission permission="grn.edit" anyOf={['grn.edit', 'grn.adjust']}><GrnForm /></RequirePermission>} />
 
                 <Route path="/requisitions" element={guard('requisition.view', <RequisitionList />)} />
                 <Route path="/requisitions/new" element={guard('requisition.create', <RequisitionForm />)} />
@@ -226,14 +271,32 @@ export default function App() {
                     they now redirect to the view they name (audit UI-017). */}
                 <Route path="/inventory/stock" element={<Navigate to="/inventory?tab=stock" replace />} />
                 <Route path="/inventory/direct-issue" element={guardScreen('/inventory/direct-issue', <DirectIssuePage />)} />
+                {/* p2-fmsrecon */}
+                <Route path="/inventory/fms-reconciliation" element={guardScreen('/inventory/fms-reconciliation', <FmsReconciliationPage />)} />
                 <Route path="/inventory/auto-indent" element={<Navigate to="/inventory?tab=auto-indent" replace />} />
 
                 <Route path="/qc" element={guard('qc.view', <QcPage />)} />
                 <Route path="/qc/inspections" element={<Navigate to="/qc" replace />} />
 
+                <Route path="/job-work" element={guard('job_work.view', <JobWorkPage />)} />
+                <Route path="/reports" element={guardScreen('/reports', <ReportsPage />)} />
+                <Route path="/history" element={guardScreen('/history', <HistoryPage />)} />
+
+                {/* p2-docs: Document Management (soft copies found by number); each needs its module's view right */}
+                <Route path="/documents/indent" element={guard('indent.view', <DocumentsPage kind="indent" />)} />
+                <Route path="/documents/po" element={guard('po.view', <DocumentsPage kind="po" />)} />
+                <Route path="/documents/grn" element={guard('grn.view', <DocumentsPage kind="grn" />)} />
+                <Route path="/documents/requisition" element={guard('requisition.view', <DocumentsPage kind="requisition" />)} />
+                {/* end p2-docs */}
+
                 <Route path="/admin/users" element={guard('user.view', <Users />)} />
                 <Route path="/admin/users/:id" element={guard('user.view', <Users />)} />
                 <Route path="/admin/roles" element={guard('role.view', <Roles />)} />
+                {/* p2-rbac: User-wise Rights & Access (the API re-checks user.view / user.edit) */}
+                <Route path="/admin/user-rights" element={guard('user.view', <UserRights />)} />
+                <Route path="/admin/user-rights/:userId" element={guard('user.view', <UserRightsDetail />)} />
+                <Route path="/admin/sessions" element={guard('system.admin', <SessionsSecurityPage />)} />
+                <Route path="/admin/notifications" element={<NotificationsPage />} />
                 <Route path="/admin/audit" element={guard('audit.view', <AuditLog />)} />
                 <Route path="/admin/backup" element={guard('backup.view', <Backup />)} />
                 <Route path="/admin/import-export" element={guardScreen('/admin/import-export', <ImportExport />)} />
@@ -241,6 +304,9 @@ export default function App() {
                 <Route path="/admin/sync" element={guard('sync.view', <SyncAdmin />)} />
                 <Route path="/admin/settings" element={guard('system.admin', <SettingsPage />)} />
                 <Route path="/admin/data-management" element={guardScreen('/admin/data-management', <DataManagement />)} />
+                {/* p2-auth */}
+                <Route path="/security" element={<SecurityPage />} />
+                <Route path="/admin/security" element={guard('user.view', <SecurityAdmin />)} />
 
                 <Route path="*" element={<NotFound />} />
               </Routes>

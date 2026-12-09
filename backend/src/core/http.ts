@@ -201,6 +201,8 @@ export const universalFilterSchema = z.object({
   machineId: csvIdArray,
   qcStatus: csvArray,
   status: csvArray,
+  /** p17: unit(s) of measure (the UOM master's ids): the lines in these units only (domain/item-scope.ts). */
+  uomId: csvIdArray,
 });
 
 export type UniversalFilter = z.infer<typeof universalFilterSchema>;

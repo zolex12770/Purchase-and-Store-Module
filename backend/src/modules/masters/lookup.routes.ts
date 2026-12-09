@@ -8,15 +8,15 @@
  * NOTHING in the frontend hard-codes these values (build brief §53) — every select
  * in the UI is populated from `GET /lookups/:category` or `GET /lookups/options`.
  *
- * Indent Type, PO Type and GRN Type are three SEPARATE fields (Indent, PO and
- * GRN each store their own classification in their own column), but PO Type's
- * and GRN Type's dropdown OPTIONS are deliberately sourced from the SAME
- * category as Indent Type (INDENT_TYPE) at the application layer, so all
- * three offer identical values without maintaining three lists that could
- * drift apart (migration 013). The PO_TYPE / GRN_TYPE categories remain
- * registered here for historical data (existing po_type_id/grn_type_id rows
- * keep pointing at real, readable lookup rows) even though new selections in
- * the PO/GRN forms are made from INDENT_TYPE's options.
+ * Document types (owner directive, 2026-12-01 evening):
+ *  - INDENT_TYPE comes from Item Master column L (domain/item-master-indent-types.ts). The sync
+ *    switches its entries on and off; here it cannot be created, switched on/off, renamed or
+ *    deleted (409) — its description and sort order stay editable.
+ *  - A PO's type is its indents' Indent Type (purchase_order_headers.indent_type_id). PO_TYPE is
+ *    retired: hidden from Supporting Masters (categories: retired), never created (409), but its
+ *    rows stay readable for the legacy po_type_id of older POs.
+ *  - GRN_TYPE stays: it names the store's GRN series; a PO-based GRN's type is derived from its
+ *    POs' Indent Type.
  */
 import { Router } from 'express';
 import { z } from 'zod';
@@ -29,6 +29,10 @@ import {
 import { NotFoundError, ConflictError, ValidationError } from '../../core/errors.js';
 import { requirePermission } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
+import { appCache, CACHE_NS, invalidateLookupCache } from '../../core/cache.js';
+import { listItemMasterIndentTypes } from '../../domain/item-master-indent-types.js';
+import { itemTypeRule } from '../../domain/indent-item-type.js';
+import { listEmployees } from '../../domain/employees.js';
 
 const router = Router();
 
@@ -69,6 +73,14 @@ const PARENT_OF: Partial<Record<LookupCategory, LookupCategory>> = {
 
 const categorySchema = z.enum(LOOKUP_CATEGORIES);
 
+/** Categories kept only for the records that carry them: hidden from Supporting Masters, never created. */
+const RETIRED: ReadonlySet<LookupCategory> = new Set(['PO_TYPE']);
+
+const COLUMN_L_ONLY = 'Indent Types come from Item Master column L: add or correct the type in that column, '
+  + 'and the next Item Master sync brings it in. Only the description and sort order can be changed here.';
+const PO_TYPE_RETIRED = "PO Type is retired: a purchase order's type is the Indent Type of its indents. "
+  + 'Older PO Types stay readable on the orders that carry them.';
+
 /** Which master tables reference a lookup — used to protect in-use values. */
 const REFERENCES: { table: string; column: string; label: string }[] = [
   { table: 'items', column: 'item_type_id', label: 'items' },
@@ -83,7 +95,19 @@ const REFERENCES: { table: string; column: string; label: string }[] = [
   { table: 'purchase_indent_headers', column: 'cost_centre_id', label: 'purchase indents' },
   { table: 'purchase_indent_lines', column: 'uom_id', label: 'indent lines' },
   { table: 'purchase_order_headers', column: 'po_type_id', label: 'purchase orders' },
+  { table: 'purchase_order_headers', column: 'indent_type_id', label: 'purchase orders' },
   { table: 'purchase_order_lines', column: 'uom_id', label: 'purchase order lines' },
+  // Machine on indent / PO lines and URS forms (migration 148).
+  { table: 'purchase_indent_lines', column: 'machine_id', label: 'indent lines' },
+  { table: 'purchase_indent_lines', column: 'machine_department_id', label: 'indent lines' },
+  { table: 'purchase_order_lines', column: 'machine_id', label: 'purchase order lines' },
+  { table: 'purchase_order_lines', column: 'machine_department_id', label: 'purchase order lines' },
+  { table: 'urs_forms', column: 'machine_id', label: 'URS forms' },
+  { table: 'urs_forms', column: 'machine_department_id', label: 'URS forms' },
+  { table: 'urs_forms', column: 'supplier1_uom_id', label: 'URS forms' },
+  { table: 'urs_forms', column: 'supplier2_uom_id', label: 'URS forms' },
+  { table: 'grn_headers', column: 'indent_type_id', label: 'GRNs' },
+  { table: 'grn_headers', column: 'grn_type_id', label: 'GRNs' },
   { table: 'grn_lines', column: 'uom_id', label: 'GRN lines' },
   { table: 'users', column: 'department_id', label: 'users' },
   { table: 'lookups', column: 'parent_id', label: 'sub-groups' },
@@ -126,6 +150,9 @@ router.get(
         parentCategory: PARENT_OF[c] ?? null,
         total: Number(map.get(c)?.n ?? 0),
         active: Number(map.get(c)?.active ?? 0),
+        retired: RETIRED.has(c),
+        // INDENT_TYPE is maintained by the Item Master sync from column L (read-only here).
+        source: c === 'INDENT_TYPE' ? 'ITEM_MASTER_COLUMN_L' : null,
       })),
     );
   }),
@@ -138,77 +165,57 @@ router.get(
 router.get(
   '/options',
   asyncHandler(async (_req, res) => {
-    const rows = await query<{
-      id: number; category: string; code: string; name: string; parent_id: number | null; extra: Record<string, unknown> | null;
-    }>(
-      `SELECT id, category, code, name, parent_id, extra
-         FROM lookups
-        WHERE deleted_at IS NULL AND is_active = TRUE
-        ORDER BY category, sort_order, name`,
-    );
+    const grouped = await appCache.getOrSet(
+      'lookups:options',
+      async () => {
+        const rows = await query<{
+          id: number; category: string; code: string; name: string; parent_id: number | null; extra: Record<string, unknown> | null;
+        }>(
+          `SELECT id, category, code, name, parent_id, extra
+             FROM lookups
+            WHERE deleted_at IS NULL AND is_active = TRUE
+            ORDER BY category, sort_order, name`,
+        );
 
-    const grouped: Record<string, { id: number; code: string; name: string; parentId: number | null; extra?: Record<string, unknown> | null }[]> = {};
-    for (const c of LOOKUP_CATEGORIES) grouped[c] = [];
-    for (const r of rows) {
-      const isUom = r.category === 'UOM';
-      (grouped[r.category] ??= []).push({
-        id: Number(r.id),
-        code: isUom ? toShortUom(r.code) : r.code,
-        name: isUom ? toShortUom(r.name || r.code) : r.name,
-        parentId: r.parent_id === null ? null : Number(r.parent_id),
-        extra: r.extra ?? null,
-      });
-    }
+        const out: Record<string, { id: number; code: string; name: string; parentId: number | null; extra?: Record<string, unknown> | null }[]> = {};
+        for (const c of LOOKUP_CATEGORIES) out[c] = [];
+        for (const r of rows) {
+          const isUom = r.category === 'UOM';
+          (out[r.category] ??= []).push({
+            id: Number(r.id),
+            code: isUom ? toShortUom(r.code) : r.code,
+            name: isUom ? toShortUom(r.name || r.code) : r.name,
+            parentId: r.parent_id === null ? null : Number(r.parent_id),
+            extra: r.extra ?? null,
+          });
+        }
+        return out;
+      },
+      15 * 60 * 1000,
+      CACHE_NS.LOOKUPS,
+    );
     sendOk(res, grouped, { generatedAt: new Date().toISOString() });
   }),
 );
 
-/* ── GET /lookups/users — lightweight user list for employee and HOD filter dropdowns ──── */
+/* ── GET /lookups/employees, /lookups/users — the shared employee list ───────────────────────
+ * Owner, 2-Dec: every Employee / Requested By / HOD picker and filter reads ONE source of unique
+ * employees (domain/employees.ts): /employees is the whole list, active first (filters over
+ * historical documents); /users its active part (forms). The former /requesters list, which
+ * added each sheet-typed name again under a made-up negative id, is gone: nothing read it. */
+
+router.get(
+  '/employees',
+  asyncHandler(async (_req, res) => {
+    sendOk(res, await listEmployees(), { generatedAt: new Date().toISOString() });
+  }),
+);
 
 router.get(
   '/users',
   asyncHandler(async (_req, res) => {
-    const rows = await query<{
-      id: number;
-      employee_id: string;
-      employee_name: string;
-      department_id: number | null;
-      department_name: string | null;
-      is_hod: boolean;
-    }>(
-      `SELECT u.id, u.employee_id, u.employee_name, u.department_id, d.name AS department_name,
-              (
-                EXISTS (
-                  SELECT 1 FROM lookups dept
-                  WHERE dept.category = 'DEPARTMENT'
-                    AND dept.deleted_at IS NULL
-                    AND (
-                      (dept.extra->>'hodUserId')::bigint = u.id OR
-                      (dept.extra->>'secondaryHodUserId')::bigint = u.id
-                    )
-                ) OR EXISTS (
-                  SELECT 1 FROM user_roles ur
-                  JOIN roles r ON r.id = ur.role_id
-                  WHERE ur.user_id = u.id AND r.code = 'HOD'
-                )
-              ) AS is_hod
-         FROM users u
-         LEFT JOIN lookups d ON d.id = u.department_id AND d.deleted_at IS NULL
-        WHERE u.deleted_at IS NULL AND u.is_active = TRUE
-        ORDER BY u.employee_name ASC`,
-    );
-    sendOk(
-      res,
-      rows.map((r) => ({
-        id: Number(r.id),
-        employeeId: r.employee_id,
-        employeeName: r.employee_name,
-        departmentId: r.department_id ? Number(r.department_id) : null,
-        departmentName: r.department_name ?? null,
-        isHod: Boolean(r.is_hod),
-      })),
-      { generatedAt: new Date().toISOString() },
-    );
+    const active = (await listEmployees()).filter((e) => e.isActive);
+    sendOk(res, active, { generatedAt: new Date().toISOString() });
   }),
 );
 
@@ -226,6 +233,65 @@ const SORTABLE: Record<string, string> = {
   createdAt: 'l.created_at',
   updatedAt: 'l.updated_at',
 };
+
+/* ── GET /lookups/indent-types/item-master — the Indent Type dropdown ──────────────────────
+ * Exactly the distinct Indent Types Item Master column L gives active items, with item counts
+ * (domain/item-master-indent-types.ts). `?withHistory=true` adds the types documents carry that
+ * column L no longer gives — indents, and the POs and GRNs whose type is their indents' type —
+ * for list filters over historical documents (never offered for a new indent). `itemTypeRule`
+ * says how the indent form treats unclassified items. Registered before /:category so it is not
+ * read as one. */
+
+const itemMasterTypesQuery = z.object({ withHistory: z.enum(['true', 'false']).optional() });
+
+router.get(
+  '/indent-types/item-master',
+  validateQuery(itemMasterTypesQuery),
+  asyncHandler(async (_req, res) => {
+    const withHistory = parsedQuery<z.infer<typeof itemMasterTypesQuery>>(res).withHistory === 'true';
+    const result = await appCache.getOrSet(
+      `items:indent-types:item-master:${withHistory ? 'history' : 'current'}`,
+      async () => {
+        const { summary, rule } = await withTransaction(async (tx) => ({
+          summary: await listItemMasterIndentTypes(tx), rule: await itemTypeRule(tx),
+        }));
+        let history: Array<{ id: number; code: string; name: string; indentCount: number; documentCount: number }> = [];
+        if (withHistory) {
+          const current = new Set(summary.types.map((t) => t.id));
+          const rows = await query<{ id: number; code: string; name: string; indent_count: string; document_count: string }>(
+            `SELECT l.id, l.code, btrim(l.name) AS name,
+                    count(*) FILTER (WHERE d.kind = 'INDENT') AS indent_count, count(*) AS document_count
+               FROM (SELECT 'INDENT' AS kind, indent_type_id AS type_id FROM purchase_indent_headers
+                     UNION ALL SELECT 'PO', COALESCE(indent_type_id, po_type_id) FROM purchase_order_headers
+                     UNION ALL SELECT 'GRN', indent_type_id FROM grn_headers) d
+               JOIN lookups l ON l.id = d.type_id
+              WHERE l.deleted_at IS NULL
+              GROUP BY l.id, l.code, l.name
+              ORDER BY upper(btrim(l.name)), l.id`,
+          );
+          history = rows
+            .filter((r) => !current.has(Number(r.id)))
+            .map((r) => ({
+              id: Number(r.id), code: r.code, name: r.name,
+              indentCount: Number(r.indent_count), documentCount: Number(r.document_count),
+            }));
+        }
+        return { ...summary, history, itemTypeRule: rule };
+      },
+      5 * 60 * 1000,
+      CACHE_NS.ITEMS,
+    );
+    sendOk(res, result.types, {
+      generatedAt: new Date().toISOString(),
+      source: 'ITEM_MASTER_COLUMN_L',
+      activeItems: result.activeItems,
+      classifiedItems: result.classifiedItems,
+      unclassifiedItems: result.unclassifiedItems,
+      itemTypeRule: result.itemTypeRule,
+      history: result.history,
+    });
+  }),
+);
 
 router.get(
   '/:category',
@@ -315,6 +381,9 @@ router.post(
     if (!parsedCategory.success) throw NotFoundError('Master category');
     const category = parsedCategory.data;
     const body = req.body as z.infer<typeof upsertSchema>;
+    // Owner directive 2026-12-01: Indent Types only come from Item Master column L; PO Type is retired.
+    if (category === 'INDENT_TYPE') throw ConflictError(COLUMN_L_ONLY);
+    if (RETIRED.has(category)) throw ConflictError(PO_TYPE_RETIRED);
 
     await assertParentValid(category, body.parentId);
 
@@ -334,6 +403,8 @@ router.post(
     });
 
     const full = await queryOne('SELECT * FROM lookups WHERE id = $1', [created?.id]);
+    invalidateLookupCache();
+    appCache.invalidateNamespace(CACHE_NS.ITEMS); // p4-itype: the Item Master Indent Type list carries lookup names
     sendCreated(res, full);
   }),
 );
@@ -348,13 +419,19 @@ router.put(
     const id = idParam(req);
     const body = req.body as z.infer<typeof upsertSchema>;
 
-    const before = await queryOne<{ category: string; code: string; name: string; is_system: boolean }>(
+    const before = await queryOne<{ category: string; code: string; name: string; is_system: boolean; is_active: boolean }>(
       'SELECT * FROM lookups WHERE id = $1 AND deleted_at IS NULL',
       [id],
     );
     if (!before) throw NotFoundError('Master value');
 
     const category = before.category as LookupCategory;
+    // Column L decides an Indent Type's name and whether it is on (the sync aligns it every run).
+    if (category === 'INDENT_TYPE'
+      && (body.name !== before.name.trim() || body.code.toUpperCase() !== before.code.trim().toUpperCase()
+        || body.isActive !== before.is_active)) {
+      throw ConflictError(COLUMN_L_ONLY);
+    }
     await assertParentValid(category, body.parentId);
     if (body.parentId === id) {
       throw ValidationError('A value cannot be its own parent.', [{ field: 'parentId', message: 'Invalid parent.' }]);
@@ -379,6 +456,8 @@ router.put(
       });
     });
 
+    invalidateLookupCache();
+    appCache.invalidateNamespace(CACHE_NS.ITEMS); // p4-itype: the Item Master Indent Type list carries lookup names
     sendOk(res, await queryOne('SELECT * FROM lookups WHERE id = $1', [id]));
   }),
 );
@@ -397,6 +476,8 @@ router.delete(
       [id],
     );
     if (!before) throw NotFoundError('Master value');
+    // The Item Master sync switches Indent Types on and off from column L and never deletes one.
+    if (before.category === 'INDENT_TYPE') throw ConflictError(COLUMN_L_ONLY);
     if (before.is_system) {
       throw ConflictError('Standard system values cannot be deleted. You can deactivate them instead.');
     }
@@ -433,6 +514,8 @@ router.delete(
       return { deleted: true, message: `"${before.name}" has been deleted.` };
     });
 
+    invalidateLookupCache();
+    appCache.invalidateNamespace(CACHE_NS.ITEMS); // p4-itype: the Item Master Indent Type list carries lookup names
     sendOk(res, result);
   }),
 );

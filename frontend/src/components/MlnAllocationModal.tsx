@@ -14,8 +14,9 @@ import { useState, useEffect, useMemo } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { CheckCircle2, AlertCircle, RotateCcw } from 'lucide-react';
 import { api } from '../lib/api';
-import { Modal, Button, Input, Badge, LoadingBlock, ErrorState } from './ui';
+import { Modal, Button, QtyInput, Badge, LoadingBlock, ErrorState } from './ui';
 import { qty, formatDate, toShortUom } from '../lib/format';
+import { compareQty, minusQty, plainQty, qtyUnits, quantityProblem, sumQty, takeFromLots } from '../lib/quantity';
 
 export interface EligibleMlnDto {
   mlnId: number;
@@ -71,7 +72,7 @@ export function MlnAllocationModal({
   initialAllocations,
   onConfirm,
 }: MlnAllocationModalProps) {
-  const reqQtyNum = Number(targetIssueQty) || 0;
+  const reqQty = plainQty(targetIssueQty);
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['item-eligible-mlns', itemId],
@@ -92,23 +93,16 @@ export function MlnAllocationModal({
   const [mode, setMode] = useState<'FIFO' | 'MANUAL'>('FIFO');
   const [allocations, setAllocations] = useState<Record<string, string>>({});
 
-  const mlns = data?.mlns ?? [];
+  // One array per answer: a fresh [] on every render while loading re-ran the FIFO and the
+  // initialising effect on every render.
+  const mlns = useMemo(() => data?.mlns ?? [], [data]);
   const isInteger = data?.isIntegerUom ?? false;
 
-  // Compute FIFO auto-allocation
-  const computeFifo = useMemo(() => {
-    let remaining = reqQtyNum;
-    const res: Record<string, string> = {};
-    for (const m of mlns) {
-      if (remaining <= 0) break;
-      const avail = Number(m.availableQty);
-      if (avail <= 0) continue;
-      const toTake = Math.min(avail, remaining);
-      res[m.mlnNo] = String(toTake);
-      remaining -= toTake;
-    }
-    return res;
-  }, [mlns, reqQtyNum]);
+  // FIFO auto-allocation: exact, oldest lot first (lib/quantity.ts takeFromLots, lines F8)
+  const computeFifo = useMemo(
+    () => takeFromLots(mlns.map((m) => ({ key: m.mlnNo, available: m.availableQty })), reqQty),
+    [mlns, reqQty],
+  );
 
   // Initialise on open or data load
   useEffect(() => {
@@ -134,59 +128,45 @@ export function MlnAllocationModal({
     }
   };
 
+  // Each box keeps exactly what is typed: "0" (the first key of "0.5") used to delete the entry
+  // and clear the box (lines F8). Empty and zero entries are dropped only when confirming.
   const handleQtyChange = (mlnNo: string, val: string) => {
-    setAllocations((prev) => {
-      const next = { ...prev };
-      if (val === '' || Number(val) <= 0) {
-        delete next[mlnNo];
-      } else {
-        next[mlnNo] = val;
-      }
-      return next;
-    });
+    setAllocations((prev) => ({ ...prev, [mlnNo]: val }));
   };
 
-  // Total allocated
-  const totalAllocated = useMemo(() => {
-    return Object.values(allocations).reduce((sum, v) => sum + (Number(v) || 0), 0);
-  }, [allocations]);
-
-  const diff = Math.round((totalAllocated - reqQtyNum) * 10000) / 10000;
-  const isMatched = Math.abs(diff) < 0.0001 && totalAllocated > 0;
+  // Total allocated, exact (lib/quantity.ts)
+  const totalAllocated = useMemo(() => sumQty(Object.values(allocations)), [allocations]);
+  const diff = minusQty(totalAllocated, reqQty);
+  const isMatched = compareQty(diff, 0) === 0 && compareQty(totalAllocated, 0) > 0;
 
   // Validation
   const validationError = useMemo(() => {
-    if (totalAllocated === 0 && reqQtyNum > 0) {
+    for (const [mlnNo, qStr] of Object.entries(allocations)) {
+      if (qStr.trim() === '' || qtyUnits(qStr) === 0n) continue;
+      const problem = quantityProblem(qStr, { wholeUnits: isInteger, unitLabel: toShortUom(uomCode || data?.uomCode) });
+      if (problem) return `MLN ${mlnNo}: ${problem}`;
+      const m = mlns.find((x) => x.mlnNo === mlnNo);
+      if (m && compareQty(qStr, m.availableQty) > 0) {
+        return `MLN ${mlnNo}: Allocation ${qty(qStr)} exceeds available ${qty(m.availableQty)}.`;
+      }
+    }
+    if (compareQty(totalAllocated, 0) === 0 && compareQty(reqQty, 0) > 0) {
       return 'No quantity allocated to any MLN.';
     }
-    if (Math.abs(diff) >= 0.0001) {
-      if (diff > 0) {
-        return `Allocated quantity (${qty(totalAllocated)}) exceeds required quantity (${qty(reqQtyNum)}) by ${qty(diff)}.`;
-      }
-      return `Allocated quantity (${qty(totalAllocated)}) is short by ${qty(Math.abs(diff))} of required (${qty(reqQtyNum)}).`;
+    if (compareQty(diff, 0) > 0) {
+      return `Allocated quantity (${qty(totalAllocated)}) exceeds required quantity (${qty(reqQty)}) by ${qty(diff)}.`;
     }
-
-    for (const [mlnNo, qStr] of Object.entries(allocations)) {
-      const q = Number(qStr);
-      const m = mlns.find((x) => x.mlnNo === mlnNo);
-      if (!m) continue;
-      const avail = Number(m.availableQty);
-      if (q > avail) {
-        return `MLN ${mlnNo}: Allocation ${qty(q)} exceeds available ${qty(avail)}.`;
-      }
-      if (isInteger && !Number.isInteger(q)) {
-        return `MLN ${mlnNo}: ${toShortUom(uomCode || data?.uomCode)} requires whole number quantities.`;
-      }
+    if (compareQty(diff, 0) < 0) {
+      return `Allocated quantity (${qty(totalAllocated)}) is short by ${qty(minusQty(reqQty, totalAllocated))} of required (${qty(reqQty)}).`;
     }
-
     return null;
-  }, [totalAllocated, reqQtyNum, diff, allocations, mlns, isInteger, uomCode, data?.uomCode]);
+  }, [totalAllocated, reqQty, diff, allocations, mlns, isInteger, uomCode, data?.uomCode]);
 
   const handleConfirm = () => {
     if (validationError) return;
     const result: MlnAllocationSelection[] = Object.entries(allocations)
-      .filter(([_, q]) => Number(q) > 0)
-      .map(([mlnNo, q]) => ({ mlnNo, qty: String(q) }));
+      .filter(([, q]) => compareQty(q, 0) > 0)
+      .map(([mlnNo, q]) => ({ mlnNo, qty: plainQty(q) }));
     onConfirm(result);
     onClose();
   };
@@ -196,18 +176,18 @@ export function MlnAllocationModal({
       open={open}
       onClose={onClose}
       title="MLN Stock Allocation"
-      subtitle={`${itemCode} — ${itemDescription || ''} · Required: ${qty(reqQtyNum)} ${toShortUom(uomCode || data?.uomCode)}`}
+      subtitle={`${itemCode} — ${itemDescription || ''} · Required: ${qty(reqQty)} ${toShortUom(uomCode || data?.uomCode)}`}
       size="lg"
       footer={
         <>
           <div style={{ marginRight: 'auto', display: 'flex', alignItems: 'center', gap: 8 }}>
             {isMatched ? (
               <Badge tone="success" icon={<CheckCircle2 size={13} />}>
-                Allocated: {qty(totalAllocated)} / {qty(reqQtyNum)}
+                Allocated: {qty(totalAllocated)} / {qty(reqQty)}
               </Badge>
             ) : (
               <Badge tone="danger" icon={<AlertCircle size={13} />}>
-                Allocated: {qty(totalAllocated)} / {qty(reqQtyNum)} ({diff > 0 ? `+${qty(diff)}` : qty(diff)})
+                Allocated: {qty(totalAllocated)} / {qty(reqQty)} ({compareQty(diff, 0) > 0 ? `+${qty(diff)}` : qty(diff)})
               </Badge>
             )}
           </div>
@@ -283,7 +263,7 @@ export function MlnAllocationModal({
               <tbody>
                 {mlns.map((m) => {
                   const allocVal = allocations[m.mlnNo] ?? '';
-                  const hasAlloc = Number(allocVal) > 0;
+                  const hasAlloc = compareQty(allocVal, 0) > 0;
                   return (
                     <tr
                       key={m.mlnNo}
@@ -307,18 +287,14 @@ export function MlnAllocationModal({
                         <span style={{ fontWeight: 600 }}>{qty(m.availableQty)}</span>
                       </td>
                       <td className="right">
-                        <Input
-                          numeric
-                          type="number"
+                        <QtyInput
                           integerOnly={isInteger}
-                          step={isInteger ? 1 : '0.0001'}
-                          min="0"
-                          max={m.availableQty}
                           disabled={mode === 'FIFO'}
                           className="input-sm"
                           style={{ textAlign: 'right', width: '100%' }}
                           value={allocVal}
                           placeholder="0"
+                          aria-label={`Issue quantity from ${m.mlnNo}`}
                           onChange={(e) => handleQtyChange(m.mlnNo, e.target.value)}
                         />
                       </td>

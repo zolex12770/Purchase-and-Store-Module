@@ -13,6 +13,7 @@ import { ExternalLink } from 'lucide-react';
 import { api } from '../lib/api';
 import { Drawer, Button, StatusBadge, DetailItem, DetailGrid, EmptyState, ErrorState, LoadingBlock } from './ui';
 import { money, qty, formatDate, text } from '../lib/format';
+import { withFy } from '../lib/financialYear';
 
 export type DocumentType = 'indent' | 'po' | 'grn';
 
@@ -45,7 +46,8 @@ export function DocumentQuickViewModal({ type, id, onClose }: { type: DocumentTy
 
   const d = detail.data;
   const lines = (d?.lines as Record<string, unknown>[] | undefined) ?? [];
-  const docNo = d ? String(d[`${type}_no`] ?? '') : '';
+  // p8: 'Z/RM/00275 · FY 2026-27' (numbers restart every 1 April).
+  const docNo = d ? withFy(String(d[`${type}_no`] ?? ''), (d.financial_year as string | null | undefined) ?? null) : '';
 
   return (
     <Drawer
@@ -88,7 +90,7 @@ export function DocumentQuickViewModal({ type, id, onClose }: { type: DocumentTy
             <div style={{ marginBottom: 'var(--space-5)' }}><DetailGrid cols={3}>
               <DetailItem label="Date">{formatDate(String(d.po_date))}</DetailItem>
               <DetailItem label="Supplier">{text(d.supplier_name as string)}</DetailItem>
-              <DetailItem label="PO type">{text(d.po_type_name as string)}</DetailItem>
+              <DetailItem label="Indent type">{text(d.po_type_name as string)}</DetailItem>
               <DetailItem label="Payment terms">{text(d.payment_terms as string)}</DetailItem>
               <DetailItem label="Indent(s)">
                 {text(((d.sourceIndents as { indentNo: string }[] | undefined) ?? []).map((s) => s.indentNo).join(', '))}

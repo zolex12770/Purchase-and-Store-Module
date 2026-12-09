@@ -17,6 +17,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+import { secondApproverToken } from './second-approver.js';
+import { typeLookup } from './type-lookups.js';
 import type { Express } from 'express';
 
 process.env.NODE_ENV = 'test';
@@ -68,6 +70,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   query = db.query as Q;
   app = createApp();
   adminToken = (await request(app).post(api('/auth/login')).send({ employeeId: '10221', password: 'Admin@12345' })).body.data.accessToken as string;
@@ -81,7 +85,7 @@ beforeAll(async () => {
     expect(r.status, JSON.stringify(r.body)).toBe(201);
     return r.body.data.id as number;
   };
-  const indentTypeId = await mk('INDENT_TYPE', 'IHC-IT', 'IHC Regular');
+  const indentTypeId = await typeLookup('INDENT_TYPE', 'IHC-IT', 'IHC Regular');
   const departmentId = await mk('DEPARTMENT', 'IHC-D', 'IHC Dept');
   const costCentreId = await mk('COST_CENTRE', 'IHC-CC', 'IHC Cost Centre');
   const sup = await request(app).post(api('/suppliers')).set(auth(adminToken))
@@ -149,7 +153,7 @@ beforeAll(async () => {
   const reqDetail = (await request(app).get(api(`/requisitions/${reqId}`)).set(auth(adminToken))).body.data as Json;
   docs.requisitionNo = reqDetail.requisition_no;
   docs.requisitionLineId = (reqDetail.lines as Json[])[0]!.requisition_line_id;
-  expect((await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({})).status).toBe(200);
+  expect((await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({})).status).toBe(200);
   const issue = await request(app).post(api(`/requisitions/${reqId}/issue`)).set(auth(adminToken))
     .send({ lines: [{ requisitionLineId: docs.requisitionLineId, issueQty: 2 }] });
   expect(issue.status, JSON.stringify(issue.body)).toBe(201);

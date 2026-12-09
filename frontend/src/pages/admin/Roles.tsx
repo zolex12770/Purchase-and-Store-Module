@@ -15,6 +15,9 @@ import {
   Button, Card, CardBody, Modal, Field, Input, Textarea, Checkbox, Badge, ConfirmDialog, LoadingBlock, EmptyState, Drawer, SectionTitle, DetailItem, DetailGrid,
 } from '../../components/ui';
 import { count, text } from '../../lib/format';
+// p2-rbac: role × permission matrix
+import { Segmented } from '../../components/ui';
+import RolePermissionMatrix from './RolePermissionMatrix';
 
 interface RoleRow {
   id: number;
@@ -57,6 +60,7 @@ export default function Roles() {
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [detailId, setDetailId] = useState<number | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<RoleRow | null>(null);
+  const [view, setView] = useState<'cards' | 'matrix'>('cards'); // p2-rbac
 
   const roles = useQuery({ queryKey: ['roles'], queryFn: () => api.get<RoleRow[]>('/roles') });
   const modules = useQuery({
@@ -150,10 +154,15 @@ export default function Roles() {
         }
       />
 
-      {roles.isLoading ? (
+      {/* p2-rbac: role × permission matrix (directive 7.4) beside the role cards */}
+      <div style={{ marginBottom: 'var(--sp-3)' }}>
+        <Segmented ariaLabel="Roles view" size="sm" value={view} onChange={(v) => setView(v as 'cards' | 'matrix')}
+                   options={[{ value: 'cards', label: 'Role cards' }, { value: 'matrix', label: 'Permissions matrix' }]} />
+      </div>
+      {view === 'matrix' ? <RolePermissionMatrix /> : roles.isLoading ? (
         <LoadingBlock />
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(310px, 1fr))', gap: 'var(--sp-4)' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(310px, 100%), 1fr))', gap: 'var(--sp-4)' }}>
           {(roles.data ?? []).map((r) => (
             <Card key={r.id} onClick={() => setDetailId(r.id)}>
               <CardBody>

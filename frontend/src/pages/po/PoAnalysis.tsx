@@ -28,7 +28,7 @@ export default function PoAnalysis() {
       dimensions={[
         { key: 'supplier', label: 'Supplier', param: 'supplierId' },
         { key: 'item', label: 'Item', param: 'itemId' },
-        { key: 'poType', label: 'PO Type', param: 'poTypeId' },
+        { key: 'poType', label: 'Indent Type', param: 'poTypeId' },
         { key: 'department', label: 'Department', param: 'departmentId' },
         { key: 'costCentre', label: 'Cost Centre', param: 'costCentreId' },
         { key: 'mainGroup', label: 'Item Group', param: 'mainGroupId' },

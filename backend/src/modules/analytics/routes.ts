@@ -19,6 +19,7 @@ import {
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { METRICS, METRIC_BY_KEY, AGEING_BUCKETS, ageingCase } from '../../domain/metrics.js';
 import { dec, shareOf, pctChange } from '../../domain/money.js';
+import { grnLineTotalSql } from '../../domain/grn-value.js';
 import { ValidationError } from '../../core/errors.js';
 import {
   buildPoFilter, poLineScope, poListTotals, pendingLineSql, PO_ROWS_FROM, type PoListFilter,
@@ -27,6 +28,7 @@ import { buildGrnFilter, grnLineScope, grnListTotals, GRN_FROM, type GrnListFilt
 import {
   buildIndentFilter, indentLineScope, indentListTotals, type IndentListFilter,
 } from '../indent/routes.js';
+import { poLineOverdueSql, totalsByUom } from '../../domain/pending.js';
 
 const router = Router();
 
@@ -103,7 +105,9 @@ function indentHeaderFilter(f: UniversalFilter): SqlBuilder {
  */
 function grnLineFilter(f: UniversalFilter): SqlBuilder {
   const q = grnQuery(f, { status: ['POSTED'] });
-  return linesOf(buildGrnFilter(q), (where) => `gl.grn_id IN (SELECT g.id ${GRN_FROM} ${where})`, (b) => grnLineScope(q, b, 'gl'));
+  return linesOf(buildGrnFilter(q), (where) => `gl.grn_id IN (SELECT g.id ${GRN_FROM} ${where})`, (b) => grnLineScope(q, b, 'gl'))
+    // A line removed from its GRN (migration 147) is not a receipt; grnListTotals leaves it out too.
+    .addRaw('gl.voided_at IS NULL');
 }
 
 /** Requisition HEADER filter (alias `h`, joined to `b` = v_requisition_header_balance where needed). */
@@ -123,6 +127,10 @@ function requisitionHeaderFilter(f: UniversalFilter): SqlBuilder {
   if (f.itemId?.length) {
     const p = b.push(f.itemId);
     b.addRaw(`EXISTS (SELECT 1 FROM requisition_lines l WHERE l.requisition_id = h.id AND l.item_id = ANY(${p}))`);
+  }
+  if (f.uomId?.length) {
+    const p = b.push(f.uomId);
+    b.addRaw(`EXISTS (SELECT 1 FROM requisition_lines l WHERE l.requisition_id = h.id AND l.uom_id = ANY(${p}))`);
   }
   return b;
 }
@@ -199,6 +207,16 @@ router.get(
     const indentAll = await indentListTotals(indentQuery(f, { excludeCancelled: 'true' }));
     const indentPending = await indentListTotals(indentQuery(f, { status: ['PENDING_APPROVAL'] }));
     const indentAwaitingPo = await indentListTotals(indentQuery(f, { eligibleOnly: 'true' }));
+    const iov = indentLineFilter(f);
+    iov.addRaw('v.overdue = TRUE');
+    const [indentOverdueRow] = await query<{ n: string }>(
+      `SELECT COUNT(DISTINCT v.indent_id)::int AS n FROM v_indent_line_balance v ${iov.where()}`,
+      iov.params,
+    );
+    const indentOverdueByUom = await totalsByUom(
+      'v.uom_id', { qty: 'v.open_pending_qty' },
+      `FROM v_indent_line_balance v ${iov.where()}`, iov.params,
+    );
 
     /* GRN KPIs: '/grn?status=POSTED', purchase-order and direct receipts alike. */
     const grn = await grnListTotals(grnQuery(f, { status: ['POSTED'] }));
@@ -220,7 +238,8 @@ router.get(
              FROM po_indent_sources pis
              JOIN purchase_indent_headers ih ON ih.id = pis.indent_id
              JOIN purchase_order_lines pol   ON pol.id = pis.po_line_id
-             JOIN grn_lines gl               ON gl.po_line_id = pol.id
+             -- a line removed from its GRN (migration 147) is not a receipt
+             JOIN grn_lines gl               ON gl.po_line_id = pol.id AND gl.voided_at IS NULL
              JOIN grn_headers g              ON g.id = gl.grn_id AND g.status = 'POSTED'
             WHERE ih.submitted_at IS NOT NULL
               ${f.dateFrom ? 'AND g.grn_date >= $1' : ''}
@@ -233,24 +252,37 @@ router.get(
 
     /* Requisition-side aggregates (independent of the PO/Indent purchase chain). */
     const rb = requisitionHeaderFilter(f);
+    const reqUnit = f.uomId?.length ? ` AND lb.uom_id = ANY(${rb.push(f.uomId)})` : '';
     const [requisition] = await query<Record<string, string>>(
       `SELECT
-         COUNT(*)::int                                                        AS requisition_count,
-         COUNT(*) FILTER (WHERE h.status = 'PENDING_APPROVAL')::int           AS pending_hod,
-         COUNT(*) FILTER (WHERE b.hod_status = 'APPROVED')::int               AS hod_approved,
-         COUNT(*) FILTER (WHERE b.hod_status = 'REJECTED')::int               AS hod_rejected,
-         COUNT(*) FILTER (WHERE h.status = 'APPROVED')::int                   AS awaiting_issue,
-         COALESCE(SUM(b.total_requested_qty), 0)                             AS requested_qty,
-         COALESCE(SUM(b.total_issued_qty), 0)                                AS issued_qty,
-         COALESCE(SUM(b.total_pending_qty), 0)                               AS pending_qty,
-         COALESCE(SUM(b.total_excess_qty), 0)                                AS excess_qty,
+         COUNT(DISTINCT h.id)::int                                            AS requisition_count,
+         COUNT(DISTINCT h.id) FILTER (WHERE h.status = 'PENDING_APPROVAL')::int AS pending_hod,
+         COUNT(DISTINCT h.id) FILTER (WHERE b.hod_status = 'APPROVED')::int   AS hod_approved,
+         COUNT(DISTINCT h.id) FILTER (WHERE b.hod_status = 'REJECTED')::int   AS hod_rejected,
+         COUNT(DISTINCT h.id) FILTER (WHERE h.status = 'APPROVED')::int       AS awaiting_issue,
+         COALESCE(SUM(lb.requested_qty), 0)                                   AS requested_qty,
+         COALESCE(SUM(lb.issued_qty), 0)                                      AS issued_qty,
+         COALESCE(SUM(lb.pending_qty), 0)                                     AS pending_qty,
+         COALESCE(SUM(lb.excess_qty), 0)                                      AS excess_qty,
          COALESCE(AVG(EXTRACT(EPOCH FROM (h.hod_decided_at - h.submitted_at)) / 86400)
                   FILTER (WHERE h.hod_decided_at IS NOT NULL AND h.submitted_at IS NOT NULL), 0)
-                                                                               AS avg_approval_days
+                                                                              AS avg_approval_days
        FROM requisition_headers h
        JOIN v_requisition_header_balance b ON b.requisition_id = h.id
+       LEFT JOIN v_requisition_line_balance lb ON lb.requisition_id = h.id${reqUnit}
        ${rb.where()}`,
       rb.params,
+    );
+    const rub = requisitionHeaderFilter(f);
+    const reqUnitFilter = f.uomId?.length ? ` AND lb.uom_id = ANY(${rub.push(f.uomId)})` : '';
+    const reqByUom = await totalsByUom(
+      'lb.uom_id',
+      {
+        requestedQty: 'lb.requested_qty', issuedQty: 'lb.issued_qty',
+        pendingQty: 'lb.pending_qty', excessQty: 'lb.excess_qty',
+      },
+      `FROM requisition_headers h JOIN v_requisition_line_balance lb ON lb.requisition_id = h.id${reqUnitFilter} ${rub.where()}`,
+      rub.params,
     );
     // A reversed slip handed nothing out in the end, so it is not an issue transaction.
     const [requisitionIssues] = await query<{ n: string }>(
@@ -288,19 +320,22 @@ router.get(
 
     /* Assemble against the catalogue — a KPI is emitted only if it is declared in
        `domain/metrics.ts` AND the caller holds its permission. */
-    const values: Record<string, { value: string | number; previous?: string | number | null; changePct?: number | null }> = {
+    const uomSlice = (rows: typeof poAll.byUom, field: string) =>
+      rows.map((u) => ({ uomId: u.uomId, uom: u.uom, qty: String(u[field] ?? '0') })).filter((u) => Number(u.qty) !== 0);
+    const values: Record<string, { value: string | number; previous?: string | number | null; changePct?: number | null; byUom?: { uomId: number | null; uom: string | null; qty: string }[] }> = {
       po_value_total: { value: poAll.value, previous: previous?.po_value ?? null, changePct: previous ? pctChange(poAll.value, previous.po_value ?? 0) : null },
       po_count: { value: poAll.poCount, previous: previous ? Number(previous.po_count) : null, changePct: previous ? pctChange(poAll.poCount, previous.po_count ?? 0) : null },
-      po_qty_total: { value: poAll.totalPoQty, previous: previous?.po_qty ?? null, changePct: previous ? pctChange(poAll.totalPoQty, previous.po_qty ?? 0) : null },
+      po_qty_total: { value: poAll.totalPoQty, previous: previous?.po_qty ?? null, changePct: previous ? pctChange(poAll.totalPoQty, previous.po_qty ?? 0) : null, byUom: uomSlice(poAll.byUom, 'poQty') },
       po_avg_value: { value: poAll.poCount > 0 ? netValue.div(poAll.poCount).toFixed(2) : '0.00' },
       po_pending_value: { value: poPending.pending },
       po_pending_count: { value: poPending.poCount },
       po_completed_count: { value: poCompleted.poCount },
-      po_overdue_count: { value: poOverdue.poCount },
+      po_overdue_count: { value: poOverdue.poCount, byUom: uomSlice(poOverdue.byUom, 'pendingQty') },
       indent_count: { value: indentAll.indentCount },
       indent_pending_approval: { value: indentPending.indentCount },
       indent_pending_value: { value: indentPending.totalEstimatedValue },
-      indent_approved_open_qty: { value: indentAwaitingPo.totalPendingQty },
+      indent_approved_open_qty: { value: indentAwaitingPo.totalPendingQty, byUom: uomSlice(indentAwaitingPo.byUom, 'pendingQty') },
+      indent_overdue_count: { value: Number(indentOverdueRow?.n ?? 0), byUom: uomSlice(indentOverdueByUom, 'qty') },
       indent_rejection_rate: {
         value: Number(indent?.approved_count ?? 0) + Number(indent?.rejected_count ?? 0) > 0
           ? shareOf(indent?.rejected_count ?? 0, Number(indent?.approved_count ?? 0) + Number(indent?.rejected_count ?? 0))
@@ -308,9 +343,9 @@ router.get(
       },
       indent_avg_approval_days: { value: dec(indent?.avg_approval_days ?? 0).toDecimalPlaces(1).toNumber() },
       grn_count: { value: Number(grn.grn_count) },
-      grn_qty_total: { value: grn.total_qty },
+      grn_qty_total: { value: grn.total_qty, byUom: uomSlice(grn.byUom, 'qty') },
       grn_value_total: { value: grn.total_amount, previous: previous?.received_value ?? null, changePct: previous ? pctChange(grn.total_amount, previous.received_value ?? 0) : null },
-      grn_pending_qty: { value: poPending.totalPendingQty },
+      grn_pending_qty: { value: poPending.totalPendingQty, byUom: uomSlice(poPending.byUom, 'pendingQty') },
       grn_fulfilment_rate: { value: shareOf(poAll.totalReceivedQty, poAll.totalPoQty) },
       purchase_cycle_days: { value: dec(cycle?.days ?? 0).toDecimalPlaces(1).toNumber() },
       avg_discount_pct: { value: grossValue.isZero() ? 0 : shareOf(discountSavings, grossValue) },
@@ -323,10 +358,10 @@ router.get(
       requisition_hod_approved: { value: Number(requisition?.hod_approved ?? 0) },
       requisition_hod_rejected: { value: Number(requisition?.hod_rejected ?? 0) },
       requisition_awaiting_issue: { value: Number(requisition?.awaiting_issue ?? 0) },
-      requisition_requested_qty: { value: requisition?.requested_qty ?? '0' },
-      requisition_issued_qty: { value: requisition?.issued_qty ?? '0' },
-      requisition_pending_qty: { value: requisition?.pending_qty ?? '0' },
-      requisition_excess_qty: { value: requisition?.excess_qty ?? '0' },
+      requisition_requested_qty: { value: requisition?.requested_qty ?? '0', byUom: uomSlice(reqByUom, 'requestedQty') },
+      requisition_issued_qty: { value: requisition?.issued_qty ?? '0', byUom: uomSlice(reqByUom, 'issuedQty') },
+      requisition_pending_qty: { value: requisition?.pending_qty ?? '0', byUom: uomSlice(reqByUom, 'pendingQty') },
+      requisition_excess_qty: { value: requisition?.excess_qty ?? '0', byUom: uomSlice(reqByUom, 'excessQty') },
       requisition_avg_approval_days: { value: dec(requisition?.avg_approval_days ?? 0).toDecimalPlaces(1).toNumber() },
       requisition_issue_transaction_count: { value: Number(requisitionIssues?.n ?? 0) },
     };
@@ -365,7 +400,7 @@ router.get(
               SUM(v.amount)                     AS po_value,
               SUM(v.po_qty)                     AS po_qty,
               SUM(v.received_amount)            AS received_value,
-              SUM(v.pending_amount) FILTER (WHERE ${PENDING}) AS pending_value
+              SUM(v.open_pending_amount)        AS pending_value
          ${PO_LINE_FROM} ${pb.where()}
         GROUP BY 1 ORDER BY 1`,
       pb.params,
@@ -389,8 +424,10 @@ router.get(
       `SELECT to_char(date_trunc('${bucket}', g.grn_date), 'YYYY-MM-DD') AS period,
               COUNT(DISTINCT g.id)::int AS grn_count,
               SUM(gl.grn_qty)           AS grn_qty,
-              SUM(gl.amount)            AS grn_value
-         FROM grn_lines gl JOIN grn_headers g ON g.id = gl.grn_id
+              SUM(${grnLineTotalSql('gl', 'pol_v')}) AS grn_value
+         FROM grn_lines gl
+         JOIN grn_headers g ON g.id = gl.grn_id
+         LEFT JOIN purchase_order_lines pol_v ON pol_v.id = gl.po_line_id
          ${gs.where()}
         GROUP BY 1 ORDER BY 1`,
       gs.params,
@@ -505,10 +542,12 @@ const DIMENSIONS: Record<string, BreakdownDimension> = {
     join: 'JOIN items i ON i.id = v.item_id LEFT JOIN lookups it ON it.id = i.item_type_id',
     title: 'Item Type', drill: 'itemTypeId',
   },
+  // A PO's type is its indents' Indent Type, else an older PO's legacy PO type (owner,
+  // 2026-12-01 evening); the drill param keeps its name (the PO list filters both the same way).
   poType: {
-    id: 'v.po_type_id', label: "COALESCE(pt.name, 'Unspecified')",
-    join: 'LEFT JOIN lookups pt ON pt.id = v.po_type_id',
-    title: 'PO Type', drill: 'poTypeId',
+    id: 'COALESCE(v.indent_type_id, v.po_type_id)', label: "COALESCE(pit.name, pt.name, 'Unspecified')",
+    join: 'LEFT JOIN lookups pt ON pt.id = v.po_type_id LEFT JOIN lookups pit ON pit.id = v.indent_type_id',
+    title: 'Indent Type', drill: 'poTypeId',
   },
   status: {
     id: 'v.po_status', label: 'v.po_status',
@@ -555,7 +594,7 @@ router.get(
 
     const sortColumn = {
       value: 'SUM(v.amount)', qty: 'SUM(v.po_qty)',
-      count: 'COUNT(DISTINCT v.po_id)', pending: `SUM(v.pending_amount) FILTER (WHERE ${PENDING})`,
+      count: 'COUNT(DISTINCT v.po_id)', pending: 'SUM(v.open_pending_amount)',
     }[f.sortBy];
 
     const limit = b.push(f.limit);
@@ -569,8 +608,8 @@ router.get(
               SUM(v.amount)                       AS total_value,
               SUM(v.received_qty)                 AS received_qty,
               SUM(v.received_amount)              AS received_value,
-              SUM(v.pending_grn_qty) FILTER (WHERE ${PENDING}) AS pending_qty,
-              SUM(v.pending_amount)  FILTER (WHERE ${PENDING}) AS pending_value,
+              SUM(v.open_pending_qty)             AS pending_qty,
+              SUM(v.open_pending_amount)          AS pending_value,
               AVG(v.final_rate)                   AS avg_rate,
               AVG(v.discount_pct)                 AS avg_discount
          ${from} ${b.where()}
@@ -767,7 +806,7 @@ router.get(
       // The indent list's tiles (indentListTotals) over the same lines.
       measures: {
         total_qty: 'SUM(v.indent_qty)', total_value: 'SUM(v.estimated_value)',
-        ordered_qty: 'SUM(v.ordered_qty)', pending_qty: 'SUM(v.pending_qty)',
+        ordered_qty: 'SUM(v.ordered_qty)', pending_qty: 'SUM(v.open_pending_qty)',
       },
       valueSql: 'SUM(v.estimated_value)',
       qtySql: 'SUM(v.indent_qty)',
@@ -861,16 +900,17 @@ router.get(
     const key = req.params.dimension ?? '';
     const dim = dimensionOf(GRN_DIMENSIONS, key, 'GRN');
     const f = parsedQuery<z.infer<typeof moduleBreakdownSchema>>(res);
+    const grnTotalValueSql = `SUM(${grnLineTotalSql('gl', 'pol_v')})`;
     const { rows, totals } = await groupedBreakdown({
       dim,
       lines: () => grnLineFilter(f),
-      from: 'FROM grn_lines gl JOIN grn_headers g ON g.id = gl.grn_id',
+      from: 'FROM grn_lines gl JOIN grn_headers g ON g.id = gl.grn_id LEFT JOIN purchase_order_lines pol_v ON pol_v.id = gl.po_line_id',
       document: 'gl.grn_id',
       // The GRN list's tiles (grnListTotals) over the same lines.
-      measures: { total_qty: 'SUM(gl.grn_qty)', total_value: 'SUM(gl.amount)' },
-      valueSql: 'SUM(gl.amount)',
+      measures: { total_qty: 'SUM(gl.grn_qty)', total_value: grnTotalValueSql },
+      valueSql: grnTotalValueSql,
       qtySql: 'SUM(gl.grn_qty)',
-      sortSql: { value: 'SUM(gl.amount)', qty: 'SUM(gl.grn_qty)', count: 'COUNT(DISTINCT gl.grn_id)' }[f.sortBy],
+      sortSql: { value: grnTotalValueSql, qty: 'SUM(gl.grn_qty)', count: 'COUNT(DISTINCT gl.grn_id)' }[f.sortBy],
       limit: f.limit,
     });
     const grandTotal = totals.total_value ?? '0';
@@ -936,8 +976,8 @@ const REQUISITION_DIMENSIONS: Record<string, BreakdownDimension> = {
     join: 'LEFT JOIN lookups cc ON cc.id = h.cost_centre_id', title: 'Cost Centre', drill: 'costCentreId',
   },
   user: {
-    id: 'h.requester_user_id', label: "COALESCE(ru.employee_name, 'Unknown')",
-    join: 'LEFT JOIN users ru ON ru.id = h.requester_user_id', title: 'User / Requester', drill: 'userId',
+    id: 'h.created_by', label: "COALESCE(cu.employee_name, 'Unknown')",
+    join: 'LEFT JOIN users cu ON cu.id = h.created_by', title: 'User / Created By', drill: 'userId',
   },
 };
 
@@ -1087,8 +1127,8 @@ router.get(
         `SELECT ${ageingCase('(CURRENT_DATE - v.indent_date)::int')} AS bucket,
                 COUNT(*)::int                  AS line_count,
                 COUNT(DISTINCT v.indent_id)::int AS doc_count,
-                SUM(v.pending_qty)             AS pending_qty,
-                SUM(v.pending_qty * COALESCE(v.estimated_rate, 0)) AS pending_value
+                SUM(v.open_pending_qty)        AS pending_qty,
+                SUM(v.open_pending_qty * COALESCE(v.estimated_rate, 0)) AS pending_value
            FROM v_indent_line_balance v ${b.where()}
           GROUP BY 1`,
         b.params,
@@ -1114,8 +1154,8 @@ router.get(
       `SELECT ${ageingCase('(CURRENT_DATE - v.po_date)::int')} AS bucket,
               COUNT(*)::int                AS line_count,
               COUNT(DISTINCT v.po_id)::int AS doc_count,
-              SUM(v.pending_grn_qty)       AS pending_qty,
-              SUM(v.pending_amount)        AS pending_value
+              SUM(v.open_pending_qty)      AS pending_qty,
+              SUM(v.open_pending_amount)   AS pending_value
          ${PO_LINE_FROM} ${b.where()}
         GROUP BY 1`,
       b.params,
@@ -1153,11 +1193,9 @@ router.get(
               SUM(v.amount)                 AS total_value,
               SUM(v.po_qty)                 AS ordered_qty,
               SUM(v.received_qty)           AS received_qty,
-              SUM(v.pending_amount) FILTER (WHERE ${PENDING}) AS pending_value,
+              SUM(v.open_pending_amount)    AS pending_value,
               AVG(v.discount_pct)           AS avg_discount,
-              COUNT(*) FILTER (WHERE ${PENDING}
-                                 AND v.delivery_date IS NOT NULL
-                                 AND v.delivery_date < CURRENT_DATE)::int AS overdue_lines,
+              COUNT(*) FILTER (WHERE ${poLineOverdueSql('v')})::int AS overdue_lines,
               COUNT(*)::int                 AS total_lines,
               MAX(v.po_date)                AS last_po_date
          FROM v_po_line_balance v
@@ -1205,12 +1243,12 @@ router.get(
     const f = parsedQuery<UniversalFilter>(res);
 
     const [overdue] = await query<Record<string, string>>(
-      `SELECT COUNT(*)::int AS n, COALESCE(SUM(pending_amount), 0) AS value
+      `SELECT COUNT(*)::int AS n, COALESCE(SUM(v.open_pending_amount), 0) AS value
          FROM v_po_line_balance v
-        WHERE ${PENDING} AND v.delivery_date IS NOT NULL AND v.delivery_date < CURRENT_DATE`,
+        WHERE ${poLineOverdueSql('v')}`,
     );
     const [stale] = await query<Record<string, string>>(
-      `SELECT COUNT(*)::int AS n, COALESCE(SUM(pending_amount), 0) AS value
+      `SELECT COUNT(*)::int AS n, COALESCE(SUM(v.open_pending_amount), 0) AS value
          FROM v_po_line_balance v
         WHERE ${PENDING} AND (CURRENT_DATE - v.po_date) > 60`,
     );
@@ -1219,7 +1257,7 @@ router.get(
         WHERE status = 'PENDING_APPROVAL' AND (CURRENT_DATE - indent_date) > 7`,
     );
     const [unordered] = await query<Record<string, string>>(
-      `SELECT COUNT(DISTINCT indent_id)::int AS n, COALESCE(SUM(pending_qty * COALESCE(estimated_rate,0)), 0) AS value
+      `SELECT COUNT(DISTINCT indent_id)::int AS n, COALESCE(SUM(open_pending_qty * COALESCE(estimated_rate,0)), 0) AS value
          FROM v_indent_line_balance
         WHERE is_eligible_for_po AND (CURRENT_DATE - indent_date) > 30`,
     );

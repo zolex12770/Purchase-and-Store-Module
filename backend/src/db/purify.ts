@@ -298,6 +298,8 @@ export async function purgeNonProductionData(opts: {
 
     /* 5. Audit log. Retained by default: it is the record OF the purge. ---- */
     if (opts.keepAuditLogs === false) {
+      // audit_logs is append-only (migration 140); this explicit, opt-in purge is maintenance.
+      await txQuery(tx, "SELECT set_config('zolex.history_restore', 'on', true)");
       await del('audit_logs', 'DELETE FROM audit_logs');
     } else {
       const n = await txQueryOne<{ n: string }>(tx, 'SELECT COUNT(*) AS n FROM audit_logs');

@@ -145,6 +145,9 @@ beforeAll(async () => {
   await runMigrations({ silent: true });
   await seedSystem();
   query = db.query as Q;
+  // p2-sec: these tests exercise the sync itself, which runs only while Live Sync (google_sync.enabled,
+  // seeded OFF) is ON since commit f0d5d1c. The OFF refusal is pinned in its own test.
+  await query(`UPDATE app_settings SET value = 'true'::jsonb WHERE key = 'google_sync.enabled'`);
   syncGeneral = engine.syncCategoryFromSheet;
   rangesFor = engine.rangesFor;
 
@@ -372,9 +375,16 @@ describe('Inventory movements entered in the ERP', () => {
     expect(audit.length).toBe(1);
     const summary = await request(app).get(api('/inventory/categories/GENERAL/summary')).set(auth(adminToken));
     expect(summary.body.data.stats.erpInwardTxnCount).toBe(1);
-    // The next sync brings the Purchase stock back to the sheet figure — as a ledgered SHEET_SYNC entry.
-    await sync();
+    // Review 2-Dec: this dialog tells the user to enter the movement in the sheet register as well, so the
+    // sync follows the sheet for it (as before 1-Dec) instead of keeping it on top — that counted it twice.
+    const ledgerRows = (await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM stock_ledger`))[0].n;
+    const r = await sync();
     expect(await itemStock('TSYNC-A')).toBe(before);
+    expect((await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM stock_ledger`))[0].n).toBe(ledgerRows + 1);
+    expect((await query<{ txn_type: string; outward_qty: string }>(
+      `SELECT l.txn_type, l.outward_qty FROM stock_ledger l JOIN items i ON i.id = l.item_id WHERE i.item_code = 'TSYNC-A' ORDER BY l.id DESC LIMIT 1`,
+    ))[0]).toMatchObject({ txn_type: 'SHEET_SYNC' });
+    expect(r.purchaseStock.erpKept.map((k) => k.itemCode)).not.toContain('TSYNC-A');
     const recon = await request(app).get(api('/items/analysis/stock-reconciliation')).query({ search: 'TSYNC-A' }).set(auth(adminToken));
     expect(recon.body.data[0].mismatch).toBe(false);
   });
@@ -384,6 +394,392 @@ describe('Inventory movements entered in the ERP', () => {
       .send({ itemId: 999999, txnType: 'X', direction: 'IN', quantity: 1, uom: 'Nos' });
     expect(res.status).toBe(422);
     expect(res.body.error.message).toMatch(/not in the Purchase item master/);
+  });
+});
+
+/*
+ * Owner rule (2026-12-01): the sync never undoes an ERP movement. Target per item = sheet total + net
+ * ERP-origin movements the sheet does not show yet; movements since the 25-Nov cutover count, so the
+ * issue the 1-Dec 16:16 run undid (ST0127 x100, SHEET_SYNC +100) is restored by the first run.
+ */
+describe('ERP movements survive the sync', () => {
+  const nos = () => uomId('NOS');
+  async function addItem(code: string, sheetQty: number): Promise<number> {
+    const rows = await query<{ id: string }>(
+      `INSERT INTO items (item_code, item_description, inventory_category, live_stock_qty, is_active, uom_id)
+       VALUES ($1, $2, 'GENERAL', 0, TRUE, $3) RETURNING id`,
+      [code, `${code} purchase item`, await nos()],
+    );
+    sheet.stock.push({ code, opening: sheetQty, live: sheetQty });
+    await sync();
+    expect(await itemStock(code)).toBe(sheetQty);
+    return Number(rows[0].id);
+  }
+  const stockLine = (code: string) => sheet.stock.find((s) => s.code === code)!;
+  const erp = async <T>(fn: (tx: import('../db/index.js').Queryable) => Promise<T>): Promise<T> =>
+    (await import('../db/index.js')).withTransaction(fn);
+  const lastLedger = async (code: string) => (await query<{
+    txn_type: string; reference_no: string; inward: number; outward: number; balance: number; remarks: string | null;
+  }>(
+    `SELECT l.txn_type, l.reference_no, l.inward_qty::float8 AS inward, l.outward_qty::float8 AS outward,
+            l.balance_qty::float8 AS balance, l.remarks
+       FROM stock_ledger l JOIN items i ON i.id = l.item_id WHERE i.item_code = $1 ORDER BY l.id DESC LIMIT 1`,
+    [code],
+  ))[0];
+
+  it('a direct issue the sheet does not show is kept, and a later sheet change still moves the stock by that change', async () => {
+    const { issueDirectStoreLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-E', 50);
+    await erp((tx) => issueDirectStoreLine(tx, { item_id: id, uom_id: null }, '5',
+      { directIssueId: 9001, issueNo: 'DIR-TSYNC-1', issueDate: '2026-12-01', userId: null }));
+    expect(await itemStock('TSYNC-E')).toBe(45);
+
+    let r = await sync();
+    expect(await itemStock('TSYNC-E')).toBe(45);
+    expect(r.purchaseStock.erpKept).toContainEqual({
+      itemCode: 'TSYNC-E', sheetQty: 50, erpPending: -5, target: 45, changedBy: 0, documents: 'DIR-TSYNC-1 (DIRECT_ISSUE) -5',
+    });
+    expect((await lastLedger('TSYNC-E')).txn_type).toBe('DIRECT_ISSUE');
+
+    // The store books a receipt of 10 on the sheet: the stock follows the sheet's +10 and keeps the issue.
+    sheet.grn.push(grn('Dec-26', 'GRN-E1', '01-12-26', 'TSYNC-E', 10));
+    stockLine('TSYNC-E').live = 60;
+    r = await sync();
+    expect(r.reconciliation.mismatched).toBe(0);
+    expect(await itemStock('TSYNC-E')).toBe(55);
+    expect(await lastLedger('TSYNC-E')).toEqual({
+      txn_type: 'SHEET_SYNC', reference_no: r.runId, inward: 10, outward: 0, balance: 55,
+      remarks: 'Sheet 60 - 5 kept for ERP movement(s) since 25-Nov not confirmed on the sheet (DIR-TSYNC-1 (DIRECT_ISSUE) -5) = 55; ' +
+        'the sync keeps ERP movements instead of undoing them.',
+    });
+  });
+
+  it('restores an ERP issue an earlier sync undid (1-Dec: ST0127 x100), with a ledger remark and an audit row', async () => {
+    const { issueRequisitionLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-F', 1500);
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '100', {
+      requisitionId: 9002, requisitionNo: 'REQ-TSYNC-F', issueId: 9002, issueSlipNo: 'ISS-TSYNC-0001',
+      issueDate: '2026-12-01', requisitionLineId: 9002, userId: null,
+    }));
+    // What the 16:16 run of 1-Dec did before this fix: the sheet figure back, ledgered as SHEET_SYNC +100.
+    await query(`UPDATE items SET live_stock_qty = 1500 WHERE id = $1`, [id]);
+    await query(
+      `INSERT INTO stock_ledger (item_id, txn_type, reference_type, reference_no, inward_qty, outward_qty, balance_qty, location, txn_date)
+       VALUES ($1, 'SHEET_SYNC', 'INVENTORY_SYNC', 'INV-BEFORE-FIX', 100, 0, 1500, 'GENERAL sheet: General Item Live Stock', CURRENT_DATE)`,
+      [id],
+    );
+
+    const r = await sync();
+    expect(await itemStock('TSYNC-F')).toBe(1400);
+    expect(await lastLedger('TSYNC-F')).toMatchObject({ txn_type: 'SHEET_SYNC', reference_no: r.runId, inward: 0, outward: 100, balance: 1400 });
+    expect((await lastLedger('TSYNC-F')).remarks).toContain('Sheet 1500 - 100 kept for ERP movement(s) since 25-Nov not confirmed on the sheet (ISS-TSYNC-0001 (REQUISITION_ISSUE) -100) = 1400');
+    const audit = await query<{ message: string; source: string; after_data: { runId: string; items: Array<{ itemCode: string; changedBy: number }> } }>(
+      `SELECT message, source, after_data FROM audit_logs WHERE entity = 'inventory_sync' ORDER BY id DESC LIMIT 1`,
+    );
+    expect(audit[0].message).toContain('TSYNC-F 1500 - 100 = 1400');
+    expect(audit[0].source).toBe('GOOGLE_SYNC');
+    expect(audit[0].after_data.runId).toBe(r.runId);
+    expect(audit[0].after_data.items).toEqual([expect.objectContaining({ itemCode: 'TSYNC-F', changedBy: -100 })]);
+    // Stock and ledger agree: nothing for the stock reconciliation report to flag.
+    const recon = await request(app).get(api('/items/analysis/stock-reconciliation')).query({ search: 'TSYNC-F' }).set(auth(adminToken));
+    expect(recon.body.data[0].mismatch).toBe(false);
+    // A second run finds the stock at its target and writes nothing.
+    const rows = (await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM stock_ledger`))[0].n;
+    await sync();
+    expect((await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM stock_ledger`))[0].n).toBe(rows);
+  });
+
+  it('keeps ERP movements only: not ones before the cutover, not sheet-imported GRNs, not ledger-only voids', async () => {
+    const { LEDGER_ONLY_VOID_LOCATION } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-G', 40);
+    const admin = Number((await query<{ id: string }>(`SELECT id FROM users WHERE employee_id = '10221'`))[0].id);
+    const supplier = Number((await query<{ id: string }>(
+      `INSERT INTO suppliers (supplier_code, supplier_name) VALUES ('TSYNC-SUP', 'TSYNC Supplier') RETURNING id`,
+    ))[0].id);
+    const grnHeader = async (no: string, createdBy: number | null) => Number((await query<{ id: string }>(
+      `INSERT INTO grn_headers (grn_no, grn_date, supplier_id, status, created_by) VALUES ($1, '2026-11-30', $2, 'POSTED', $3) RETURNING id`,
+      [no, supplier, createdBy],
+    ))[0].id);
+    const ledger = (type: string, refType: string, refId: number | null, ref: string, inQ: number, outQ: number, extra: { at?: string; location?: string } = {}) =>
+      query(
+        `INSERT INTO stock_ledger (item_id, txn_type, reference_type, reference_id, reference_no, inward_qty, outward_qty, balance_qty,
+                                   location, txn_date, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, CURRENT_DATE, COALESCE($9::timestamptz, now()))`,
+        [id, type, refType, refId, ref, inQ, outQ, extra.location ?? '', extra.at ?? null],
+      );
+    // Recorded on 20-Nov, before the cutover: the sync had taken it into account (or undone it) already.
+    await ledger('DIRECT_ISSUE', 'DIRECT_ISSUE', 1, 'DIR-OLD', 0, 3, { at: '2026-11-20T10:00:00+05:30' });
+    // A receipt of a GRN the business-sheet import made (no creator): the sheets count it themselves.
+    await ledger('GRN_INWARD', 'GRN', await grnHeader('GRN-TSYNC-SHEET', null), 'GRN-TSYNC-SHEET', 4, 0);
+    // A ledger-only void never moved stock.
+    await ledger('DIRECT_ISSUE_REVERSAL', 'DIRECT_ISSUE', 1, 'DIR-VOID', 2, 0, { location: LEDGER_ONLY_VOID_LOCATION });
+    // A receipt of a GRN created in the ERP is an ERP movement.
+    await ledger('GRN_INWARD', 'GRN', await grnHeader('GRN-TSYNC-ERP', admin), 'GRN-TSYNC-ERP', 6, 0);
+    await query(`UPDATE items SET live_stock_qty = 47 WHERE id = $1`, [id]);
+
+    const r = await sync();
+    expect(await itemStock('TSYNC-G')).toBe(46);
+    expect(r.purchaseStock.erpKept.filter((k) => k.itemCode === 'TSYNC-G')).toEqual([{
+      itemCode: 'TSYNC-G', sheetQty: 40, erpPending: 6, target: 46, changedBy: -1, documents: 'GRN-TSYNC-ERP (GRN_INWARD) +6',
+    }]);
+  });
+
+  const outboxFor = async (docNo: string) => (await query<{
+    id: string; status: string; decision_code: string | null; confirmed_via: string | null; verify: Record<string, unknown> | null;
+  }>(`SELECT id, status, decision_code, confirmed_via, verify FROM inventory_sheet_outbox WHERE doc_no = $1 ORDER BY id`, [docNo]))[0];
+  const decide = (id: string, action: 'on-sheet' | 'not-on-sheet', body: Record<string, unknown>) =>
+    request(app).post(api(`/google-sync/inventory-writeback/entries/${id}/${action}`)).set(auth(adminToken)).send(body);
+
+  // Review 2-Dec: the store types the registers in batches, 1-4 days late. A row with the ERP's own slip
+  // number is proof; the movement is then counted once, through the sheet.
+  it('an ERP issue the store types into the register WITH its ERP number is counted once, persisted and audited', async () => {
+    const { issueRequisitionLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-L', 90);
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '15', {
+      requisitionId: 9104, requisitionNo: 'REQ-TSYNC-L', issueId: 9104, issueSlipNo: 'ISS-TSYNC-0104',
+      issueDate: '2026-12-01', requisitionLineId: 9104, userId: null,
+    }));
+    let r = await sync();
+    expect(await itemStock('TSYNC-L')).toBe(75);
+    sheet.issues.push(iss('ISS-TSYNC-0104', '02-12-26', 'TSYNC-L', 15, 'Dec-26'));
+    stockLine('TSYNC-L').live = 75;
+    r = await sync();
+    expect(await itemStock('TSYNC-L')).toBe(75);
+    expect(r.purchaseStock.erpKept.map((k) => k.itemCode)).not.toContain('TSYNC-L');
+    expect(r.purchaseStock.erpOnSheet).toContainEqual({
+      itemCode: 'TSYNC-L', documents: 'ISS-TSYNC-0104 -15 typed as ISS-TSYNC-0104 (GENERAL, 2026-12-02)',
+    });
+    const entry = await outboxFor('ISS-TSYNC-0104');
+    expect(entry).toMatchObject({ status: 'CONFIRMED', confirmed_via: 'STORE_TYPED_REF' });
+    expect(entry.verify).toMatchObject({ sheetRef: 'ISS-TSYNC-0104', sheetDate: '2026-12-02', category: 'GENERAL' });
+    const audit = await query<{ message: string }>(
+      `SELECT message FROM audit_logs WHERE entity = 'inventory_sheet_writeback' ORDER BY id DESC LIMIT 1`,
+    );
+    expect(audit[0].message).toContain('TSYNC-L ISS-TSYNC-0104 -15');
+    // The next run changes nothing.
+    const rows = (await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM stock_ledger`))[0].n;
+    await sync();
+    expect((await query<{ n: number }>(`SELECT COUNT(*)::int AS n FROM stock_ledger`))[0].n).toBe(rows);
+  });
+
+  // A same-quantity row under the store's own number is only a coincidence: never taken as the ERP movement
+  // automatically (43% of November's store issues have such a twin). The movement stays counted and waits
+  // for a person, who confirms it — then it is counted once, through the sheet.
+  it('a register row that only coincides waits for a person; "It is on the sheet" then counts the movement once', async () => {
+    const { issueRequisitionLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-H', 80);
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '10', {
+      requisitionId: 9101, requisitionNo: 'REQ-TSYNC-H', issueId: 9101, issueSlipNo: 'ISS-TSYNC-0101',
+      issueDate: '2026-12-01', requisitionLineId: 9101, userId: null,
+    }));
+    let r = await sync();
+    expect(await itemStock('TSYNC-H')).toBe(70);
+
+    // The store types an issue of the same item and quantity under its own number, two days later.
+    sheet.issues.push(iss('ISS0109901', '03-12-26', 'TSYNC-H', 10, 'Dec-26'));
+    stockLine('TSYNC-H').live = 70;
+    r = await sync();
+    // Kept: the ERP issue is not taken off the books on a coincidence.
+    expect(await itemStock('TSYNC-H')).toBe(60);
+    expect(r.purchaseStock.possibleDuplicates).toContainEqual(expect.objectContaining({
+      itemCode: 'TSYNC-H', docNo: 'ISS-TSYNC-0101', qty: -10, candidates: 'ISS0109901 (GENERAL, 2026-12-03)',
+    }));
+    const entry = await outboxFor('ISS-TSYNC-0101');
+    expect(entry).toMatchObject({ status: 'NEEDS_DECISION', decision_code: 'POSSIBLE_DUPLICATE' });
+    const candidates = (entry.verify as { candidates: Array<{ txnId: number }> }).candidates;
+    expect(candidates).toHaveLength(1);
+
+    // Refusals: no reason; a row of another item.
+    expect((await decide(entry.id, 'on-sheet', { sheetTxnId: candidates[0].txnId, reason: '' })).status).toBe(422);
+    const otherRow = (await query<{ id: string }>(
+      `SELECT id FROM inventory_transactions WHERE origin = 'SHEET' AND status = 'POSTED' AND item_code <> 'TSYNC-H' LIMIT 1`,
+    ))[0].id;
+    expect((await decide(entry.id, 'on-sheet', { sheetTxnId: Number(otherRow), reason: 'Store typed it on 3-Dec' })).status).toBe(422);
+
+    const ok = await decide(entry.id, 'on-sheet', { sheetTxnId: candidates[0].txnId, reason: 'Store typed it on 3-Dec' });
+    expect(ok.status).toBe(200);
+    expect(await outboxFor('ISS-TSYNC-0101')).toMatchObject({ status: 'CONFIRMED', confirmed_via: 'MANUAL' });
+    r = await sync();
+    expect(await itemStock('TSYNC-H')).toBe(70);
+    expect(r.purchaseStock.erpKept.map((k) => k.itemCode)).not.toContain('TSYNC-H');
+    // A decided entry is not decided again.
+    expect((await decide(entry.id, 'not-on-sheet', { reason: 'changed my mind' })).status).toBe(422);
+  });
+
+  it('"Not on the sheet" keeps the ERP movement and never suggests those rows again', async () => {
+    const { issueRequisitionLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-M', 40);
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '4', {
+      requisitionId: 9105, requisitionNo: 'REQ-TSYNC-M', issueId: 9105, issueSlipNo: 'ISS-TSYNC-0105',
+      issueDate: '2026-12-01', requisitionLineId: 9105, userId: null,
+    }));
+    await sync();
+    expect(await itemStock('TSYNC-M')).toBe(36);
+    // Another genuine issue of 4 typed by the store.
+    sheet.issues.push(iss('ISS0109905', '02-12-26', 'TSYNC-M', 4, 'Dec-26'));
+    stockLine('TSYNC-M').live = 36;
+    let r = await sync();
+    expect(await itemStock('TSYNC-M')).toBe(32);
+    expect(r.purchaseStock.possibleDuplicates.map((d) => d.itemCode)).toContain('TSYNC-M');
+    const entry = await outboxFor('ISS-TSYNC-0105');
+    expect((await decide(entry.id, 'not-on-sheet', { reason: 'A different issue to the canteen' })).status).toBe(200);
+    expect(await outboxFor('ISS-TSYNC-0105')).toMatchObject({ status: 'PENDING', decision_code: null });
+    r = await sync();
+    expect(await itemStock('TSYNC-M')).toBe(32);
+    expect(r.purchaseStock.possibleDuplicates.map((d) => d.itemCode)).not.toContain('TSYNC-M');
+    expect((await outboxFor('ISS-TSYNC-0105')).status).toBe('PENDING');
+  });
+
+  it('a register row the sync read before the ERP issue is another issue and does not cancel it', async () => {
+    const { issueRequisitionLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-J', 30);
+    sheet.issues.push(iss('ISS0109902', '30-11-26', 'TSYNC-J', 5, 'Nov-26'));
+    stockLine('TSYNC-J').live = 25;
+    await sync();
+    expect(await itemStock('TSYNC-J')).toBe(25);
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '5', {
+      requisitionId: 9102, requisitionNo: 'REQ-TSYNC-J', issueId: 9102, issueSlipNo: 'ISS-TSYNC-0102',
+      issueDate: '2026-12-01', requisitionLineId: 9102, userId: null,
+    }));
+    const r = await sync();
+    expect(await itemStock('TSYNC-J')).toBe(20);
+    expect(r.purchaseStock.erpKept).toContainEqual({
+      itemCode: 'TSYNC-J', sheetQty: 25, erpPending: -5, target: 20, changedBy: 0, documents: 'ISS-TSYNC-0102 (REQUISITION_ISSUE) -5',
+    });
+    expect(r.purchaseStock.erpOnSheet.map((k) => k.itemCode)).not.toContain('TSYNC-J');
+  });
+
+  // Review of 3-Dec (p7/inv): a confirmation by a register row lasts only while the row is on the sheet.
+  it('the store deletes the register row that confirmed an ERP issue: the issue is counted by the ERP again, never dropped', async () => {
+    const { issueRequisitionLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-N', 60);
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '6', {
+      requisitionId: 9106, requisitionNo: 'REQ-TSYNC-N', issueId: 9106, issueSlipNo: 'ISS-TSYNC-0106',
+      issueDate: '2026-12-01', requisitionLineId: 9106, userId: null,
+    }));
+    await sync();
+    sheet.issues.push(iss('ISS-TSYNC-0106', '02-12-26', 'TSYNC-N', 6, 'Dec-26'));
+    stockLine('TSYNC-N').live = 54;
+    await sync();
+    expect(await outboxFor('ISS-TSYNC-0106')).toMatchObject({ status: 'CONFIRMED', confirmed_via: 'STORE_TYPED_REF' });
+    expect(await itemStock('TSYNC-N')).toBe(54);
+
+    // The row is deleted on the sheet (the live figure goes back to 60): the ERP keeps its issue.
+    sheet.issues = sheet.issues.filter((r) => r[1] !== 'ISS-TSYNC-0106');
+    stockLine('TSYNC-N').live = 60;
+    let r = await sync();
+    expect(await itemStock('TSYNC-N')).toBe(54);
+    const released = await outboxFor('ISS-TSYNC-0106');
+    expect(released).toMatchObject({ status: 'PENDING', confirmed_via: null });
+    expect(released.verify).toMatchObject({ releasedVia: 'STORE_TYPED_REF' });
+    expect(r.purchaseStock.erpKept).toContainEqual(expect.objectContaining({ itemCode: 'TSYNC-N', sheetQty: 60, erpPending: -6, target: 54 }));
+    const audit = await query<{ message: string }>(
+      `SELECT message FROM audit_logs WHERE entity = 'inventory_sheet_writeback' ORDER BY id DESC LIMIT 1`,
+    );
+    expect(audit[0].message).toContain('no longer on the sheet, counted by the ERP again: TSYNC-N ISS-TSYNC-0106 -6');
+
+    // Typed again with a corrected date: confirmed again in the same run, counted once.
+    sheet.issues.push(iss('ISS-TSYNC-0106', '03-12-26', 'TSYNC-N', 6, 'Dec-26'));
+    stockLine('TSYNC-N').live = 54;
+    r = await sync();
+    expect(await outboxFor('ISS-TSYNC-0106')).toMatchObject({ status: 'CONFIRMED', confirmed_via: 'STORE_TYPED_REF' });
+    expect(await itemStock('TSYNC-N')).toBe(54);
+    expect(r.purchaseStock.erpKept.map((k) => k.itemCode)).not.toContain('TSYNC-N');
+  });
+
+  it('a register row typed with the ERP requisition number is proof too (same item, direction and quantity)', async () => {
+    const { issueRequisitionLine } = await import('../domain/stock.js');
+    const id = await addItem('TSYNC-P', 20);
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '2', {
+      requisitionId: 9107, requisitionNo: 'REQ-20261201-0907', issueId: 9107, issueSlipNo: 'ISS-TSYNC-0107',
+      issueDate: '2026-12-01', requisitionLineId: 9107, userId: null,
+    }));
+    await sync();
+    expect(await itemStock('TSYNC-P')).toBe(18);
+    // A different quantity under the requisition number is not this issue.
+    sheet.issues.push(iss('REQ-20261201-0907', '02-12-26', 'TSYNC-P', 3, 'Dec-26'));
+    stockLine('TSYNC-P').live = 17;
+    await sync();
+    expect((await outboxFor('ISS-TSYNC-0107')).status).toBe('PENDING');
+    expect(await itemStock('TSYNC-P')).toBe(15);
+    sheet.issues.push(iss('REQ-20261201-0907', '02-12-26', 'TSYNC-P', 2, 'Dec-26'));
+    stockLine('TSYNC-P').live = 15;
+    await sync();
+    expect(await outboxFor('ISS-TSYNC-0107')).toMatchObject({ status: 'CONFIRMED', confirmed_via: 'STORE_TYPED_REF' });
+    expect(await itemStock('TSYNC-P')).toBe(15);
+  });
+
+  // Owner, 3-Dec: "requisition issue -> live stock updated ... 100% of updates visible in the application".
+  it('the inventory screens show ERP movements at once (issue, direct issue, reversal) and agree with the Purchase stock', async () => {
+    const { issueRequisitionLine, issueDirectStoreLine, reverseRequisitionIssueLine } = await import('../domain/stock.js');
+    const { loadCategory } = await import('../modules/inventory-db/data.js');
+    const id = await addItem('TSYNC-Q', 100);
+    const screen = async () => {
+      const res = await request(app).get(api('/inventory/categories/GENERAL?search=TSYNC-Q')).set(auth(adminToken));
+      expect(res.status).toBe(200);
+      const row = (res.body.data as Array<Record<string, unknown>>).find((x) => x.item_code === 'TSYNC-Q')!;
+      const summary = (await request(app).get(api('/inventory/categories/GENERAL/summary')).set(auth(adminToken))).body.data.stats;
+      const decisions = (await request(app).get(api('/inventory/movement-decisions?search=TSYNC-Q')).set(auth(adminToken))).body.data as Array<Record<string, unknown>>;
+      const exported = (await loadCategory('GENERAL')).stock.find((s) => s.code === 'TSYNC-Q')!;
+      return {
+        live: Number(row.live_stock_qty), sheet: Number(row.sheet_live_stock_qty), pending: Number(row.erp_pending_qty),
+        docs: row.erp_pending_docs, summaryPending: Number(summary.erpPendingQty),
+        decision: Number(decisions.find((d) => d.item_code === 'TSYNC-Q')?.live_stock_qty), exported: exported.live,
+      };
+    };
+    expect(await screen()).toMatchObject({ live: 100, sheet: 100, pending: 0, decision: 100, exported: 100 });
+
+    // A requisition issue: visible on every screen immediately, before any sheet or sync sees it.
+    await erp((tx) => issueRequisitionLine(tx, { item_id: id, uom_id: null }, '30', {
+      requisitionId: 9108, requisitionNo: 'REQ-TSYNC-Q', issueId: 9108, issueSlipNo: 'ISS-TSYNC-0108',
+      issueDate: '2026-12-03', requisitionLineId: 9108, userId: null,
+    }));
+    let s = await screen();
+    expect(s).toMatchObject({ live: 70, sheet: 100, pending: -30, decision: 70, exported: 70, docs: 'ISS-TSYNC-0108 (REQUISITION_ISSUE) -30' });
+    expect(s.summaryPending).toBeLessThanOrEqual(-30);
+    expect(await itemStock('TSYNC-Q')).toBe(s.live);
+
+    // A direct issue and a partial reversal of the requisition issue.
+    await erp((tx) => issueDirectStoreLine(tx, { item_id: id, uom_id: null }, '5',
+      { directIssueId: 9109, issueNo: 'DIR-TSYNC-Q', issueDate: '2026-12-03', userId: null }));
+    await erp((tx) => reverseRequisitionIssueLine(tx, { item_id: id, uom_id: null }, '10', {
+      requisitionId: 9108, issueSlipNo: 'ISS-TSYNC-0108', issueDate: '2026-12-03', userId: null, requisitionLineId: 9108, reason: 'returned',
+    }));
+    s = await screen();
+    expect(s).toMatchObject({ live: 75, sheet: 100, pending: -25, decision: 75, exported: 75 });
+    expect(await itemStock('TSYNC-Q')).toBe(75);
+
+    // A sync with the sheet unchanged changes nothing; the figures still agree.
+    await sync();
+    expect(await itemStock('TSYNC-Q')).toBe(75);
+    expect((await screen()).live).toBe(75);
+
+    // The store types the issue (with its number) and the reversal; the sheet now holds both: pending is the direct issue only.
+    sheet.issues.push(iss('ISS-TSYNC-0108', '03-12-26', 'TSYNC-Q', 30, 'Dec-26'));
+    sheet.grn.push(grn('Dec-26', 'ISS-TSYNC-0108', '03-12-26', 'TSYNC-Q', 10));
+    stockLine('TSYNC-Q').live = 80;
+    await sync();
+    s = await screen();
+    expect(await itemStock('TSYNC-Q')).toBe(75);
+    expect(s).toMatchObject({ live: 75, sheet: 80, pending: -5, decision: 75, exported: 75, docs: 'DIR-TSYNC-Q (DIRECT_ISSUE) -5' });
+  });
+
+  it('a result below zero is held at zero and the remark says so', async () => {
+    const id = await addItem('TSYNC-K', 3);
+    await query(
+      `INSERT INTO stock_ledger (item_id, txn_type, reference_type, reference_id, reference_no, inward_qty, outward_qty, balance_qty, location, txn_date)
+       VALUES ($1, 'DIRECT_ISSUE', 'DIRECT_ISSUE', 9103, 'DIR-TSYNC-K', 0, 5, 0, '', CURRENT_DATE)`,
+      [id],
+    );
+    const r = await sync();
+    expect(await itemStock('TSYNC-K')).toBe(0);
+    expect(r.purchaseStock.negativeHeldAtZero).toContain('TSYNC-K');
+    expect((await lastLedger('TSYNC-K')).remarks).toBe(
+      'Sheet 3 - 5 kept for ERP movement(s) since 25-Nov not confirmed on the sheet (DIR-TSYNC-K (DIRECT_ISSUE) -5) = -2, held at zero; ' +
+      'the sync keeps ERP movements instead of undoing them.',
+    );
+    const audit = await query<{ message: string }>(`SELECT message FROM audit_logs WHERE entity = 'inventory_sync' ORDER BY id DESC LIMIT 1`);
+    expect(audit[0].message).toContain('TSYNC-K 3 - 5 = -2 (held at zero)');
   });
 });
 

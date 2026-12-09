@@ -7,10 +7,16 @@
  * from a stranger.
  */
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
-import { verifyAccessToken, type AccessTokenPayload } from './tokens.js';
-import { AuthenticationError, AuthorizationError, PasswordChangeRequiredError } from '../core/errors.js';
+import { verifyAccessToken, safeEqual, type AccessTokenPayload } from './tokens.js';
+import { openString, sessionKeyAad } from './totp.js';
+import {
+  AuthenticationError, AuthorizationError, PasswordChangeRequiredError, TwoFactorEnrollmentRequiredError,
+} from '../core/errors.js';
 import { query } from '../db/index.js';
+import { runWithActor } from '../core/actor-context.js';
 import { OMNIPOTENT_ROLES, PERMISSION_CODES } from './permissions.js';
+import { loadPermissionBreakdown } from './effective-permissions.js'; // p2-rbac
+import { getAuthPolicy, rolesRequireTwoFactor } from './policy.js';
 
 export interface AuthUser {
   id: number;
@@ -20,6 +26,10 @@ export interface AuthUser {
   permissions: Set<string>;
   mustChangePassword: boolean;
   isSuperAdmin: boolean;
+  /** p2-auth: the user_sessions row this access token is bound to. */
+  sessionId?: number;
+  /** p2-auth: the account's role requires two-factor authentication and it has not enrolled. */
+  twoFactorEnrollmentRequired?: boolean;
 }
 
 declare global {
@@ -78,6 +88,8 @@ interface LiveAuthState {
   passwordChangedAt: number | null;
   /** The account must replace its password before it may use anything but the auth routes. */
   mustChangePassword: boolean;
+  /** p2-auth: the role requires two-factor authentication and the account has not enrolled. */
+  twoFactorEnrollmentRequired: boolean;
   roles: string[];
   permissions: string[];
   loadedAt: number;
@@ -88,27 +100,101 @@ const LIVE_AUTH_TTL_MS = 15_000;
 const PASSWORD_CHANGE_SKEW_MS = 2_000;
 const liveAuth = new Map<number, LiveAuthState>();
 
+/* ── p2-auth: session binding ───────────────────────────────────────────────── *
+ * Every access token names the user_sessions row it was issued for (`sid`), and
+ * is honoured only while that session is live: not revoked (sign-out, password
+ * change or reset, an administrator's "revoke sessions", deactivation) and not
+ * expired. A token signed with a leaked AUTH_SECRET but naming no live session
+ * is refused, so forged tokens stop working even before the secret is rotated
+ * (audit SEC-01/SEC-02). A refresh rotates the refresh token on the same row, so
+ * the sid survives it and other tabs' access tokens stay valid.
+ * The answer is cached per session as briefly as the account state above, and
+ * `invalidateAuthState(userId)` drops that user's sessions from the cache.      */
+
+interface SessionState {
+  userId: number;
+  live: boolean;
+  /** The session's access key (the token's sk); null for a session opened before keys existed. */
+  key: string | null;
+  loadedAt: number;
+}
+
+const sessionStates = new Map<number, SessionState>();
+const MAX_CACHED_SESSIONS = 5_000;
+
+/** A positive integer id from a token claim (a number, or its canonical decimal string), else null. */
+export function positiveIntegerId(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value === 'string' && /^[1-9][0-9]{0,15}$/.test(value)) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
+/** Forget one session's cached state (it was revoked or rotated away). */
+export function invalidateSession(sessionId: number | string | null | undefined): void {
+  if (sessionId === null || sessionId === undefined) return;
+  sessionStates.delete(Number(sessionId));
+}
+
+async function loadSessionState(sessionId: number): Promise<SessionState> {
+  const cached = sessionStates.get(sessionId);
+  if (cached && Date.now() - cached.loadedAt < LIVE_AUTH_TTL_MS) return cached;
+  const rows = await query<{ user_id: string | number; live: boolean; access_key_enc: string | null }>(
+    'SELECT user_id, (revoked_at IS NULL AND expires_at > now()) AS live, access_key_enc FROM user_sessions WHERE id = $1',
+    [sessionId],
+  );
+  const row = rows[0];
+  const state: SessionState = {
+    userId: row ? Number(row.user_id) : 0,
+    live: Boolean(row?.live),
+    key: row ? openString(row.access_key_enc, sessionKeyAad(row.user_id)) : null,
+    loadedAt: Date.now(),
+  };
+  // Bounded: forged tokens naming made-up session ids must not grow the cache without limit.
+  if (sessionStates.size >= MAX_CACHED_SESSIONS) {
+    const now = Date.now();
+    for (const [sid, s] of sessionStates) if (now - s.loadedAt >= LIVE_AUTH_TTL_MS) sessionStates.delete(sid);
+    if (sessionStates.size >= MAX_CACHED_SESSIONS) sessionStates.clear();
+  }
+  sessionStates.set(sessionId, state);
+  return state;
+}
+
 /** Forget the cached state for one user — or everyone, when a role's permissions change. */
 export function invalidateAuthState(userId?: number): void {
-  if (userId === undefined) liveAuth.clear();
-  else liveAuth.delete(Number(userId));
+  if (userId === undefined) {
+    liveAuth.clear();
+    sessionStates.clear(); // p2-auth
+    return;
+  }
+  liveAuth.delete(Number(userId));
+  // p2-auth: a revoke, reset or sign-out for this user applies to the very next request.
+  for (const [sid, s] of sessionStates) if (s.userId === Number(userId)) sessionStates.delete(sid);
 }
 
 async function loadLiveAuthState(userId: number): Promise<LiveAuthState> {
   const cached = liveAuth.get(userId);
   if (cached && Date.now() - cached.loadedAt < LIVE_AUTH_TTL_MS) return cached;
 
-  const rows = await query<{ is_active: boolean; password_changed_at: string | Date | null; must_change_password: boolean }>(
-    'SELECT is_active, password_changed_at, must_change_password FROM users WHERE id = $1 AND deleted_at IS NULL',
+  const rows = await query<{
+    is_active: boolean; password_changed_at: string | Date | null; must_change_password: boolean; two_factor_enabled: boolean;
+  }>(
+    `SELECT u.is_active, u.password_changed_at, u.must_change_password,
+            COALESCE((SELECT tf.enabled FROM user_two_factor tf WHERE tf.user_id = u.id), FALSE) AS two_factor_enabled
+       FROM users u WHERE u.id = $1 AND u.deleted_at IS NULL`,
     [userId],
   );
   const row = rows[0];
   const active = Boolean(row?.is_active);
   const { roles, permissions } = active ? await loadUserPermissions(userId) : { roles: [], permissions: [] };
+  const policy = active ? await getAuthPolicy() : null;
   const state: LiveAuthState = {
     active,
     passwordChangedAt: row?.password_changed_at ? new Date(row.password_changed_at).getTime() : null,
     mustChangePassword: Boolean(row?.must_change_password),
+    twoFactorEnrollmentRequired: Boolean(policy && !row?.two_factor_enabled && rolesRequireTwoFactor(policy, roles)),
     roles,
     permissions,
     loadedAt: Date.now(),
@@ -131,8 +217,47 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
     next(err);
     return;
   }
-  loadLiveAuthState(Number(payload.sub))
-    .then((state) => {
+  // p2-auth: a token must name a real account and a live session. A non-numeric sub used to
+  // reach `WHERE id = NaN` and answer 500; it is an invalid token, so 401.
+  const userId = positiveIntegerId(payload.sub);
+  if (userId === null) {
+    next(AuthenticationError('Invalid session token.'));
+    return;
+  }
+  const sessionId = positiveIntegerId((payload as { sid?: unknown }).sid);
+  if (sessionId === null) {
+    // Every token issued before session binding lacks a sid: the client's refresh replaces it.
+    next(AuthenticationError('Your session has expired. Please sign in again.'));
+    return;
+  }
+  const sessionKey = (payload as { sk?: unknown }).sk;
+  loadSessionState(sessionId)
+    .then(async (session) => {
+      // The session's access key: a sid can be guessed, the key cannot.
+      if (typeof sessionKey !== 'string' || !session.key || !safeEqual(sessionKey, session.key)) {
+        next(AuthenticationError('Your session has expired. Please sign in again.'));
+        return;
+      }
+      if (!session.live || session.userId !== userId) {
+        // Say why when the account itself explains it (deactivated, password changed).
+        if (session.userId === userId) {
+          const why = await loadLiveAuthState(userId);
+          if (!why.active) {
+            next(AuthenticationError('This account is no longer active.'));
+            return;
+          }
+          if (
+            why.passwordChangedAt !== null && typeof payload.iat === 'number' &&
+            payload.iat * 1000 + PASSWORD_CHANGE_SKEW_MS < why.passwordChangedAt
+          ) {
+            next(AuthenticationError('Your password was changed. Please sign in again.'));
+            return;
+          }
+        }
+        next(AuthenticationError('Your session has ended. Please sign in again.'));
+        return;
+      }
+      const state = await loadLiveAuthState(userId);
       if (!state.active) {
         next(AuthenticationError('This account is no longer active.'));
         return;
@@ -151,17 +276,31 @@ export const requireAuth: RequestHandler = (req, _res, next) => {
       req.user = toAuthUser({
         ...payload, roles: state.roles, permissions: state.permissions, mustChangePassword: state.mustChangePassword,
       });
-      next();
+      // p2-auth
+      req.user.sessionId = sessionId;
+      req.user.twoFactorEnrollmentRequired = state.twoFactorEnrollmentRequired;
+      // Document History (migration 069): the rest of the request acts as this user.
+      const user = req.user;
+      runWithActor({ userId: user.id, name: user.employeeName, source: 'ERP' }, () => next());
     })
     .catch(next);
 };
 
-/** Populates `req.user` when a token is present, but never rejects. */
+/**
+ * Populates `req.user` when a token is present, but never rejects. It checks only the
+ * signature, so nothing may grant access on it (no route uses it); a token naming no
+ * session or no valid account is ignored (p2-auth).
+ */
 export const optionalAuth: RequestHandler = (req, _res, next) => {
   const token = extractToken(req);
   if (token) {
     try {
-      req.user = toAuthUser(verifyAccessToken(token));
+      const payload = verifyAccessToken(token);
+      const sid = positiveIntegerId((payload as { sid?: unknown }).sid);
+      if (positiveIntegerId(payload.sub) !== null && sid !== null) {
+        req.user = toAuthUser(payload);
+        req.user.sessionId = sid;
+      }
     } catch {
       /* anonymous */
     }
@@ -192,6 +331,14 @@ const PASSWORD_CHANGE_PATHS = new Set([
  */
 export const blockIfPasswordChangeRequired: RequestHandler = (req, _res, next) => {
   if (!req.user?.mustChangePassword) {
+    // p2-auth: an account whose role requires two-factor authentication reaches only the auth
+    // routes and its own enrolment until it enrols (TWO_FACTOR_ENROLLMENT_REQUIRED elsewhere).
+    if (req.user?.twoFactorEnrollmentRequired) {
+      const p = req.originalUrl.split('?')[0]!.replace(/\/+$/, '');
+      if (PASSWORD_CHANGE_PATHS.has(p) || TWO_FACTOR_ENROLLMENT_PATHS.has(p)) next();
+      else next(TwoFactorEnrollmentRequiredError());
+      return;
+    }
     next();
     return;
   }
@@ -202,6 +349,11 @@ export const blockIfPasswordChangeRequired: RequestHandler = (req, _res, next) =
   }
   next(PasswordChangeRequiredError());
 };
+
+/** p2-auth: what an account that must enrol in two-factor authentication may reach besides the auth routes. */
+const TWO_FACTOR_ENROLLMENT_PATHS = new Set([
+  '/api/v1/me/2fa/status', '/api/v1/me/2fa/setup', '/api/v1/me/2fa/verify-setup',
+]);
 
 /** Requires ALL of the given permission codes. */
 export function requirePermission(...codes: string[]): RequestHandler {
@@ -261,31 +413,17 @@ export function assertPermission(req: Request, code: string): void {
  * Reads a user's effective permissions from the database.
  * Used when issuing a token and by `/auth/me`, so a permission revoked by an
  * administrator takes effect at the next refresh rather than at token expiry.
+ *
+ * p2-rbac: the effective set is (the active roles' permissions ∪ GRANT overrides) − DENY
+ * overrides (auth/effective-permissions.ts, migration 056) — the same computation the
+ * User-wise Rights & Access screens show. A Super Admin still holds everything. When the
+ * overrides cannot be read the lookup throws, so the request fails closed.
  */
 export async function loadUserPermissions(userId: number): Promise<{ roles: string[]; permissions: string[] }> {
-  const roleRows = await query<{ code: string }>(
-    `SELECT r.code
-       FROM user_roles ur
-       JOIN roles r ON r.id = ur.role_id
-      WHERE ur.user_id = $1 AND r.is_active = TRUE
-      ORDER BY r.code`,
-    [userId],
-  );
-  const roles = roleRows.map((r) => r.code);
-
+  const b = await loadPermissionBreakdown(Number(userId));
+  const roles = b.activeRoleCodes;
   if (roles.some((r) => OMNIPOTENT_ROLES.has(r))) {
     return { roles, permissions: [...PERMISSION_CODES] };
   }
-
-  const permRows = await query<{ code: string }>(
-    `SELECT DISTINCT p.code
-       FROM user_roles ur
-       JOIN roles r ON r.id = ur.role_id AND r.is_active = TRUE
-       JOIN role_permissions rp ON rp.role_id = r.id
-       JOIN permissions p ON p.id = rp.permission_id
-      WHERE ur.user_id = $1
-      ORDER BY p.code`,
-    [userId],
-  );
-  return { roles, permissions: permRows.map((p) => p.code) };
+  return { roles, permissions: [...b.effective].sort() };
 }

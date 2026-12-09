@@ -1,13 +1,20 @@
 /**
  * Supporting Masters (SRS §7.3, ADR-014).
  *
- * PO Type, Indent Type, Cost Centre, Department, Item Type, Main/Sub Group, UOM,
- * Currency and Payment Terms — every dropdown source in the product, maintained
- * through one screen because they share one table and one CRUD contract.
+ * Indent Type, Cost Centre, Department, Item Type, Main/Sub Group, UOM, Currency
+ * and Payment Terms — every dropdown source in the product, maintained through
+ * one screen because they share one table and one CRUD contract.
+ *
+ * Owner directive 2026-12-01 evening: Indent Types come from Item Master column L
+ * (the sync switches them on and off; here only description and sort order are
+ * editable), and PO Type is retired (a PO's type is its indents' Indent Type):
+ * hidden here, its values kept for the older POs that carry them.
+ * Terms & Conditions (migration 078) has its own tables and screen (TermsMaster),
+ * reached through the first chip.
  */
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Pencil, Trash2, Tags, Info } from 'lucide-react';
+import { Plus, Pencil, Trash2, Tags, Info, ScrollText } from 'lucide-react';
 import { api, qs, ApiError, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useFilters } from '../../lib/useFilters';
@@ -18,6 +25,10 @@ import {
   Button, Modal, Field, Input, Select, Textarea, Checkbox, Badge, ConfirmDialog, Card, CardBody,
 } from '../../components/ui';
 import { text } from '../../lib/format';
+import TermsMaster from './TermsMaster';
+
+/** Terms & Conditions has its own tables and screen (migration 078), shown as one more chip here. */
+const TERMS = 'TERMS';
 
 interface CategoryInfo {
   category: string;
@@ -26,7 +37,14 @@ interface CategoryInfo {
   parentCategory: string | null;
   total: number;
   active: number;
+  /** Kept only for the records that carry it (PO Type): not shown, never created. */
+  retired?: boolean;
+  /** ITEM_MASTER_COLUMN_L: maintained by the Item Master sync from column L. */
+  source?: string | null;
 }
+
+/** Supporting Masters opens on Indent Type (PO Type, the old first tab, is retired). */
+const DEFAULT_CATEGORY = 'INDENT_TYPE';
 
 interface LookupRow {
   id: number;
@@ -44,12 +62,14 @@ interface LookupRow {
 const EMPTY: Partial<LookupRow> = { code: '', name: '', description: '', sort_order: 0, is_active: true };
 
 export default function Lookups() {
-  const { can } = useAuth();
+  const { can, canAny } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
   const { filters, setFilters } = useFilters();
 
-  const category = (filters.category as string) ?? 'PO_TYPE';
+  const showTerms = canAny('terms.view', 'terms.manage', 'system.admin');
+  const requested = (filters.category as string) ?? DEFAULT_CATEGORY;
+  const isTerms = requested === TERMS && showTerms;
   const [editing, setEditing] = useState<Partial<LookupRow> | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [confirmDelete, setConfirmDelete] = useState<LookupRow | null>(null);
@@ -59,7 +79,18 @@ export default function Lookups() {
     queryFn: () => api.get<CategoryInfo[]>('/lookups/categories'),
   });
 
-  const active = categories.data?.find((c) => c.category === category);
+  const allCategories: CategoryInfo[] = Array.isArray(categories.data)
+    ? categories.data
+    : Array.isArray((categories.data as any)?.data)
+      ? (categories.data as any).data
+      : [];
+  // A retired category (PO Type) is not offered; an old link to it opens the default one.
+  const categoryList = allCategories.filter((c) => !c.retired);
+  const category = allCategories.some((c) => c.category === requested && c.retired) ? DEFAULT_CATEGORY : requested;
+  const active = categoryList.find((c) => c.category === category);
+  // Indent Types follow Item Master column L: no create, switch, rename or delete here.
+  const fromColumnL = active?.source === 'ITEM_MASTER_COLUMN_L' || category === 'INDENT_TYPE';
+  const canCreate = can('lookup.create') && !fromColumnL;
 
   const query = qs({
     page: filters.page, pageSize: filters.pageSize, search: filters.search,
@@ -69,13 +100,14 @@ export default function Lookups() {
   const list = useQuery({
     queryKey: ['lookups', category, query],
     queryFn: () => api.getWithMeta<LookupRow[], PageMeta>(`/lookups/${category}${query}`),
+    enabled: !isTerms,
   });
 
   // Parent options for a cascading category (Sub Main Group → Main Group).
   const parents = useQuery({
     queryKey: ['lookups', 'parents', active?.parentCategory],
     queryFn: () => api.getWithMeta<LookupRow[], PageMeta>(`/lookups/${active!.parentCategory}?pageSize=200&isActive=true`),
-    enabled: Boolean(active?.parentCategory),
+    enabled: Boolean(active?.parentCategory) && !isTerms,
   });
 
   const save = useMutation({
@@ -132,7 +164,7 @@ export default function Lookups() {
       render: (r) => (
         <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
           {can('lookup.edit') && <Button variant="ghost" size="sm" onClick={() => setEditing(r)} title="Edit"><Pencil size={13} /></Button>}
-          {can('lookup.delete') && !r.is_system && (
+          {can('lookup.delete') && !r.is_system && !fromColumnL && (
             <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(r)} title="Delete"><Trash2 size={13} /></Button>
           )}
         </div>
@@ -147,7 +179,7 @@ export default function Lookups() {
         subtitle="The dropdown sources used across indents, purchase orders and GRNs"
         breadcrumbs={[{ label: 'Master', to: '/masters/items' }, { label: 'Supporting Masters' }]}
         actions={
-          can('lookup.create') ? (
+          canCreate && !isTerms ? (
             <Button
               variant="primary" size="sm" icon={<Plus size={14} />}
               onClick={() => { setEditing({ ...EMPTY }); setErrors({}); }}
@@ -162,7 +194,26 @@ export default function Lookups() {
       <Card style={{ marginBottom: 'var(--sp-4)' }}>
         <CardBody style={{ padding: 'var(--sp-3)' }}>
           <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-            {(categories.data ?? []).map((c) => {
+            {showTerms && (
+              <button
+                key={TERMS}
+                onClick={() => setFilters({ category: TERMS, page: undefined, search: undefined })}
+                className="row"
+                aria-pressed={isTerms}
+                style={{
+                  gap: 7, padding: '7px 12px', borderRadius: 'var(--radius-sm)',
+                  border: `1px solid ${isTerms ? 'var(--brand-400)' : 'var(--border)'}`,
+                  background: isTerms ? 'var(--brand-50)' : 'var(--bg-surface)',
+                  color: isTerms ? 'var(--brand-700)' : 'var(--ink-600)',
+                  fontSize: 'var(--text-xs)', fontWeight: isTerms ? 600 : 400,
+                  transition: 'all var(--dur-fast) var(--ease)',
+                }}
+              >
+                <ScrollText size={13} />
+                Terms &amp; Conditions
+              </button>
+            )}
+            {categoryList.map((c) => {
               const isActive = c.category === category;
               return (
                 <button
@@ -197,7 +248,28 @@ export default function Lookups() {
         </CardBody>
       </Card>
 
-      {active?.parentCategory && (
+      {!isTerms && fromColumnL && (
+        <div
+          className="row"
+          role="note"
+          style={{
+            gap: 8, padding: 'var(--sp-3) var(--sp-4)', marginBottom: 'var(--sp-3)',
+            background: 'var(--info-50)', border: '1px solid var(--info-100)',
+            borderRadius: 'var(--radius-sm)', fontSize: 'var(--text-xs)', color: 'var(--info-700)',
+          }}
+        >
+          <Info size={14} style={{ flexShrink: 0 }} />
+          <span>
+            Indent Types come from <strong>Item Master column L</strong> (&quot;Indent Type&quot;). Each Item Master sync switches on
+            the types column L lists and switches off every other one (nothing is deleted: older documents keep theirs). To add
+            or correct a type, change column L; here only the description and sort order can be changed.
+          </span>
+        </div>
+      )}
+
+      {isTerms && <TermsMaster />}
+
+      {!isTerms && active?.parentCategory && (
         <div
           className="row"
           style={{
@@ -212,7 +284,7 @@ export default function Lookups() {
         </div>
       )}
 
-      <DataTable
+      {!isTerms && <DataTable
         columns={columns}
         rows={list.data?.data ?? []}
         rowKey={(r) => r.id}
@@ -233,9 +305,29 @@ export default function Lookups() {
         onPrint={() => window.print()}
         emptyTitle={`No ${active?.label.toLowerCase() ?? 'values'} yet`}
         emptyMessage="Add the values your business uses — they will appear in every relevant dropdown."
-        emptyAction={can('lookup.create') ? <Button variant="primary" icon={<Plus size={14} />} onClick={() => setEditing({ ...EMPTY })}>Add value</Button> : undefined}
+        emptyAction={canCreate ? <Button variant="primary" icon={<Plus size={14} />} onClick={() => setEditing({ ...EMPTY })}>Add value</Button> : undefined}
         compact
-      />
+        toolbar={
+          <>
+            <select
+              className="select select-sm"
+              style={{ width: 130, height: 30 }}
+              value={(filters.isActive as string) ?? ''}
+              onChange={(e) => setFilters({ isActive: e.target.value || undefined })}
+              aria-label="Status filter"
+            >
+              <option value="">All status</option>
+              <option value="true">Active only</option>
+              <option value="false">Inactive only</option>
+            </select>
+            {(Boolean(filters.search) || Boolean(filters.isActive)) && (
+              <Button variant="ghost" size="sm" onClick={() => setFilters({ search: undefined, isActive: undefined })}>
+                Clear
+              </Button>
+            )}
+          </>
+        }
+      />}
 
       <Modal
         open={editing !== null}
@@ -259,13 +351,14 @@ export default function Lookups() {
                 value={editing.code ?? ''}
                 onChange={(e) => setEditing({ ...editing, code: e.target.value.toUpperCase() })}
                 invalid={Boolean(errors.code)}
-                disabled={editing.is_system}
+                disabled={editing.is_system || fromColumnL}
                 style={{ fontFamily: 'var(--font-mono)' }}
                 autoFocus
               />
             </Field>
-            <Field label="Name" required error={errors.name} hint="Shown in dropdowns">
-              <Input value={editing.name ?? ''} onChange={(e) => setEditing({ ...editing, name: e.target.value })} invalid={Boolean(errors.name)} />
+            <Field label="Name" required error={errors.name} hint={fromColumnL ? 'As Item Master column L spells it' : 'Shown in dropdowns'}>
+              <Input value={editing.name ?? ''} onChange={(e) => setEditing({ ...editing, name: e.target.value })} invalid={Boolean(errors.name)}
+                     disabled={fromColumnL} />
             </Field>
             {active?.parentCategory && (
               <Field
@@ -277,7 +370,7 @@ export default function Lookups() {
                   value={editing.parent_id ?? ''}
                   placeholder="Select parent"
                   onChange={(e) => setEditing({ ...editing, parent_id: e.target.value ? Number(e.target.value) : null })}
-                  options={(parents.data?.data ?? []).map((p) => ({ value: p.id, label: p.name }))}
+                  options={(Array.isArray(parents.data?.data) ? parents.data.data : []).map((p) => ({ value: p.id, label: p.name }))}
                 />
               </Field>
             )}
@@ -289,7 +382,8 @@ export default function Lookups() {
                      onChange={(e) => setEditing({ ...editing, sort_order: Number(e.target.value) })} />
             </Field>
             <div style={{ display: 'flex', alignItems: 'flex-end', paddingBottom: 8 }}>
-              <Checkbox label="Active" checked={editing.is_active ?? true} onChange={(v) => setEditing({ ...editing, is_active: v })} />
+              <Checkbox label={fromColumnL ? 'Active (set by column L)' : 'Active'} checked={editing.is_active ?? true}
+                        onChange={(v) => setEditing({ ...editing, is_active: v })} disabled={fromColumnL} />
             </div>
           </div>
         )}

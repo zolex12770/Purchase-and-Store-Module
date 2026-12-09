@@ -7,7 +7,7 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Pencil, Trash2, Download, ExternalLink, MapPin, Receipt } from 'lucide-react';
+import { Plus, Pencil, Trash2, Download, ExternalLink, MapPin, Receipt, ShieldCheck, CircleAlert } from 'lucide-react';
 import { api, qs, ApiError, type PageMeta } from '../../lib/api';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
@@ -17,11 +17,16 @@ import { useLookupOptions } from '../../lib/masters';
 import { PageHeader } from '../../layout/AppShell';
 import { DataTable, type Column } from '../../components/DataTable';
 import {
-  Button, Card, CardBody, Drawer, Modal, Field, Input, Select, Textarea, Checkbox,
+  Button, Card, CardBody, Drawer, Modal, Field, Input, Select, SearchSelect, Textarea, Checkbox,
   Badge, ConfirmDialog, DetailItem, DetailGrid, SectionTitle, LoadingBlock, StatusBadge,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
+import { SupplierTermsPanel } from '../../components/terms/SupplierTermsPanel';
 import { money, count, formatDate, text } from '../../lib/format';
+import { BASE_CURRENCY, currencyLabel, currencyOptions } from '../../lib/currencies';
+
+/** Suppliers made from an unmatched sheet/import name: resolved in Supplier Exceptions, never verified with one click. */
+const SYNC_HOLDER_ORIGINS = new Set(['SYNC_UNMATCHED', 'IMPORT_PLACEHOLDER', 'SYNC_BLANK']);
 
 interface Supplier {
   id: number;
@@ -37,9 +42,18 @@ interface Supplier {
   payment_terms: string;
   currency_code: string;
   contact_person: string;
+  contact_person_designation?: string;
+  contact_person_mobile?: string;
+  contact_person_email?: string;
+  contact_person2?: string;
+  contact_person2_designation?: string;
+  contact_person2_mobile?: string;
+  contact_person2_email?: string;
   pin_code: string;
   notes: string;
   is_active: boolean;
+  verification_status?: 'VERIFIED' | 'UNVERIFIED' | 'MERGED';
+  origin?: string;
   gst_return_type?: string;
   account_group?: string;
   quality_person_name?: string;
@@ -58,8 +72,10 @@ interface SupplierDetail extends Supplier {
 
 const EMPTY: Partial<Supplier> = {
   supplier_name: '', address: '', state: '', city: '', country: 'India',
-  mobile_no: '', email: '', gst_no: '', payment_terms: '', currency_code: 'INR',
-  contact_person: '', pin_code: '', notes: '', is_active: true,
+  mobile_no: '', email: '', gst_no: '', payment_terms: '', currency_code: BASE_CURRENCY,
+  contact_person: '', contact_person_designation: '', contact_person_mobile: '', contact_person_email: '',
+  contact_person2: '', contact_person2_designation: '', contact_person2_mobile: '', contact_person2_email: '',
+  pin_code: '', notes: '', is_active: true,
   gst_return_type: '', account_group: '', quality_person_name: '',
   quality_person_mobile: '', quality_person_email: '',
 };
@@ -105,6 +121,7 @@ export default function Suppliers() {
   const query = qs({
     page: filters.page, pageSize: filters.pageSize, search: filters.search,
     sortBy: filters.sortBy, sortDir: filters.sortDir, isActive: filters.isActive,
+    verificationStatus: filters.verificationStatus, origin: filters.origin,
   });
 
   const list = useQuery({
@@ -130,8 +147,16 @@ export default function Suppliers() {
         supplierCode: body.supplier_code, supplierName: body.supplier_name,
         address: body.address, state: body.state, city: body.city, country: body.country,
         mobileNo: body.mobile_no, email: body.email, gstNo: body.gst_no,
-        paymentTerms: body.payment_terms, currencyCode: body.currency_code,
-        contactPerson: body.contact_person, pinCode: body.pin_code,
+        paymentTerms: body.payment_terms, currencyCode: body.currency_code || BASE_CURRENCY,
+        contactPerson: body.contact_person ?? '',
+        contactPersonDesignation: body.contact_person_designation ?? '',
+        contactPersonMobile: body.contact_person_mobile ?? '',
+        contactPersonEmail: body.contact_person_email ?? '',
+        contactPerson2: body.contact_person2 ?? '',
+        contactPerson2Designation: body.contact_person2_designation ?? '',
+        contactPerson2Mobile: body.contact_person2_mobile ?? '',
+        contactPerson2Email: body.contact_person2_email ?? '',
+        pinCode: body.pin_code,
         notes: body.notes, isActive: body.is_active ?? true,
         gstReturnType: body.gst_return_type ?? '',
         accountGroup: body.account_group ?? '',
@@ -169,6 +194,16 @@ export default function Suppliers() {
     onError: (err) => { toast.fromError(err); setConfirmDelete(null); },
   });
 
+  const verify = useMutation({
+    mutationFn: (s: Supplier) => api.post<Supplier>(`/suppliers/${s.id}/verify`, { note: 'Verified in Supplier Master' }),
+    onSuccess: (res) => {
+      toast.success('Supplier verified', `${res.supplier_name} (${res.supplier_code}) is now verified for PO & GRN use.`);
+      void qc.invalidateQueries({ queryKey: ['suppliers'] });
+      void qc.invalidateQueries({ queryKey: ['supplier'] });
+    },
+    onError: (err) => toast.fromError(err),
+  });
+
   const columns: Column<Supplier>[] = [
     {
       key: 'code', header: 'Code', sortKey: 'supplierCode', width: '110px',
@@ -198,12 +233,23 @@ export default function Suppliers() {
     },
     {
       key: 'status', header: 'Status', align: 'center',
-      render: (s) => <Badge tone={s.is_active ? 'success' : 'neutral'}>{s.is_active ? 'Active' : 'Inactive'}</Badge>,
+      render: (s) => (
+        <div className="row" style={{ gap: 3, justifyContent: 'center', flexWrap: 'wrap' }}>
+          <Badge tone={s.is_active ? 'success' : 'neutral'}>{s.is_active ? 'Active' : 'Inactive'}</Badge>
+          {s.verification_status === 'UNVERIFIED' && <Badge tone="warning" plain>Unverified</Badge>}
+          {s.verification_status === 'MERGED' && <Badge tone="closed" plain>Merged</Badge>}
+        </div>
+      ),
     },
     {
-      key: 'actions', header: '', align: 'right', locked: true, width: '90px',
+      key: 'actions', header: '', align: 'right', locked: true, width: '118px',
       render: (s) => (
         <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
+          {s.verification_status === 'UNVERIFIED' && can('supplier.approve') && !SYNC_HOLDER_ORIGINS.has(s.origin ?? '') && (
+            <Button variant="ghost" size="sm" loading={verify.isPending} onClick={() => verify.mutate(s)} title="Verify supplier for PO/GRN">
+              <ShieldCheck size={13} style={{ color: 'var(--success-600, #0a7a3a)' }} />
+            </Button>
+          )}
           {can('supplier.edit') && (
             <Button variant="ghost" size="sm" onClick={() => setEditing(s)} title="Edit"><Pencil size={13} /></Button>
           )}
@@ -223,6 +269,10 @@ export default function Suppliers() {
         breadcrumbs={[{ label: 'Master', to: '/masters/suppliers' }, { label: 'Supplier Master' }]}
         actions={
           <>
+            {/* WP-SUP: the documents on suppliers that are not Supplier Master records. */}
+            <Button variant="ghost" size="sm" icon={<CircleAlert size={13} />} onClick={() => navigate('/masters/supplier-exceptions')}>
+              Supplier exceptions
+            </Button>
             {can('supplier.export') && (
               <Button
                 variant="secondary" size="sm" icon={<Download size={13} />}
@@ -273,16 +323,39 @@ export default function Suppliers() {
         emptyMessage="Add your first supplier, or import the Supplier Master from Excel."
         emptyAction={can('supplier.create') ? <Button variant="primary" icon={<Plus size={14} />} onClick={() => setEditing({ ...EMPTY })}>New Supplier</Button> : undefined}
         toolbar={
-          <Select
-            className="input-sm" style={{ width: 130, height: 30 }}
-            value={(filters.isActive as string) ?? ''}
-            onChange={(e) => setFilters({ isActive: e.target.value || undefined })}
-            aria-label="Status filter"
-          >
-            <option value="">All status</option>
-            <option value="true">Active only</option>
-            <option value="false">Inactive only</option>
-          </Select>
+          <>
+            <Select
+              className="input-sm" style={{ width: 130, height: 30 }}
+              value={(filters.isActive as string) ?? ''}
+              onChange={(e) => setFilters({ isActive: e.target.value || undefined })}
+              aria-label="Status filter"
+            >
+              <option value="">All status</option>
+              <option value="true">Active only</option>
+              <option value="false">Inactive only</option>
+            </Select>
+            <Select
+              className="input-sm" style={{ width: 145, height: 30 }}
+              value={(filters.verificationStatus as string) ?? ''}
+              onChange={(e) => setFilters({ verificationStatus: e.target.value || undefined })}
+              aria-label="Verification status filter"
+            >
+              <option value="">All verification</option>
+              <option value="VERIFIED">Verified</option>
+              <option value="UNVERIFIED">Unverified</option>
+              <option value="MERGED">Merged</option>
+            </Select>
+            <Select
+              className="input-sm" style={{ width: 130, height: 30 }}
+              value={(filters.origin as string) ?? ''}
+              onChange={(e) => setFilters({ origin: e.target.value || undefined })}
+              aria-label="Origin filter"
+            >
+              <option value="">All origin</option>
+              <option value="DOMESTIC">Domestic</option>
+              <option value="IMPORT">Import</option>
+            </Select>
+          </>
         }
       />
 
@@ -300,8 +373,22 @@ export default function Suppliers() {
         title={detail.data?.supplier_name ?? 'Supplier'}
         subtitle={detail.data ? `${detail.data.supplier_code} · ${[detail.data.city, detail.data.state].filter(Boolean).join(', ')}` : undefined}
         actions={
-          detail.data && can('supplier.edit') ? (
-            <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => setEditing(detail.data!)}>Edit</Button>
+          detail.data ? (
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              {detail.data.verification_status !== 'VERIFIED' && detail.data.verification_status != null && (
+                <Button variant="secondary" size="sm" icon={<CircleAlert size={13} />} onClick={() => navigate(`/masters/supplier-exceptions?supplier=${detail.data!.id}${detail.data!.verification_status === 'MERGED' ? '&status=ALL' : ''}`)}>
+                  Exceptions
+                </Button>
+              )}
+              {detail.data.verification_status === 'UNVERIFIED' && can('supplier.approve') && !SYNC_HOLDER_ORIGINS.has(detail.data.origin ?? '') && (
+                <Button variant="primary" size="sm" icon={<ShieldCheck size={13} />} loading={verify.isPending} onClick={() => verify.mutate(detail.data!)}>
+                  Verify Supplier
+                </Button>
+              )}
+              {can('supplier.edit') && (
+                <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => setEditing(detail.data!)}>Edit</Button>
+              )}
+            </div>
           ) : undefined
         }
       >
@@ -327,9 +414,18 @@ export default function Suppliers() {
                 <DetailItem label="Mobile number">{text(detail.data.mobile_no)}</DetailItem>
                 <DetailItem label="Email address">{text(detail.data.email)}</DetailItem>
                 <DetailItem label="Payment terms">{text(detail.data.payment_terms)}</DetailItem>
+                <DetailItem label="Currency">{currencyLabel(detail.data.currency_code || BASE_CURRENCY)}</DetailItem>
                 <DetailItem label="Country">{text(detail.data.country)}</DetailItem>
                 <DetailItem label="GST Return Type">{text(detail.data.gst_return_type)}</DetailItem>
                 <DetailItem label="Account Group">{text(detail.data.account_group)}</DetailItem>
+                <DetailItem label="Contact Person 1">{text(detail.data.contact_person)}</DetailItem>
+                <DetailItem label="Contact 1 Designation">{text(detail.data.contact_person_designation)}</DetailItem>
+                <DetailItem label="Contact 1 Mobile">{text(detail.data.contact_person_mobile)}</DetailItem>
+                <DetailItem label="Contact 1 Email">{text(detail.data.contact_person_email)}</DetailItem>
+                <DetailItem label="Contact Person 2">{text(detail.data.contact_person2)}</DetailItem>
+                <DetailItem label="Contact 2 Designation">{text(detail.data.contact_person2_designation)}</DetailItem>
+                <DetailItem label="Contact 2 Mobile">{text(detail.data.contact_person2_mobile)}</DetailItem>
+                <DetailItem label="Contact 2 Email">{text(detail.data.contact_person2_email)}</DetailItem>
                 <DetailItem label="Quality Person">{text(detail.data.quality_person_name)}</DetailItem>
                 <DetailItem label="Quality Mobile">{text(detail.data.quality_person_mobile)}</DetailItem>
                 <DetailItem label="Quality Email">{text(detail.data.quality_person_email)}</DetailItem>
@@ -343,6 +439,9 @@ export default function Suppliers() {
                 </div>
               </DetailGrid>
             </div>
+
+            {/* Its own Terms & Conditions: they win over the defaults on its new POs (078). */}
+            <SupplierTermsPanel supplierId={detail.data.id} />
 
             {detail.data.topItems.length > 0 && (
               <div>
@@ -507,6 +606,15 @@ export default function Suppliers() {
             <Field label="Country" error={errors.country}>
               <Input value={editing.country ?? 'India'} onChange={(e) => setEditing({ ...editing, country: e.target.value })} />
             </Field>
+            <Field label="Currency" error={errors.currencyCode} hint="Default order currency for POs to this supplier">
+              <SearchSelect
+                value={editing.currency_code || BASE_CURRENCY}
+                options={currencyOptions(editing.currency_code)}
+                placeholder="Search currency (e.g. INR, USD, EUR)…"
+                invalid={Boolean(errors.currencyCode)}
+                onChange={(val) => setEditing({ ...editing, currency_code: val ? String(val) : BASE_CURRENCY })}
+              />
+            </Field>
             <Field label="Payment terms" error={errors.paymentTerms} hint="Defaults onto every PO for this supplier">
               <Select
                 value={editing.payment_terms ?? ''}
@@ -549,6 +657,92 @@ export default function Suppliers() {
                 <option value="Advances to Suppliers">Advances to Suppliers</option>
                 <option value="Other Liabilities">Other Liabilities</option>
               </Select>
+            </Field>
+
+            <div className="field-span-full" style={{ marginTop: 'var(--sp-2)' }}>
+              <SectionTitle>Contact Person 1 (Optional)</SectionTitle>
+            </div>
+
+            <Field label="Contact Person 1 Name" error={errors.contactPerson}>
+              <Input
+                value={editing.contact_person ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person: e.target.value })}
+                invalid={Boolean(errors.contactPerson)}
+                placeholder="Primary contact name"
+                maxLength={150}
+              />
+            </Field>
+            <Field label="Contact 1 Designation" error={errors.contactPersonDesignation}>
+              <Input
+                value={editing.contact_person_designation ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person_designation: e.target.value })}
+                invalid={Boolean(errors.contactPersonDesignation)}
+                placeholder="e.g. Sales Manager"
+                maxLength={100}
+              />
+            </Field>
+            <Field label="Contact 1 Mobile" error={errors.contactPersonMobile}>
+              <Input
+                value={editing.contact_person_mobile ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person_mobile: e.target.value })}
+                invalid={Boolean(errors.contactPersonMobile)}
+                placeholder="e.g. 98765 43210"
+                type="tel"
+                maxLength={30}
+              />
+            </Field>
+            <Field label="Contact 1 Email" error={errors.contactPersonEmail}>
+              <Input
+                value={editing.contact_person_email ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person_email: e.target.value })}
+                invalid={Boolean(errors.contactPersonEmail)}
+                placeholder="contact1@supplier.com"
+                type="email"
+                maxLength={200}
+              />
+            </Field>
+
+            <div className="field-span-full" style={{ marginTop: 'var(--sp-2)' }}>
+              <SectionTitle>Contact Person 2 (Optional)</SectionTitle>
+            </div>
+
+            <Field label="Contact Person 2 Name" error={errors.contactPerson2}>
+              <Input
+                value={editing.contact_person2 ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person2: e.target.value })}
+                invalid={Boolean(errors.contactPerson2)}
+                placeholder="Secondary contact name"
+                maxLength={150}
+              />
+            </Field>
+            <Field label="Contact 2 Designation" error={errors.contactPerson2Designation}>
+              <Input
+                value={editing.contact_person2_designation ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person2_designation: e.target.value })}
+                invalid={Boolean(errors.contactPerson2Designation)}
+                placeholder="e.g. Account Executive"
+                maxLength={100}
+              />
+            </Field>
+            <Field label="Contact 2 Mobile" error={errors.contactPerson2Mobile}>
+              <Input
+                value={editing.contact_person2_mobile ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person2_mobile: e.target.value })}
+                invalid={Boolean(errors.contactPerson2Mobile)}
+                placeholder="e.g. 98765 43210"
+                type="tel"
+                maxLength={30}
+              />
+            </Field>
+            <Field label="Contact 2 Email" error={errors.contactPerson2Email}>
+              <Input
+                value={editing.contact_person2_email ?? ''}
+                onChange={(e) => setEditing({ ...editing, contact_person2_email: e.target.value })}
+                invalid={Boolean(errors.contactPerson2Email)}
+                placeholder="contact2@supplier.com"
+                type="email"
+                maxLength={200}
+              />
             </Field>
 
             <div className="field-span-full" style={{ marginTop: 'var(--sp-2)' }}>

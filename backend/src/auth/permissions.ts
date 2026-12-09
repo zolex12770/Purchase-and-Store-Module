@@ -9,7 +9,7 @@
 export const ACTIONS = [
   'view', 'create', 'edit', 'delete', 'approve', 'reject', 'issue',
   'export', 'import', 'print', 'analyze', 'admin', 'inspect', 'config',
-  'adjust',
+  'adjust', 'manage',
 ] as const;
 export type Action = (typeof ACTIONS)[number];
 
@@ -76,6 +76,8 @@ const MODULES: ModuleDef[] = [
       view: 'View indents', create: 'Create indents', edit: 'Edit draft indents',
       delete: 'Delete draft indents', approve: 'Approve indents', reject: 'Reject indents',
       export: 'Export indents', print: 'Print indents', analyze: 'Indent analysis',
+      // Migration 147 (owner 5-Dec-2026): also needs the indent's approval authority.
+      adjust: 'Amend an approved indent (add, remove or change lines) with a reason',
     },
   },
   {
@@ -85,6 +87,26 @@ const MODULES: ModuleDef[] = [
       view: 'View purchase orders', create: 'Create purchase orders', edit: 'Edit draft POs',
       delete: 'Delete draft POs', approve: 'Issue, short-close or cancel POs',
       export: 'Export POs', print: 'Print POs', analyze: 'PO analysis',
+      // Migration 147 (owner 5-Dec-2026).
+      adjust: 'Amend an issued purchase order (add, remove or change lines, quantities and rates) with a reason',
+    },
+  },
+  // Terms & Conditions (migration 078, owner directive 2026-12-01). terms.manage is honoured for
+  // system.admin holders too; po_terms.adjust amends an issued PO's terms with a reason.
+  {
+    module: 'terms',
+    label: 'Terms & Conditions',
+    actions: {
+      view: 'View the Terms & Conditions master and supplier-specific terms',
+      manage: 'Create, edit and deactivate terms and terms types; assign supplier-specific terms',
+    },
+  },
+  {
+    module: 'po_terms',
+    label: 'PO Terms & Conditions',
+    actions: {
+      edit: 'Change the terms of a new or draft purchase order',
+      adjust: 'Amend the terms of an issued purchase order, with a reason (a new revision)',
     },
   },
   {
@@ -94,6 +116,8 @@ const MODULES: ModuleDef[] = [
       view: 'View GRNs', create: 'Create GRNs', edit: 'Edit draft GRNs',
       delete: 'Delete draft GRNs', approve: 'Post or cancel GRNs',
       export: 'Export GRNs', print: 'Print GRNs', analyze: 'GRN analysis',
+      // Migration 147 (owner 5-Dec-2026).
+      adjust: 'Amend a posted GRN (remove a line, or correct a quantity already drawn on) with a reason; the stock is re-posted',
     },
   },
   {
@@ -149,6 +173,8 @@ const MODULES: ModuleDef[] = [
       view: 'View QC inspection queue and history',
       inspect: 'Inspect material and enter QC test measurements',
       approve: 'Pass, Fail, or Hold GRN inspection release',
+      // Migration 141 (owner 2026-12-04): granted to Super Admin and administrator roles.
+      adjust: 'Change a recorded QC decision (passed, failed, on hold) with a reason; the stock is re-posted',
     },
   },
   {
@@ -177,6 +203,24 @@ const MODULES: ModuleDef[] = [
       view: 'View inventory dashboard, stock register, and movement history',
       adjust: 'Adjust physical stock counts and audit book balances',
       export: 'Export stock register and inventory reports to CSV',
+    },
+  },
+  {
+    module: 'job_work',
+    label: 'Job Work',
+    actions: {
+      view: 'View Job Work orders, inward entries and balance reports',
+      create: 'Create Job Work outward challans, FMS requests and Gate Passes',
+      edit: 'Edit Job Work records',
+      approve: 'Approve Job Work FMS stages and Gate Passes',
+      issue: 'Record Job Work inward receipts and reconciliation',
+      print: 'Print and download Delivery Challan and Annexure-II documents',
+      export: 'Export Job Work reports to CSV',
+      admin: 'Job Work administrative sync and configuration',
+      // p3-jw: new to the catalogue; seedRoles grants them to the roles that list them by default
+      // (SUPER_ADMIN, PURCHASE_HEAD). job_work.admin is held far more widely (migration 054).
+      config: 'Maintain item base units and conversion factors used by Job Work',
+      adjust: 'Close, reopen or cancel Job Work lines (with a reason)',
     },
   },
   {
@@ -229,9 +273,9 @@ export const ROLES: RoleDef[] = [
       'dashboard.view', 'dashboard.analyze', 'dashboard.export',
       ...viewAll(['item', 'supplier', 'lookup', 'audit', 'sync']),
       'sync.admin', 'backup.view', 'backup.create',
-      'indent.view', 'indent.create', 'indent.edit', 'indent.approve', 'indent.reject',
+      'indent.view', 'indent.create', 'indent.edit', 'indent.approve', 'indent.reject', 'indent.adjust',
       'indent.export', 'indent.print', 'indent.analyze',
-      'po.view', 'po.create', 'po.edit', 'po.approve', 'po.export', 'po.print', 'po.analyze',
+      'po.view', 'po.create', 'po.edit', 'po.approve', 'po.adjust', 'po.export', 'po.print', 'po.analyze',
       'grn.view', 'grn.export', 'grn.print', 'grn.analyze',
       'qc.view', 'auto_indent.view', 'auto_indent.approve',
       'inventory.view', 'inventory.export',
@@ -241,6 +285,9 @@ export const ROLES: RoleDef[] = [
       // policy as Indent applies here (requisition/routes.ts).
       'requisition.view', 'requisition.create', 'requisition.edit', 'requisition.approve',
       'requisition.export', 'requisition.print', 'requisition.analyze',
+      'job_work.view', 'job_work.create', 'job_work.edit', 'job_work.approve', 'job_work.issue', 'job_work.print', 'job_work.export', 'job_work.admin',
+      'job_work.config', 'job_work.adjust',
+      'terms.view', 'terms.manage', 'po_terms.edit', 'po_terms.adjust',
     ],
   },
   {
@@ -252,11 +299,13 @@ export const ROLES: RoleDef[] = [
       ...viewAll(['item', 'supplier', 'lookup']),
       'indent.view', 'indent.create', 'indent.edit', 'indent.delete',
       'indent.export', 'indent.print', 'indent.analyze',
-      'po.view', 'po.create', 'po.edit', 'po.delete', 'po.export', 'po.print', 'po.analyze',
+      'po.view', 'po.create', 'po.edit', 'po.delete', 'po.adjust', 'po.export', 'po.print', 'po.analyze',
       'grn.view', 'grn.print',
       'auto_indent.view', 'inventory.view',
       'item.create', 'item.edit', 'supplier.create', 'supplier.edit',
       'requisition.view', 'requisition.create', 'requisition.edit', 'requisition.print',
+      'job_work.view', 'job_work.create', 'job_work.edit', 'job_work.print', 'job_work.export',
+      'terms.view', 'po_terms.edit',
     ],
   },
   {
@@ -268,7 +317,7 @@ export const ROLES: RoleDef[] = [
       ...viewAll(['item', 'supplier', 'lookup']),
       'indent.view',
       'po.view', 'po.print',
-      'grn.view', 'grn.create', 'grn.edit', 'grn.delete', 'grn.approve',
+      'grn.view', 'grn.create', 'grn.edit', 'grn.delete', 'grn.approve', 'grn.adjust',
       'grn.export', 'grn.print', 'grn.analyze',
       'qc.view', 'qc.inspect', 'qc.approve',
       'auto_indent.view', 'auto_indent.approve',
@@ -276,6 +325,7 @@ export const ROLES: RoleDef[] = [
       'requisition.view', 'requisition.create', 'requisition.edit', 'requisition.issue',
       'requisition.print', 'requisition.analyze',
       'direct_issue.view', 'direct_issue.create', 'direct_issue.print', 'direct_issue.export',
+      'job_work.view', 'job_work.create', 'job_work.issue', 'job_work.print', 'job_work.export',
     ],
   },
   {
@@ -284,10 +334,10 @@ export const ROLES: RoleDef[] = [
     description: 'Read-only analytical access with full drill-down to source transactions.',
     permissions: [
       'dashboard.view', 'dashboard.analyze', 'dashboard.export',
-      ...viewAll(['item', 'supplier', 'lookup', 'indent', 'po', 'grn', 'audit', 'sync', 'requisition', 'qc', 'auto_indent', 'direct_issue', 'inventory']),
+      ...viewAll(['item', 'supplier', 'lookup', 'indent', 'po', 'grn', 'audit', 'sync', 'requisition', 'qc', 'auto_indent', 'direct_issue', 'inventory', 'job_work', 'terms']),
       'indent.analyze', 'po.analyze', 'grn.analyze', 'requisition.analyze',
-      'indent.export', 'po.export', 'grn.export', 'requisition.export', 'direct_issue.export', 'inventory.export',
-      'indent.print', 'po.print', 'grn.print', 'requisition.print', 'direct_issue.print',
+      'indent.export', 'po.export', 'grn.export', 'requisition.export', 'direct_issue.export', 'inventory.export', 'job_work.export',
+      'indent.print', 'po.print', 'grn.print', 'requisition.print', 'direct_issue.print', 'job_work.print',
     ],
   },
   {
@@ -305,6 +355,22 @@ export const ROLES: RoleDef[] = [
     ],
   },
   {
+    // Production has had this role since 2026-10-14 (created by a one-off script, 25 users on
+    // 2026-12-01); defined here so a new database has it too. Seeding gives an EXISTING role only
+    // permission codes that are new to the catalogue, so production's HOD role is left as it is.
+    // Owner, 2026-12-01: an HOD may approve or reject any requisition raised by someone else, whatever
+    // its department (domain/requisition-approval.ts).
+    code: 'HOD',
+    name: 'HOD',
+    description: 'Department Head: approves and decides material requisitions.',
+    permissions: [
+      'dashboard.view', 'item.view', 'lookup.view',
+      'indent.view', 'indent.edit', 'indent.approve', 'indent.reject', 'indent.adjust', 'indent.print',
+      'requisition.view', 'requisition.create', 'requisition.edit', 'requisition.delete',
+      'requisition.approve', 'requisition.print', 'requisition.analyze',
+    ],
+  },
+  {
     code: 'EMPLOYEE',
     name: 'Employee',
     description: 'General staff baseline: raise material requisitions for their own department, and — where their ' +
@@ -313,11 +379,9 @@ export const ROLES: RoleDef[] = [
       'dashboard.view',
       ...viewAll(['item', 'lookup']),
       'requisition.view', 'requisition.create', 'requisition.edit', 'requisition.delete',
-      // Holding this does NOT make someone an approver for every requisition —
-      // requisition/routes.ts additionally requires actorId === the specific
-      // requisition's resolved hod_user_id (or Super Admin), exactly like the
-      // Indent self-approval exception. An ordinary Employee whose department
-      // maps to someone else is refused just the same as a wrong HOD.
+      // Holding this does NOT make an Employee an approver: an approver must also be an HOD (HOD role,
+      // a department's designated HOD), a Super Admin, or explicitly granted requisition.approve as a
+      // user-wise right (domain/requisition-approval.ts, owner 2026-12-01).
       'requisition.approve', 'requisition.print',
     ],
   },

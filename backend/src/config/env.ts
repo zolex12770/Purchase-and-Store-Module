@@ -90,6 +90,11 @@ const trustProxy = z
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: int(4000),
+  // p2-sec: the address to listen on. Unset (the default) listens on every interface, as before;
+  // 127.0.0.1 keeps an isolated bench reachable from this machine only.
+  HOST: z.string().trim().optional()
+    .transform((v) => (v ? v : undefined))
+    .refine((v) => v === undefined || /^[A-Za-z0-9.:%-]+$/.test(v), { message: 'HOST must be an address or host name, such as 127.0.0.1' }),
   FRONTEND_URL: z.string().default('http://localhost:5173'),
 
   ZOLEX_DATA_ROOT: z.string().optional(),
@@ -105,6 +110,10 @@ const schema = z.object({
   BCRYPT_ROUNDS: int(12),
   MAX_FAILED_LOGINS: int(5),
   ACCOUNT_LOCK_MINUTES: int(15),
+  // p2-auth: key material for the AES-256-GCM encryption of TOTP secrets (auth/totp.ts). Optional:
+  // unset, a key is derived from AUTH_REFRESH_SECRET. Changing whichever is in use makes every
+  // enrolled authenticator unreadable, so those users must enrol again.
+  TWO_FACTOR_ENC_KEY: z.string().optional(),
 
   GOOGLE_SHEET_ID: z.string().default('1Dyj3Ws9gyR2zOe6p6RafQrKUFyLKIFN5h-3XDe9KD9I'),
   GOOGLE_SERVICE_ACCOUNT_KEY_FILE: z.string().optional(),
@@ -123,6 +132,14 @@ const schema = z.object({
   GOOGLE_SHEETS_DATABASE_SPREADSHEET_ID: z.string().optional(),
   GOOGLE_SHEETS_Database_SPREADSHEET_ID: z.string().optional(),
   GOOGLE_SHEETS_SYNC_ENABLED: z.enum(['true', 'false']).default('true'),
+  // p3-invsheet: the ERP-owned "Inventory Database" spreadsheet (modules/inventory-db), written
+  // in the format of the five inventory workbooks. OFF unless both are set. The key is
+  // GOOGLE_INV_DB_KEY_FILE when named (an isolated bench names only this one, so no other
+  // module can reach Google), else GOOGLE_SERVICE_ACCOUNT_KEY_FILE.
+  GOOGLE_INV_DB_SPREADSHEET_ID: z.string().optional(),
+  GOOGLE_INV_DB_SYNC_ENABLED: z.enum(['true', 'false']).default('false'),
+  GOOGLE_INV_DB_KEY_FILE: z.string().optional(),
+  GOOGLE_INV_DB_INTERVAL_MINUTES: int(10).transform((n) => (n >= 2 && n <= 240 ? n : 10)),
 
   RATE_LIMIT_WINDOW_MINUTES: int(15),
   RATE_LIMIT_MAX: int(1000),

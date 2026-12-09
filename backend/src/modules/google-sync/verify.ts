@@ -33,7 +33,9 @@ import { type AuditActor, audit } from '../../core/audit.js';
 import { BusinessRuleError, ConflictError, IntegrationError } from '../../core/errors.js';
 import { parseNumericInput } from '../../domain/money.js';
 import { createBackup, type BackupResult } from '../admin/backup-service.js';
-import { normalizeDocNo, resolveColumns, type ColumnMap } from './engine.js';
+import { normalizeDocNo, parseSheetDate, parseSheetDateOrNull, resolveColumns, withImplicitColumns, type ColumnMap } from './engine.js';
+import { fyKey, planFinancialYears } from './fy-rules.js';
+import { tryFinancialYearOf } from '../../domain/financial-year.js';
 
 export interface TabSummary {
   tabName: string;
@@ -232,7 +234,7 @@ const DOCUMENT_TABS: DocumentTab[] = [
       notInSheet: ['indent taken from the sheet is no longer in it', 'indents taken from the sheet are no longer in it'],
       erpMade: ['indent made in the ERP is not in the sheet; it is not counted as a difference', 'indents made in the ERP are not in the sheet; they are not counted as differences'],
     },
-    sql: `SELECT h.indent_no AS doc_no, h.created_by IS NOT NULL AS erp_made, l.item_id, l.item_code, l.item_description
+    sql: `SELECT h.indent_no AS doc_no, h.financial_year AS fy, h.created_by IS NOT NULL AS erp_made, l.item_id, l.item_code, l.item_description
             FROM purchase_indent_headers h
             LEFT JOIN purchase_indent_lines l ON l.indent_id = h.id`,
   },
@@ -246,7 +248,7 @@ const DOCUMENT_TABS: DocumentTab[] = [
       notInSheet: ['PO taken from the sheet is no longer in it', 'POs taken from the sheet are no longer in it'],
       erpMade: ['PO made in the ERP is not in the sheet; it is not counted as a difference', 'POs made in the ERP are not in the sheet; they are not counted as differences'],
     },
-    sql: `SELECT h.po_no AS doc_no, h.created_by IS NOT NULL AS erp_made, l.item_id, l.item_code, l.item_description
+    sql: `SELECT h.po_no AS doc_no, h.financial_year AS fy, h.created_by IS NOT NULL AS erp_made, l.item_id, l.item_code, l.item_description
             FROM purchase_order_headers h
             LEFT JOIN purchase_order_lines l ON l.po_id = h.id`,
   },
@@ -260,17 +262,28 @@ const DOCUMENT_TABS: DocumentTab[] = [
       notInSheet: ['GRN taken from the sheet is no longer in it', 'GRNs taken from the sheet are no longer in it'],
       erpMade: ['GRN made in the ERP is not in the sheet; it is not counted as a difference', 'GRNs made in the ERP are not in the sheet; they are not counted as differences'],
     },
-    sql: `SELECT g.grn_no AS doc_no, g.created_by IS NOT NULL AS erp_made, gl.item_id, gl.item_code, gl.item_description
+    sql: `SELECT g.grn_no AS doc_no, g.financial_year AS fy, g.created_by IS NOT NULL AS erp_made, gl.item_id, gl.item_code, gl.item_description
             FROM grn_headers g
-            LEFT JOIN grn_lines gl ON gl.grn_id = g.id`,
+            -- a line removed from its GRN (migration 147) is not a line a sheet row can match
+            LEFT JOIN grn_lines gl ON gl.grn_id = g.id AND gl.voided_at IS NULL`,
   },
 ];
 
-async function erpDocuments(sql: string): Promise<Map<string, ErpDocuments>> {
-  const rows = await query<{ doc_no: string; erp_made: boolean; item_id: number | null; item_code: string | null; item_description: string | null }>(sql);
-  const docs = new Map<string, ErpDocuments>();
+/**
+ * p8: keyed '<FY>|<normalised number>' (fyKey): numbers restart every 1 April, so a sheet row is
+ * compared with the ERP document of its own FY only. fysOfNo: the FYs the ERP holds each number in.
+ */
+async function erpDocuments(sql: string): Promise<Map<string, ErpDocuments> & { fysOfNo?: Map<string, Set<string>> }> {
+  const rows = await query<{ doc_no: string; fy: string; erp_made: boolean; item_id: number | null; item_code: string | null; item_description: string | null }>(sql);
+  const docs: Map<string, ErpDocuments> & { fysOfNo?: Map<string, Set<string>> } = new Map<string, ErpDocuments>();
+  const fysOfNo = new Map<string, Set<string>>();
+  docs.fysOfNo = fysOfNo;
   for (const r of rows) {
-    const key = normalizeDocNo(r.doc_no);
+    const norm = normalizeDocNo(r.doc_no);
+    const set = fysOfNo.get(norm) ?? new Set<string>();
+    set.add(r.fy);
+    fysOfNo.set(norm, set);
+    const key = fyKey(r.fy, norm);
     const doc = docs.get(key) ?? { lines: [], numbers: new Map<string, boolean>() };
     doc.numbers.set(r.doc_no, r.erp_made === true);
     if (r.item_code !== null) {
@@ -377,14 +390,25 @@ async function compareDocumentTab(
 
   // The GRN tab's rows without a GRN number are matched as the sync matches them: by PO and
   // item, against the receipts posted for that PO (reconcileTransactionalSheet).
-  const receipts = spec.entity !== 'grns' ? null : new Set(
-    (await query<{ po_no: string; item_code: string }>(
-      `SELECT DISTINCT h.po_no, upper(gl.item_code) AS item_code
-         FROM grn_lines gl
-         JOIN grn_headers g ON g.id = gl.grn_id AND g.status = 'POSTED'
-         JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
-         JOIN purchase_order_headers h ON h.id = pol.po_id`,
-    )).map((r) => `${normalizeDocNo(r.po_no)}|${r.item_code}`),
+  // p8: also per '<PO FY>|<PO>|<item>' for a row whose 'P.o Date' names the PO's FY (rule R2).
+  const receiptRows = spec.entity !== 'grns' ? [] : await query<{ po_no: string; fy: string; item_code: string }>(
+    `SELECT DISTINCT h.po_no, h.financial_year AS fy, upper(gl.item_code) AS item_code
+       FROM grn_lines gl
+       JOIN grn_headers g ON g.id = gl.grn_id AND g.status = 'POSTED'
+       JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+       JOIN purchase_order_headers h ON h.id = pol.po_id
+      -- a line removed from its GRN (migration 147) is not a receipt
+      WHERE gl.voided_at IS NULL`,
+  );
+  const receipts = spec.entity !== 'grns' ? null : new Set([
+    ...receiptRows.map((r) => `${normalizeDocNo(r.po_no)}|${r.item_code}`),
+    ...receiptRows.map((r) => `${fyKey(r.fy, normalizeDocNo(r.po_no))}|${r.item_code}`),
+  ]);
+  // p8: every row's document is (FY of its date, number), as the sync assigns it (fy-rules.ts).
+  const noDateColumn = !colIndex.has('date') && !colIndex.has('source_date');
+  const fyPlan = planFinancialYears(
+    rows.map((row) => ({ no: cell(row, spec.docField) ? normalizeDocNo(cell(row, spec.docField)) : '', date: parseSheetDateOrNull(cell(row, 'date') || cell(row, 'source_date')) })),
+    docs.fysOfNo ?? new Map(), noDateColumn ? tryFinancialYearOf(parseSheetDate('')) : null,
   );
 
   const named = new Set<string>();
@@ -394,22 +418,27 @@ async function compareDocumentTab(
   let notCompared = 0;
   let byPo = 0;
   let byPoMissing = 0;
-  for (const row of rows) {
+  for (const [rowIdx, row] of rows.entries()) {
     const docNo = cell(row, spec.docField);
     const code = cell(row, 'item_code');
     const desc = cell(row, 'item_description');
-    if (docNo) named.add(normalizeDocNo(docNo));
+    const rowFy = fyPlan.fy[rowIdx] ?? null;
+    if (docNo && rowFy) named.add(fyKey(rowFy, normalizeDocNo(docNo)));
     if (!code) { notCompared += 1; continue; }
     if (!docNo) {
       const poNo = cell(row, 'po_no');
       const qty = parseNumericInput(cell(row, 'grn_qty'));
       if (!receipts || !poNo || qty === null || Number(qty) <= 0) { notCompared += 1; continue; }
       byPo += 1;
-      if (receipts.has(`${normalizeDocNo(poNo)}|${code.toUpperCase()}`)) matched += 1;
+      const poFy = tryFinancialYearOf(parseSheetDateOrNull(cell(row, 'po_date')));
+      const rk = poFy ? `${fyKey(poFy, normalizeDocNo(poNo))}|${code.toUpperCase()}` : `${normalizeDocNo(poNo)}|${code.toUpperCase()}`;
+      if (receipts.has(rk)) matched += 1;
       else { documentMissing += 1; byPoMissing += 1; }
       continue;
     }
-    const doc = docs.get(normalizeDocNo(docNo));
+    // A row whose FY nothing tells (blank date, number in several FYs or none) is not compared (FY_UNKNOWN in the sync).
+    if (!rowFy) { notCompared += 1; continue; }
+    const doc = docs.get(fyKey(rowFy, normalizeDocNo(docNo)));
     if (!doc) { documentMissing += 1; continue; }
     const itemId = resolveItem(code, desc || code);
     if (doc.lines.some((l) => lineMatches(l, itemId, code, desc))) matched += 1;
@@ -468,7 +497,8 @@ async function compareDocumentTab(
 
 /* ── Formula audit ───────────────────────────────────────────────────────────── */
 
-const APPROVED_STATUSES = `('APPROVED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED')`;
+// p3-invsync (migration 069): CLOSED is in the approved family, and a short-closed line has nothing pending.
+const APPROVED_STATUSES = `('APPROVED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CLOSED')`;
 const POSTED_ISSUE_QTY = `SELECT ril.requisition_line_id, SUM(ril.issue_qty) AS qty
      FROM requisition_issue_lines ril
      JOIN requisition_issues ri ON ri.id = ril.requisition_issue_id
@@ -494,7 +524,7 @@ async function auditFormulas(): Promise<FormulaAuditItem[]> {
      SELECT COUNT(*)::int AS checked,
             COUNT(*) FILTER (WHERE v.issued_qty IS DISTINCT FROM COALESCE(p.qty, 0))::int AS issued_differ,
             COUNT(*) FILTER (WHERE v.pending_qty IS DISTINCT FROM
-              CASE WHEN rh.status IN ${APPROVED_STATUSES}
+              CASE WHEN rh.status IN ${APPROVED_STATUSES} AND rl.short_closed_at IS NULL
                    THEN GREATEST(COALESCE(rl.approved_qty, rl.requested_qty) - COALESCE(p.qty, 0), 0)
                    ELSE 0 END)::int AS pending_differ
        FROM requisition_lines rl
@@ -506,7 +536,7 @@ async function auditFormulas(): Promise<FormulaAuditItem[]> {
     `WITH posted AS (${POSTED_ISSUE_QTY}),
      per_requisition AS (
        SELECT rh.id, rh.status, COUNT(rl.id) AS lines,
-              COALESCE(SUM(CASE WHEN rh.status IN ${APPROVED_STATUSES}
+              COALESCE(SUM(CASE WHEN rh.status IN ${APPROVED_STATUSES} AND rl.short_closed_at IS NULL
                                 THEN GREATEST(COALESCE(rl.approved_qty, rl.requested_qty) - COALESCE(p.qty, 0), 0)
                                 ELSE 0 END), 0) AS pending
          FROM requisition_headers rh
@@ -516,6 +546,7 @@ async function auditFormulas(): Promise<FormulaAuditItem[]> {
      SELECT COUNT(*)::int AS checked,
             COUNT(*) FILTER (WHERE hb.store_status IS DISTINCT FROM
               CASE WHEN r.status NOT IN ${APPROVED_STATUSES} THEN 'NOTHING_TO_ISSUE'
+                   WHEN r.status = 'CLOSED' THEN 'CLOSED'
                    WHEN r.lines > 0 AND r.pending <= 0 THEN 'ISSUED'
                    ELSE 'PENDING' END)::int AS differ
        FROM per_requisition r
@@ -583,7 +614,8 @@ export async function verifyLiveParity(): Promise<VerificationReport> {
   );
   const docTabs = DOCUMENT_TABS.map((spec) => {
     const m = mappings.find((x) => x.target_entity === spec.entity);
-    return { spec, tab: m?.sheet_name ?? spec.tab, columns: Array.isArray(m?.column_map) ? m!.column_map : [] };
+    // p8: the GRN tab's implicit 'P.o Date' (rule R2) is read as the sync reads it.
+  return { spec, tab: m?.sheet_name ?? spec.tab, columns: withImplicitColumns(spec.entity, Array.isArray(m?.column_map) ? m!.column_map : []) };
   });
 
   const sourceTabs = ['Item Master', 'Supplier Master', ...docTabs.map((d) => d.tab), 'Requisition'];
@@ -1006,6 +1038,8 @@ export async function reconcileMasterData(options: {
 
     // 3. Live update inside transaction
     await withTransaction(async (tx) => {
+      // p4-writeback: these rows come FROM the sheet; they are not written back to it.
+      await tx.query("SELECT set_config('zolex.business_import', 'on', true)");
       for (let r = 1; r < itemRows.length; r++) {
         const row = itemRows[r];
         if (!Array.isArray(row)) continue;

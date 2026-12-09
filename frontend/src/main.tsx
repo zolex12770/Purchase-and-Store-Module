@@ -1,7 +1,7 @@
 import { StrictMode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
 
 // The UI face, bundled into dist/assets so it is served over the LAN with no
 // internet. Its @font-face rules are split by unicode-range, so a browser only
@@ -10,26 +10,27 @@ import '@fontsource-variable/inter';
 import './styles/tokens.css';
 import './styles/base.css';
 import './styles/simple.css';
+// p9: the premium rose / champagne layer over the foundation (after it, so it wins ties).
+import './styles/premium.css';
 
 import { AuthProvider } from './lib/auth';
 import { ThemeProvider } from './lib/theme';
 import { ToastProvider, useToast } from './components/Toast';
-import { shouldRetryQuery } from './lib/queryRetry';
+// p9: the success celebration after a confirmed important action (lib/celebrate.ts).
+import { CelebrationHost } from './components/Celebration';
 import { reportUnhandledApiError } from './lib/unhandledApiErrors';
+import { createAppQueryClient } from './lib/queryPolicy';
+import { DataBootstrap } from './lib/dataBootstrap';
+import { installKeyboardNav } from './lib/keyboardNav';
 import App from './App';
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 30_000,
-      gcTime: 5 * 60_000,
-      refetchOnWindowFocus: false,
-      // Never what will not fix itself, nor a request that timed out (C01): lib/queryRetry.ts.
-      retry: shouldRetryQuery,
-    },
-    mutations: { retry: false },
-  },
-});
+// Owner directive 8-Dec-2026: spreadsheet-like arrow keys in every form and editable grid
+// (Down after typing goes to the cell below), one listener for the whole app: lib/keyboardNav.ts.
+installKeyboardNav();
+
+// perf: one-hour cache, staleTime per class of data, list pages kept while the next loads,
+// writes mark the cache stale (lib/queryPolicy.ts); the login prefetch is DataBootstrap.
+const queryClient = createAppQueryClient();
 
 /** An API failure nobody awaited is shown as a toast, not lost (C12): lib/unhandledApiErrors.ts. */
 function UnhandledApiErrors() {
@@ -49,8 +50,11 @@ createRoot(document.getElementById('root')!).render(
         <BrowserRouter>
           <ToastProvider>
             <UnhandledApiErrors />
+            <CelebrationHost />
             <AuthProvider>
-              <App />
+              <DataBootstrap>
+                <App />
+              </DataBootstrap>
             </AuthProvider>
           </ToastProvider>
         </BrowserRouter>

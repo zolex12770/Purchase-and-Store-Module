@@ -1,29 +1,43 @@
 /**
- * ItemPickerDialog — Enlarged, professional item search & selection dialog (WP-IND / WP-PO).
+ * ItemPickerDialog — Enlarged, professional item search & multi-selection dialog (Phase 3 & 4).
  *
  * Replaces cramped item dropdowns with a spacious, keyboard-navigable selection modal.
  * Features:
  *   - Search across Item Code, Description, and Specification simultaneously
- *   - Category / Type filtering
+ *   - Dependent Indent Type and Category / Type filtering
  *   - Full details visible: Code, Description, Specification, Category, UOM, HSN, Live Stock, Min/Max
- *   - Highlight search matches in real-time
+ *   - Single-select and Multi-select support with visible checkboxes
+ *   - Selection persistence across paging and searching
+ *   - Select All Filtered and Clear Selection actions with item counter badge
+ *   - Comprehensive pagination removing the hardcoded 100-item limit
+ *   - Real-time search match highlighting
  *   - Keyboard navigation (Arrow keys, Enter to select, Escape to close)
- *   - Mouse single-click or double-click selection
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Search, X, Check, Package, AlertCircle } from 'lucide-react';
+import { Search, X, Check, Package, AlertCircle, ListChecks } from 'lucide-react';
 import { Modal, Button, Badge, SkeletonTable } from './ui';
 import { api, qs } from '../lib/api';
 import { useDebounced } from './simple';
-import type { ItemOption } from '../lib/masters';
+import { isUnclassifiedUnder, type ItemOption } from '../lib/masters';
 
 export interface ItemPickerDialogProps {
   open: boolean;
   onClose: () => void;
-  onSelect: (item: ItemOption) => void;
+  onSelect?: (item: ItemOption) => void;
+  onSelectMultiple?: (items: ItemOption[]) => void;
+  multiSelect?: boolean;
   selectedId?: number | null;
+  selectedIds?: number[];
+  /** Only the items Item Master column L files under this Indent Type. */
   indentTypeId?: number | null;
+  /**
+   * indent.item_type_rule allows items column L does not classify (MAPPED_ONLY_WARN): a clearly
+   * labelled "Unclassified items" toggle adds them, badged; picking one is saved with a warning.
+   */
+  allowUnclassified?: boolean;
+  /** The toggle's state when the dialog opens. */
+  initialUnclassified?: boolean;
   excludeIds?: ReadonlySet<number>;
   title?: string;
 }
@@ -71,33 +85,68 @@ export function ItemPickerDialog({
   open,
   onClose,
   onSelect,
+  onSelectMultiple,
+  multiSelect = false,
   selectedId,
+  selectedIds,
   indentTypeId,
+  allowUnclassified = false,
+  initialUnclassified = false,
   excludeIds,
   title = 'Select Item from Master',
 }: ItemPickerDialogProps) {
   const [search, setSearch] = useState('');
   const [category, setCategory] = useState('');
+  const [withUnclassified, setWithUnclassified] = useState(initialUnclassified);
+  // The toggle exists only under a chosen type and when the rule allows unclassified items.
+  const unclassifiedOffered = allowUnclassified && indentTypeId != null;
+  const includeUnclassified = unclassifiedOffered && withUnclassified;
   const [selectedIndex, setSelectedIndex] = useState<number>(-1);
   const [page, setPage] = useState(1);
+  const [multiPicked, setMultiPicked] = useState<Map<number, ItemOption>>(new Map());
+
   const searchInputRef = useRef<HTMLInputElement>(null);
   const tableContainerRef = useRef<HTMLDivElement>(null);
 
   const PAGE_SIZE = 250;
   const debouncedSearch = useDebounced(search.trim(), 200);
 
-  // Reset page when search, category, or indentTypeId changes
+  // Initialize multi-selection when the dialog OPENS, and only then: the forms pass selectedIds as
+  // a new array on every render, so any re-render of the form while the dialog was open (a stock
+  // refresh, a profile arriving) wiped the ticks and the search (owner P0 2026-12-01, lines F16).
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (open && !wasOpen.current) {
+      setSearch('');
+      setCategory('');
+      setWithUnclassified(initialUnclassified);
+      setSelectedIndex(-1);
+      setPage(1);
+      const initialMap = new Map<number, ItemOption>();
+      if (selectedIds && selectedIds.length > 0) {
+        for (const id of selectedIds) {
+          initialMap.set(id, { id } as ItemOption);
+        }
+      }
+      setMultiPicked(initialMap);
+      setTimeout(() => searchInputRef.current?.focus(), 50);
+    }
+    wasOpen.current = open;
+  }, [open, selectedIds]);
+
+  // Reset page when search or filters change
   useEffect(() => {
     setPage(1);
-  }, [debouncedSearch, category, indentTypeId, open]);
+  }, [debouncedSearch, category, indentTypeId, includeUnclassified]);
 
   const { data: items = [], isLoading, error } = useQuery({
-    queryKey: ['items', 'picker-search', debouncedSearch, indentTypeId, category, page],
+    queryKey: ['items', 'picker-search', debouncedSearch, indentTypeId, category, page, includeUnclassified],
     queryFn: () =>
       api.get<ItemOption[]>(
         `/items/search${qs({
           q: debouncedSearch || undefined,
           indentTypeId: indentTypeId ?? undefined,
+          includeUnclassified: includeUnclassified ? 'true' : undefined,
           category: category || undefined,
           limit: PAGE_SIZE,
           offset: (page - 1) * PAGE_SIZE,
@@ -116,18 +165,9 @@ export function ItemPickerDialog({
     [items, excludeIds, selectedId],
   );
 
-  // Focus search input when dialog opens
+  // Keep selectedIndex valid in single-select mode
   useEffect(() => {
-    if (open) {
-      setSearch('');
-      setCategory('');
-      setSelectedIndex(-1);
-      setTimeout(() => searchInputRef.current?.focus(), 50);
-    }
-  }, [open]);
-
-  // Keep selectedIndex valid when results change
-  useEffect(() => {
+    if (multiSelect) return;
     if (availableItems.length === 0) {
       setSelectedIndex(-1);
     } else if (selectedId != null) {
@@ -136,20 +176,53 @@ export function ItemPickerDialog({
     } else if (selectedIndex === -1 || selectedIndex >= availableItems.length) {
       setSelectedIndex(0);
     }
-  }, [availableItems, selectedId]);
+  }, [availableItems, selectedId, multiSelect]);
 
   // Scroll active row into view
   useEffect(() => {
-    if (selectedIndex >= 0 && tableContainerRef.current) {
+    if (!multiSelect && selectedIndex >= 0 && tableContainerRef.current) {
       const rows = tableContainerRef.current.querySelectorAll('tbody tr');
       const targetRow = rows[selectedIndex] as HTMLElement | undefined;
       if (targetRow) {
         targetRow.scrollIntoView({ block: 'nearest' });
       }
     }
-  }, [selectedIndex]);
+  }, [selectedIndex, multiSelect]);
+
+  const toggleMultiItem = (item: ItemOption) => {
+    setMultiPicked((prev) => {
+      const next = new Map(prev);
+      if (next.has(item.id)) {
+        next.delete(item.id);
+      } else {
+        next.set(item.id, item);
+      }
+      return next;
+    });
+  };
+
+  // "Toggle select all": selects the page, or clears it when the whole page is already selected.
+  const selectAllCurrentPage = () => {
+    setMultiPicked((prev) => {
+      const next = new Map(prev);
+      const allPicked = availableItems.length > 0 && availableItems.every((it) => prev.has(it.id));
+      for (const item of availableItems) {
+        if (allPicked) next.delete(item.id);
+        else next.set(item.id, item);
+      }
+      return next;
+    });
+  };
+
+  const clearMultiSelection = () => {
+    setMultiPicked(new Map());
+  };
+
+  const isAllCurrentPageSelected =
+    availableItems.length > 0 && availableItems.every((it) => multiPicked.has(it.id));
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (multiSelect) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIndex((prev) => (prev < availableItems.length - 1 ? prev + 1 : prev));
@@ -161,25 +234,48 @@ export function ItemPickerDialog({
       if (selectedIndex >= 0 && selectedIndex < availableItems.length) {
         const item = availableItems[selectedIndex];
         if (item) {
-          onSelect(item);
-          onClose();
+          if (multiSelect) {
+            toggleMultiItem(item);
+          } else {
+            onSelect?.(item);
+            onClose();
+          }
         }
       }
     }
   };
 
-  const handleRowClick = (_item: ItemOption, idx: number) => {
-    setSelectedIndex(idx);
+  const handleRowClick = (item: ItemOption, idx: number) => {
+    if (multiSelect) {
+      toggleMultiItem(item);
+    } else {
+      setSelectedIndex(idx);
+    }
   };
 
   const handleRowDoubleClick = (item: ItemOption) => {
-    onSelect(item);
+    if (multiSelect) {
+      toggleMultiItem(item);
+    } else {
+      onSelect?.(item);
+      onClose();
+    }
+  };
+
+  const handleConfirmMulti = () => {
+    if (onSelectMultiple) {
+      onSelectMultiple(Array.from(multiPicked.values()));
+    } else if (multiPicked.size > 0) {
+      const first = Array.from(multiPicked.values())[0];
+      if (first) onSelect?.(first);
+    }
     onClose();
   };
 
-  const activeItem = selectedIndex >= 0 && selectedIndex < availableItems.length
-    ? availableItems[selectedIndex]
-    : null;
+  const activeItem =
+    !multiSelect && selectedIndex >= 0 && selectedIndex < availableItems.length
+      ? availableItems[selectedIndex]
+      : null;
 
   return (
     <Modal
@@ -190,13 +286,33 @@ export function ItemPickerDialog({
         <div className="row items-center" style={{ gap: 8 }}>
           <Package size={20} style={{ color: 'var(--primary-600, #d97706)' }} />
           <span>{title}</span>
+          {multiSelect && (
+            <span style={{ marginLeft: 8 }}>
+              <Badge tone="info">Multi-Select Mode</Badge>
+            </span>
+          )}
         </div>
       }
-      subtitle="Search by item code, description, or specification. Use arrow keys to navigate and Enter to select."
+      subtitle={
+        multiSelect
+          ? 'Check the items you want to add to your document. Selections persist across searches and pages.'
+          : 'Search by item code, description, or specification. Use arrow keys to navigate and Enter to select.'
+      }
       footer={
         <div className="row justify-between items-center w-full" style={{ width: '100%' }}>
           <div className="row items-center" style={{ gap: 12, fontSize: 'var(--text-sm)', color: 'var(--text-muted)', minWidth: 0, flex: 1 }}>
-            {activeItem ? (
+            {multiSelect ? (
+              <div className="row items-center" style={{ gap: 8 }}>
+                <span style={{ fontWeight: 600, color: 'var(--text-normal)' }}>
+                  {multiPicked.size} item(s) selected
+                </span>
+                {multiPicked.size > 0 && (
+                  <Button type="button" variant="ghost" size="sm" onClick={clearMultiSelection}>
+                    Clear
+                  </Button>
+                )}
+              </div>
+            ) : activeItem ? (
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 Selected: <strong style={{ color: 'var(--text-normal)' }}>{activeItem.item_code}</strong> — {activeItem.item_description} ({activeItem.uom_code || '—'})
               </span>
@@ -233,27 +349,39 @@ export function ItemPickerDialog({
             <Button variant="secondary" onClick={onClose}>
               Cancel
             </Button>
-            <Button
-              variant="primary"
-              disabled={!activeItem}
-              icon={<Check size={14} />}
-              onClick={() => {
-                if (activeItem) {
-                  onSelect(activeItem);
-                  onClose();
-                }
-              }}
-            >
-              Select Item
-            </Button>
+            {multiSelect ? (
+              <Button
+                variant="primary"
+                disabled={multiPicked.size === 0}
+                icon={<Check size={14} />}
+                onClick={handleConfirmMulti}
+              >
+                Confirm Selection ({multiPicked.size})
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                disabled={!activeItem}
+                icon={<Check size={14} />}
+                onClick={() => {
+                  if (activeItem) {
+                    onSelect?.(activeItem);
+                    onClose();
+                  }
+                }}
+              >
+                Select Item
+              </Button>
+            )}
           </div>
         </div>
       }
     >
-      <div className="stack" style={{ gap: 12 }}>
+      {/* The picker keeps its own arrow keys (the result list): no form / grid moves in here (lib/keyboardNav.ts). */}
+      <div className="stack" style={{ gap: 12 }} data-kbd-nav="off">
         {/* Search & Filter Bar */}
-        <div className="row items-center" style={{ gap: 12 }}>
-          <div className="grow row items-center search-box" style={{ position: 'relative' }}>
+        <div className="row items-center" style={{ gap: 12, flexWrap: 'wrap' }}>
+          <div className="grow row items-center search-box" style={{ position: 'relative', minWidth: 260 }}>
             <Search
               size={16}
               style={{
@@ -307,7 +435,45 @@ export function ItemPickerDialog({
             />
           </div>
 
-          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+          {unclassifiedOffered && (
+            <label
+              className="check-row"
+              title="Items with no Indent Type in Item Master column L. They may be indented, with a warning, until column L classifies them."
+            >
+              <input
+                type="checkbox" className="checkbox" checked={withUnclassified}
+                onChange={(e) => setWithUnclassified(e.target.checked)}
+              />
+              <span>Unclassified items (no Indent Type in column L)</span>
+            </label>
+          )}
+
+          {multiSelect && (
+            <div className="row items-center" style={{ gap: 8 }}>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                icon={<ListChecks size={14} />}
+                disabled={availableItems.length === 0}
+                onClick={selectAllCurrentPage}
+              >
+                Select Current Page ({availableItems.length})
+              </Button>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                icon={<X size={14} />}
+                disabled={multiPicked.size === 0}
+                onClick={clearMultiSelection}
+              >
+                Clear Selection
+              </Button>
+            </div>
+          )}
+
+          <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', whiteSpace: 'nowrap', marginLeft: 'auto' }}>
             {isLoading
               ? 'Searching…'
               : totalCount > 0
@@ -339,14 +505,14 @@ export function ItemPickerDialog({
               <Package size={32} style={{ margin: '0 auto 8px', opacity: 0.5 }} />
               <div style={{ fontWeight: 600 }}>
                 {indentTypeId != null && !search && !category
-                  ? 'No items available for this Indent Type.'
+                  ? 'No item is classified under this Indent Type.'
                   : 'No matching items found'}
               </div>
               <div style={{ fontSize: 'var(--text-sm)', marginTop: 4 }}>
                 {search || category
                   ? 'Try adjusting your search terms or filters.'
                   : indentTypeId != null
-                  ? 'No items in the Item Master are mapped to this Indent Type.'
+                  ? 'Item Master column L files no item under this Indent Type.'
                   : 'Item Master contains no items matching the current criteria.'}
               </div>
             </div>
@@ -354,6 +520,17 @@ export function ItemPickerDialog({
             <table className="table w-full" style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr style={{ background: 'var(--surface-sunken, #f8fafc)', borderBottom: '1px solid var(--border-subtle, #e2e8f0)', position: 'sticky', top: 0, zIndex: 1 }}>
+                  {multiSelect && (
+                    <th style={{ width: 44, padding: '8px 12px', textAlign: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={isAllCurrentPageSelected}
+                        onChange={selectAllCurrentPage}
+                        title="Toggle select all on current page"
+                        aria-label="Toggle select all on current page"
+                      />
+                    </th>
+                  )}
                   <th style={{ width: 130, padding: '8px 12px', textAlign: 'left', fontSize: 'var(--text-xs)', fontWeight: 600 }}>Item Code</th>
                   <th style={{ minWidth: 220, padding: '8px 12px', textAlign: 'left', fontSize: 'var(--text-xs)', fontWeight: 600 }}>Description</th>
                   <th style={{ minWidth: 160, padding: '8px 12px', textAlign: 'left', fontSize: 'var(--text-xs)', fontWeight: 600 }}>Specification</th>
@@ -365,8 +542,9 @@ export function ItemPickerDialog({
               </thead>
               <tbody>
                 {availableItems.map((item, idx) => {
-                  const isSelected = idx === selectedIndex;
-                  const isDbSelected = item.id === selectedId;
+                  const isMultiSelected = multiPicked.has(item.id);
+                  const isSelected = !multiSelect && idx === selectedIndex;
+                  const isDbSelected = !multiSelect && item.id === selectedId;
                   const stockNum = Number(item.live_stock_qty ?? 0);
 
                   return (
@@ -376,28 +554,62 @@ export function ItemPickerDialog({
                       onDoubleClick={() => handleRowDoubleClick(item)}
                       style={{
                         cursor: 'pointer',
-                        background: isSelected
+                        background: isMultiSelected
+                          ? 'var(--primary-50, #fef3c7)'
+                          : isSelected
                           ? 'var(--primary-50, #fef3c7)'
                           : isDbSelected
                           ? 'var(--surface-hover, #f1f5f9)'
                           : idx % 2 === 1
                           ? 'var(--surface-zebra, #fafafa)'
                           : 'transparent',
-                        outline: isSelected ? '1px solid var(--primary-400, #f59e0b)' : 'none',
+                        outline: isMultiSelected
+                          ? '1px solid var(--primary-300, #fcd34d)'
+                          : isSelected
+                          ? '1px solid var(--primary-400, #f59e0b)'
+                          : 'none',
                         transition: 'background 0.1s ease',
                       }}
                     >
+                      {multiSelect && (
+                        <td
+                          style={{ padding: '8px 12px', textAlign: 'center' }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleMultiItem(item);
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isMultiSelected}
+                            onChange={() => toggleMultiItem(item)}
+                            // The cell around it toggles too: without this a click on the box itself
+                            // toggled twice and selected nothing (owner P0, 2026-12-01).
+                            onClick={(e) => e.stopPropagation()}
+                            aria-label={`Select ${item.item_code}`}
+                          />
+                        </td>
+                      )}
                       <td style={{ padding: '8px 12px', fontWeight: 600, fontFamily: 'monospace', fontSize: 'var(--text-sm)' }}>
                         <HighlightText text={item.item_code} query={search} />
                       </td>
                       <td style={{ padding: '8px 12px', fontSize: 'var(--text-sm)' }}>
+                        {item.item_name && item.item_name.trim() && item.item_name.trim().toLowerCase() !== item.item_description.trim().toLowerCase() && (
+                          <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 500 }}>
+                            <HighlightText text={item.item_name} query={search} />
+                          </div>
+                        )}
                         <HighlightText text={item.item_description} query={search} />
                       </td>
                       <td style={{ padding: '8px 12px', fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
                         <HighlightText text={item.item_specification} query={search} />
                       </td>
                       <td style={{ padding: '8px 12px', fontSize: 'var(--text-xs)' }}>
-                        {(item as { item_type_name?: string }).item_type_name || (item as { main_group_name?: string }).main_group_name || '—'}
+                        {isUnclassifiedUnder(item, indentTypeId) ? (
+                          <Badge tone="warning" title="No Indent Type in Item Master column L: saved with a warning">Unclassified</Badge>
+                        ) : (
+                          (item as { item_type_name?: string }).item_type_name || (item as { main_group_name?: string }).main_group_name || '—'
+                        )}
                       </td>
                       <td style={{ padding: '8px 12px', textAlign: 'center', fontSize: 'var(--text-xs)' }}>
                         {item.uom_code || '—'}

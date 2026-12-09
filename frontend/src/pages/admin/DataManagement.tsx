@@ -21,6 +21,7 @@ import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { LinkStoreGrnsPanel } from './LinkStoreGrnsPanel';
 import { IntegrityPanel } from './IntegrityPanel';
+import { TestCleanupPanel } from './TestCleanupPanel';
 import { PageHeader } from '../../layout/AppShell';
 import {
   Button, Card, CardBody, CardHeader, Input, Select, Badge, LoadingBlock,
@@ -171,7 +172,7 @@ export default function DataManagement() {
     onError: (err) => toast.fromError(err),
   });
 
-  const allIds = useMemo(() => (records.data?.items ?? []).map((i) => i.id), [records.data?.items]);
+  const allIds = useMemo(() => (Array.isArray(records.data?.items) ? records.data.items.map((i) => i.id) : []), [records.data?.items]);
   const isAllSelected = allIds.length > 0 && allIds.every((id) => selectedIds.includes(id));
 
   const toggleSelectAll = () => {
@@ -607,6 +608,9 @@ export default function DataManagement() {
 
       {/* Repair: link the store's imported GRNs to their POs (the API is Super Admin only). */}
       {isSuperAdmin && <LinkStoreGrnsPanel />}
+
+      {/* AI / Test-Record Cleanup & Occupied Sequence Repair (Super Admin only). */}
+      {isSuperAdmin && <TestCleanupPanel />}
 
       {/* Record Deep Inspection Drawer */}
       <Drawer

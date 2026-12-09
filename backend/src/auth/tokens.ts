@@ -9,6 +9,17 @@ import { AuthenticationError } from '../core/errors.js';
 
 export interface AccessTokenPayload {
   sub: number;
+  /**
+   * p2-auth: the user_sessions row this token belongs to. requireAuth honours the token only
+   * while that session is live, so a token signed with a leaked secret but naming no live
+   * session is refused.
+   */
+  sid: number;
+  /**
+   * p2-auth: the session's random access key, stored only encrypted (user_sessions.access_key_enc),
+   * so a forger who knows the signing secret and guesses a live sid still cannot name it.
+   */
+  sk: string;
   employeeId: string;
   name: string;
   roles: string[];
@@ -49,6 +60,13 @@ export function generateRefreshToken(): { token: string; hash: string } {
 
 export function hashRefreshToken(token: string): string {
   return crypto.createHmac('sha256', env.AUTH_REFRESH_SECRET).update(token).digest('hex');
+}
+
+/* ── p2-auth: per-session access keys ───────────────────────────────────────── */
+
+/** A session's random access key (24 base64url characters, 144 bits). */
+export function generateSessionKey(): string {
+  return crypto.randomBytes(18).toString('base64url');
 }
 
 export function refreshTokenExpiry(): Date {
@@ -116,6 +134,33 @@ export function checkPasswordStrength(password: string, context: { employeeId?: 
     problems.push('not contain the Employee ID');
   }
   return { ok: problems.length === 0, problems };
+}
+
+/* ── p2-auth: temporary passwords ───────────────────────────────────────────── */
+
+const TEMP_LOWER = 'abcdefghjkmnpqrstuvwxyz';
+const TEMP_UPPER = 'ABCDEFGHJKMNPQRSTUVWXYZ';
+const TEMP_DIGIT = '23456789';
+const TEMP_SYMBOL = '!@#$%*?-_+=';
+
+/**
+ * A server-generated temporary password: 16 characters (about 95 bits), at least one of each
+ * class, without look-alike characters, and passing checkPasswordStrength for the account.
+ * It is shown once to the administrator and must be replaced at the next sign-in.
+ */
+export function generateTemporaryPassword(employeeId?: string | null): string {
+  const all = TEMP_LOWER + TEMP_UPPER + TEMP_DIGIT + TEMP_SYMBOL;
+  const pick = (set: string) => set[crypto.randomInt(set.length)]!;
+  for (;;) {
+    const chars = [pick(TEMP_LOWER), pick(TEMP_UPPER), pick(TEMP_DIGIT), pick(TEMP_SYMBOL)];
+    while (chars.length < 16) chars.push(pick(all));
+    for (let i = chars.length - 1; i > 0; i -= 1) {
+      const j = crypto.randomInt(i + 1);
+      [chars[i], chars[j]] = [chars[j]!, chars[i]!];
+    }
+    const candidate = chars.join('');
+    if (checkPasswordStrength(candidate, { employeeId }).ok) return candidate;
+  }
 }
 
 /** Constant-time comparison helper for non-hash secrets. */

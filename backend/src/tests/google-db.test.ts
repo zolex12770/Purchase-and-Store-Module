@@ -432,6 +432,64 @@ describe('full export', () => {
     if (u?.password_hash) expect(cells).not.toContain(u.password_hash);
     expect(cells.some((c) => /^\$2[aby]\$\d\d\$/.test(c)), 'a bcrypt hash reached a sheet').toBe(false);
   });
+
+  // Regression, production job #68 (26-29 Nov 2026): finishing the LAST tab exactly
+  // when the slice budget ran out returned RUNNING with a NULL cursor, the next slice
+  // read NULL as "start again", and the export cleared and rewrote Purchase Indent
+  // ~345 times while every other tab's queued changes (all requisitions) waited.
+  it('finishes when the last tab completes as the slice budget runs out — never restarts', async () => {
+    await replica.requestFullExport({ sheets: ['Supplier Master', 'Indent / PO / GRN Type'] });
+    fake.resetCalls();
+    let slices = 0;
+    // A zero budget is "exhausted" after every page: the worst case for the old cursor.
+    for (; slices < 12 && (await jobs.activeJob()); slices += 1) await jobs.runJobSlice(0);
+    expect(await jobs.activeJob(), 'the job must not still be running').toBeNull();
+    expect(slices).toBeLessThanOrEqual(2);
+    // Each tab is cleared exactly once — a restart would clear it again.
+    expect(fake.calls.clear).toBe(2);
+    const done = (await jobs.recentJobs(1))[0]!;
+    expect(done.status).toBe('DONE');
+    for (const sheet of ['Supplier Master', 'Indent / PO / GRN Type']) {
+      const v = viewsMod.viewBySheet(sheet)!;
+      const [{ n }] = await sql(`SELECT COUNT(*)::int AS n FROM ${v.from}${v.where ? ` WHERE ${v.where}` : ''}`);
+      expect(fake.rowsOf(sheet).length, `${sheet} row count`).toBe(Number(n));
+    }
+  });
+
+  it('a stuck job left with a NULL cursor by the old code finishes after at most one more pass', async () => {
+    // The state production job #68 can be found in after the fix is deployed.
+    await sql(
+      `INSERT INTO google_db_jobs (kind, status, sheets, cursor_sheet, cursor_offset, done_rows, started_at, message)
+       VALUES ('FULL_EXPORT', 'RUNNING', ARRAY['Supplier Master'], NULL, 0, 2379996, now(), 'legacy stuck job')`,
+    );
+    fake.resetCalls();
+    let slices = 0;
+    for (; slices < 12 && (await jobs.activeJob()); slices += 1) await jobs.runJobSlice(0);
+    expect(await jobs.activeJob()).toBeNull();
+    expect(slices).toBeLessThanOrEqual(2);
+    expect(fake.calls.clear).toBeLessThanOrEqual(1);
+  });
+
+  it('exports a tab folded into a running job even when it sorts before the cursor tab', async () => {
+    // Two LATER tabs; one slice with a zero budget writes the first and parks the cursor
+    // on the second.
+    await replica.requestFullExport({ sheets: ['Indent / PO / GRN Type', 'Purchase Order'] });
+    await jobs.runJobSlice(0);
+    const job = (await jobs.activeJob())!;
+    expect(job.cursor_sheet).toBe('Purchase Order');
+    // Fold in an EARLIER tab (Item Master precedes both in BUSINESS_VIEWS), as a drain would.
+    await jobs.queueJob('FULL_EXPORT', ['Item Master']);
+    expect((await jobs.activeJob())!.id).toBe(job.id);
+    fake.resetCalls();
+    for (let i = 0; i < 20 && (await jobs.activeJob()); i += 1) await jobs.runJobSlice(0);
+    expect(await jobs.activeJob()).toBeNull();
+    // Purchase Order AND the folded-in Item Master were both (re)written; the old
+    // positional cursor skipped Item Master.
+    expect(fake.calls.clear).toBe(2);
+    const v = viewsMod.viewBySheet('Item Master')!;
+    const [{ n }] = await sql(`SELECT COUNT(*)::int AS n FROM ${v.from}${v.where ? ` WHERE ${v.where}` : ''}`);
+    expect(fake.rowsOf('Item Master').length).toBe(Number(n));
+  });
 });
 
 /* ── 4. COST: the properties that keep the ERP responsive ───────────────────── */
@@ -863,5 +921,383 @@ describe('historical import', () => {
     const matches = fake.rowsOf('Supplier Master').filter((r) => r['Supplier ID'] === String(supplierId));
     expect(matches).toHaveLength(1);
     expect(matches[0]!['Supplier Name']).toBe('After Import');
+  });
+});
+
+/* ── 9. Sign-ins and fan-outs (p3-replica, production 29-Nov 11:05 IST) ─────── */
+
+describe('sign-ins and fan-outs never clear a tab', () => {
+  beforeAll(async () => {
+    await sql(`UPDATE google_db_jobs SET status = 'CANCELLED' WHERE status IN ('QUEUED','RUNNING')`);
+    await exportAll();
+    await sql('DELETE FROM google_db_outbox');
+  }, 300_000);
+
+  it('a sign-in enqueues nothing: users login / lockout / password bookkeeping is on no tab', async () => {
+    const [u] = await sql(
+      `SELECT id, password_hash, must_change_password, designation FROM users
+        WHERE deleted_at IS NULL ORDER BY id LIMIT 1`,
+    );
+    try {
+      // Exactly what auth/routes.ts writes on a successful sign-in, then a failed
+      // one with a lockout, then a password change.
+      await sql(`UPDATE users SET failed_login_count = 0, locked_until = NULL, last_login_at = now() WHERE id = $1`, [u.id]);
+      await sql(
+        `UPDATE users SET failed_login_count = failed_login_count + 1, locked_until = now() + interval '5 minutes',
+                updated_at = now() WHERE id = $1`,
+        [u.id],
+      );
+      await sql(
+        `UPDATE users SET password_hash = 'replica-test-not-a-hash', password_changed_at = now(),
+                must_change_password = NOT must_change_password WHERE id = $1`,
+        [u.id],
+      );
+      expect(
+        await sql(`SELECT * FROM google_db_outbox WHERE table_name = 'users'`),
+        'a sign-in must not enqueue a users change',
+      ).toHaveLength(0);
+
+      // A column a tab DOES show still enqueues — also when bookkeeping changes with it.
+      await sql(`UPDATE users SET designation = 'Replica Test Designation', last_login_at = now() WHERE id = $1`, [u.id]);
+      const queued = await sql(
+        `SELECT row_key FROM google_db_outbox WHERE table_name = 'users' AND processed_at IS NULL`,
+      );
+      expect(queued.map((r) => r.row_key)).toEqual([String(u.id)]);
+    } finally {
+      await sql(
+        `UPDATE users SET password_hash = $2, must_change_password = $3, designation = $4 WHERE id = $1`,
+        [u.id, u.password_hash, u.must_change_password, u.designation],
+      );
+      await sql('DELETE FROM google_db_outbox');
+    }
+  });
+
+  it('refreshes a large fan-out IN PLACE: nothing is cleared and only the changed rows are written', async () => {
+    const [{ id: fanUom }] = await sql(
+      `INSERT INTO lookups (category, code, name) VALUES ('UOM', 'FANOUT', 'Fan-out Unit') RETURNING id`,
+    );
+    // The new unit first, while nothing uses it (drained together with the items
+    // below, it would itself be a 205-row fan-out).
+    await drain.drainOutbox();
+    expect(await jobs.activeJob()).toBeNull();
+    const fanIds: string[] = [];
+    for (let i = 0; i < 205; i += 1) {
+      const [r] = await sql(
+        `INSERT INTO items (item_code, item_description, uom_id, live_stock_qty) VALUES ($1, $2, $3, 0) RETURNING id`,
+        [`FAN-${i}`, `Fan-out Item ${i}`, fanUom],
+      );
+      fanIds.push(String(r.id));
+    }
+    // The new items reach the sheet the ordinary way: one batched drain.
+    await drain.drainOutbox(2000);
+    await sql('DELETE FROM google_db_outbox');
+    expect(fake.rowsOf('Item Master').filter((r) => fanIds.includes(r['Item ID']!))).toHaveLength(205);
+
+    // A row the change does not touch, edited by hand on the sheet: a clear + rewrite
+    // of the tab would erase this; an in-place refresh never sends that row.
+    const tab = fake.tabs.get('Item Master')!;
+    const header = fake.headerOf('Item Master');
+    const idCol = header.indexOf('Item ID');
+    const descCol = header.indexOf('Item Description');
+    const rowIdx = tab.values.findIndex((r, i) => i > 0 && r[idCol] === String(itemId));
+    const original = tab.values[rowIdx]![descCol];
+    tab.values[rowIdx]![descCol] = 'UNTOUCHED BY THE REFRESH';
+
+    try {
+      // One lookup rename touches 205 Item Master rows: past the inline limit of 200.
+      await sql(`UPDATE lookups SET code = 'FANOUT2' WHERE id = $1`, [fanUom]);
+      fake.resetCalls();
+      const result = await drain.drainOutbox();
+      expect(result.deferred).toContain('Item Master');
+      const job = (await jobs.activeJob())!;
+      expect(job.kind).toBe('FULL_EXPORT');
+      expect(job.detail.inPlace).toContain('Item Master');
+
+      await runJobToCompletion();
+      expect(fake.calls.clear, 'a fan-out must never clear a tab').toBe(0);
+      const done = (await jobs.recentJobs(1))[0]!;
+      expect(done.id).toBe(job.id);
+      expect(done.status).toBe('DONE');
+      expect(done.detail.inPlaceDone).toContain('Item Master');
+      expect(Number(done.detail.refreshWritten), 'only the 205 changed rows are rewritten').toBe(205);
+      expect(done.message).toMatch(/refreshed in place \(nothing cleared, 205 changed row\(s\) rewritten\): Item Master/);
+      expect(result.message).toMatch(/in-place refresh \(changed rows only, nothing cleared\) for: Item Master/);
+
+      const rows = fake.rowsOf('Item Master');
+      const fanRows = rows.filter((r) => fanIds.includes(r['Item ID']!));
+      expect(fanRows).toHaveLength(205);
+      for (const r of fanRows) expect(r['UOM']).toBe('FANOUT2');
+      expect(rows.find((r) => r['Item ID'] === String(itemId))?.['Item Description']).toBe('UNTOUCHED BY THE REFRESH');
+      // Still exactly what SQL holds, no duplicates, and the tab reports OK.
+      const v = viewsMod.viewBySheet('Item Master')!;
+      const [{ n }] = await sql(`SELECT COUNT(*)::int AS n FROM ${v.from}${v.where ? ` WHERE ${v.where}` : ''}`);
+      expect(rows.length).toBe(Number(n));
+      expect(new Set(rows.map((r) => r['Item ID'])).size).toBe(rows.length);
+      const [state] = await sql(`SELECT sync_status, last_error FROM google_db_state WHERE sheet_name = 'Item Master'`);
+      expect(state.sync_status).toBe('OK');
+    } finally {
+      tab.values[rowIdx]![descCol] = original!;
+    }
+  }, 120_000);
+
+  it('never hands a fan-out to an export that has already finished that tab — the change waits', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    await sql('DELETE FROM google_db_outbox');
+    // An export of two tabs; one zero-budget slice finishes Item Master and moves on.
+    await replica.requestFullExport({ sheets: ['Item Master', 'Purchase Order'] });
+    await jobs.runJobSlice(0);
+    const job = (await jobs.activeJob())!;
+    expect(job.detail.completedSheets).toContain('Item Master');
+
+    const [{ id: fanUom }] = await sql(`SELECT id FROM lookups WHERE code = 'FANOUT2'`);
+    await sql(`UPDATE lookups SET code = 'FANOUT3' WHERE id = $1`, [fanUom]);
+    await drain.drainOutbox();
+    // Handing it over would have marked the change delivered with nothing left to write it.
+    const [{ n }] = await sql(
+      `SELECT COUNT(*)::int AS n FROM google_db_outbox WHERE table_name = 'lookups' AND processed_at IS NULL`,
+    );
+    expect(Number(n), 'the change must stay queued').toBe(1);
+
+    await runJobToCompletion();
+    // Once that job is done, the change is handed to a fresh in-place refresh.
+    await drain.drainOutbox();
+    const next = (await jobs.activeJob())!;
+    expect(next.id).not.toBe(job.id);
+    expect(next.detail.inPlace).toContain('Item Master');
+    fake.resetCalls();
+    await runJobToCompletion();
+    expect(fake.calls.clear).toBe(0);
+    const fanRows = fake.rowsOf('Item Master').filter((r) => r['Item Description']?.startsWith('Fan-out Item '));
+    expect(fanRows).toHaveLength(205);
+    for (const r of fanRows) expect(r['UOM']).toBe('FANOUT3');
+  }, 120_000);
+
+  it('still clears a record that is gone when its tab goes to an in-place refresh in the same drain', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    await sql('DELETE FROM google_db_outbox');
+    // In one drain: an item is deleted (its row must leave the sheet) AND a lookup
+    // rename fans out past the limit (that part goes to the in-place refresh, which
+    // only rewrites rows that still exist).
+    const [gone] = await sql(`SELECT id FROM items WHERE item_code = 'FAN-0'`);
+    await sql(`UPDATE items SET deleted_at = now() WHERE id = $1`, [gone.id]);
+    const [{ id: fanUom }] = await sql(`SELECT id FROM lookups WHERE code = 'FANOUT3'`);
+    await sql(`UPDATE lookups SET code = 'FANOUT4' WHERE id = $1`, [fanUom]);
+    fake.resetCalls();
+    const result = await drain.drainOutbox();
+    expect(result.deferred).toContain('Item Master');
+    expect(result.rowsCleared).toBe(1);
+    expect(
+      fake.rowsOf('Item Master').find((r) => r['Item ID'] === String(gone.id)),
+      'the deleted item must leave the sheet',
+    ).toBeUndefined();
+
+    await runJobToCompletion();
+    expect(fake.calls.clear).toBe(0);
+    const fanRows = fake.rowsOf('Item Master').filter((r) => r['Item Description']?.startsWith('Fan-out Item '));
+    expect(fanRows).toHaveLength(204);
+    for (const r of fanRows) expect(r['UOM']).toBe('FANOUT4');
+  }, 120_000);
+
+  it('refuses — rather than silently absorbs — an export of a tab that is being refreshed in place', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    await sql('DELETE FROM google_db_outbox');
+    // State of a job part-way through an in-place refresh of Item Master.
+    await sql(
+      `INSERT INTO google_db_jobs (kind, status, sheets, cursor_sheet, cursor_offset, started_at, detail)
+       VALUES ('FULL_EXPORT', 'RUNNING', ARRAY['Item Master'], 'Item Master', 100, now(),
+               '{"inPlace": ["Item Master"], "cursorMode": "IN_PLACE"}'::jsonb)`,
+    );
+    const refused = await replica.requestFullExport({ sheets: ['Item Master'] });
+    expect(refused.queued).toBe(false);
+    expect(refused.reason).toMatch(/refreshing Item Master in place/);
+
+    // Cancelling it leaves the tab complete but says it may be stale, and a later
+    // row update does not hide that.
+    expect(await jobs.cancelActiveJob()).toBe(true);
+    const [state] = await sql(`SELECT sync_status, last_error FROM google_db_state WHERE sheet_name = 'Item Master'`);
+    expect(state.sync_status).toBe('NEEDS_REFRESH');
+    expect(state.last_error).toMatch(/re-export the tab/);
+    await sql(`UPDATE items SET item_description = 'After the cancelled refresh' WHERE id = $1`, [itemId]);
+    const drained = await drain.drainOutbox();
+    expect(drained.sheets).toContain('Item Master');
+    expect(fake.rowsOf('Item Master').find((r) => r['Item ID'] === String(itemId))?.['Item Description'])
+      .toBe('After the cancelled refresh');
+    const [after] = await sql(`SELECT sync_status FROM google_db_state WHERE sheet_name = 'Item Master'`);
+    expect(after.sync_status).toBe('NEEDS_REFRESH');
+
+    // An explicit export is a real one again and clears the marker.
+    fake.resetCalls();
+    await exportAll(['Item Master']);
+    expect(fake.calls.clear).toBe(1);
+    const [fresh] = await sql(`SELECT sync_status FROM google_db_state WHERE sheet_name = 'Item Master'`);
+    expect(fresh.sync_status).toBe('OK');
+  }, 120_000);
+
+  it('parks a row Google refuses, writes the rest, and writes it on Retry once it can be written', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    await sql('DELETE FROM google_db_outbox');
+    await sql('DELETE FROM google_db_failed_rows');
+    // Google refuses any write carrying this marker, as it refuses a cell over 50,000 characters.
+    const original = fake.spreadsheets.values.batchUpdate;
+    fake.spreadsheets.values.batchUpdate = async (req: any) => {
+      if ((req.requestBody.data ?? []).some((d: any) => JSON.stringify(d.values).includes('POISON'))) {
+        throw Object.assign(new Error('Your input contains more than the maximum of 50000 characters in a single cell (POISON).'), { code: 400 });
+      }
+      return original(req);
+    };
+    try {
+      const [bad] = await sql(
+        `INSERT INTO suppliers (supplier_code, supplier_name) VALUES ('POISON-1', 'POISON supplier') RETURNING id`,
+      );
+      const [good] = await sql(
+        `INSERT INTO suppliers (supplier_code, supplier_name) VALUES ('CLEAN-1', 'Clean supplier') RETURNING id`,
+      );
+      const result = await drain.drainOutbox();
+      expect(result.status).toBe('PARTIAL');
+      expect(result.rowsFailed).toBe(1);
+      const sheet = fake.rowsOf('Supplier Master');
+      expect(sheet.find((r) => r['Supplier ID'] === String(good.id)), 'the good row is not held back').toBeTruthy();
+      expect(sheet.find((r) => r['Supplier ID'] === String(bad.id))).toBeUndefined();
+
+      // Listed with Google's own reason, counted on the tab, and the tab says FAILED.
+      const failed = await replica.failedItems({ sheet: 'Supplier Master' });
+      expect(failed.rows.map((r) => r.key)).toEqual([String(bad.id)]);
+      expect(failed.rows[0]!.error).toMatch(/50000 characters/);
+      const status = await replica.replicaStatus();
+      expect(status.failedRows).toBe(1);
+      const tab = status.sheets.find((s) => s.sheet === 'Supplier Master')!;
+      expect(tab.failedRows).toBe(1);
+      expect(tab.syncStatus).toBe('FAILED');
+      // The change itself is delivered: the ROW is parked, the queue is not blocked.
+      const [{ n }] = await sql(`SELECT COUNT(*)::int AS n FROM google_db_outbox WHERE processed_at IS NULL`);
+      expect(Number(n)).toBe(0);
+
+      // Corrected in the ERP; Retry re-renders the parked row from SQL and writes it.
+      await sql(`UPDATE suppliers SET supplier_name = 'Fixed supplier', supplier_code = 'FIXED-1' WHERE id = $1`, [bad.id]);
+      await sql('DELETE FROM google_db_outbox');           // only the retry may bring it back
+      expect(await replica.resetFailed('Supplier Master')).toEqual({ rows: 1, changes: 0 });
+      await drain.drainOutbox();
+      expect(fake.rowsOf('Supplier Master').find((r) => r['Supplier ID'] === String(bad.id))?.['Supplier Name'])
+        .toBe('Fixed supplier');
+      expect((await replica.failedItems()).rows).toHaveLength(0);
+      const [st] = await sql(`SELECT sync_status FROM google_db_state WHERE sheet_name = 'Supplier Master'`);
+      expect(st.sync_status).toBe('OK');
+    } finally {
+      fake.spreadsheets.values.batchUpdate = original;
+    }
+  });
+
+  it('drains every tab a running export is not writing; only the tabs of that export wait', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    await sql('DELETE FROM google_db_outbox');
+    // An export of Requisition is queued (job #68 held Purchase Indent like this for days,
+    // and nothing else drained meanwhile).
+    await replica.requestFullExport({ sheets: ['Requisition'] });
+    await sql(`UPDATE suppliers SET supplier_name = 'Drained during an export' WHERE id = $1`, [supplierId]);
+    await sql(`UPDATE items SET item_description = 'Item drained during an export' WHERE id = $1`, [itemId]);
+    const r = await drain.drainOutbox();
+    expect(r.waitingForJob).toEqual(['Requisition']);
+    expect(fake.rowsOf('Supplier Master').find((x) => x['Supplier ID'] === String(supplierId))?.['Supplier Name'])
+      .toBe('Drained during an export');
+    expect(fake.rowsOf('Item Master').find((x) => x['Item ID'] === String(itemId))?.['Item Description'])
+      .toBe('Item drained during an export');
+    // The supplier change is delivered; the item change still owes Requisition its refresh.
+    const pending = await sql(`SELECT table_name FROM google_db_outbox WHERE processed_at IS NULL ORDER BY table_name`);
+    expect(pending.map((p) => p.table_name)).toEqual(['items']);
+
+    await runJobToCompletion();
+    await drain.drainOutbox();
+    expect(await sql(`SELECT 1 FROM google_db_outbox WHERE processed_at IS NULL`)).toHaveLength(0);
+  });
+
+  it('treats a DNS failure as a delay: nothing is counted, parked or dead-lettered, and no job is retired', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    await sql('DELETE FROM google_db_outbox');
+    await sql('DELETE FROM google_db_failed_rows');
+    const original = fake.spreadsheets.values.batchUpdate;
+    // What this machine's flaky DNS produces: a string errno, no HTTP status.
+    fake.spreadsheets.values.batchUpdate = async () => {
+      throw Object.assign(new Error('request to https://sheets.googleapis.com/v4/spreadsheets failed'), {
+        code: 'ENOTFOUND',
+      });
+    };
+    try {
+      await sql(`UPDATE suppliers SET supplier_name = 'Through a DNS outage' WHERE id = $1`, [supplierId]);
+      const r = await drain.drainOutbox();
+      expect(r.status).toBe('FAILED');
+      expect(r.errorKind).toBe('TRANSIENT');
+      expect(r.rowsFailed).toBe(0);
+      const [q] = await sql(
+        `SELECT attempts, processed_at FROM google_db_outbox WHERE table_name = 'suppliers' AND row_key = $1`,
+        [String(supplierId)],
+      );
+      expect(q.processed_at, 'the change stays queued').toBeNull();
+      expect(Number(q.attempts), 'a network failure is not an attempt').toBe(0);
+      expect((await replica.failedItems()).rows).toHaveLength(0);
+
+      // A job slice failing the same way is not counted towards retiring the job.
+      await replica.requestFullExport({ sheets: ['Supplier Master'] });
+      for (let i = 0; i < 6; i += 1) await expect(jobs.runJobSlice(8_000)).rejects.toThrow();
+      const job = (await jobs.activeJob())!;
+      expect(job.status).toBe('RUNNING');
+      expect(Number(job.detail.permanentFailures ?? 0)).toBe(0);
+      expect(job.detail.lastFailureKind).toBe('TRANSIENT');
+    } finally {
+      fake.spreadsheets.values.batchUpdate = original;
+    }
+    // Back online: the job resumes and finishes, and the queued change lands.
+    await runJobToCompletion();
+    await drain.drainOutbox();
+    expect(fake.rowsOf('Supplier Master').find((x) => x['Supplier ID'] === String(supplierId))?.['Supplier Name'])
+      .toBe('Through a DNS outage');
+  });
+
+  it('retires a RUNAWAY export (more than 3x the rows its tabs hold) and says so on the job and the tab', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    // The shape of production job #68: one tab, millions of rows written.
+    await sql(
+      `INSERT INTO google_db_jobs (kind, status, sheets, cursor_sheet, cursor_offset, total_rows, done_rows, started_at)
+       VALUES ('FULL_EXPORT', 'RUNNING', ARRAY['Supplier Master'], 'Supplier Master', 0, 10, 1031, now())`,
+    );
+    await sql(`UPDATE google_db_state SET sync_status = 'RUNNING' WHERE sheet_name = 'Supplier Master'`);
+    const reason = await jobs.guardActiveJob();
+    expect(reason).toMatch(/^RUNAWAY/);
+    expect(await jobs.activeJob()).toBeNull();
+    const [job] = await jobs.recentJobs(1);
+    expect(job!.status).toBe('FAILED');
+    expect(job!.detail.retiredAs).toBe('RUNAWAY');
+    const status = await replica.replicaStatus();
+    expect(status.lastFailedJob?.id).toBe(Number(job!.id));
+    const tab = status.sheets.find((s) => s.sheet === 'Supplier Master')!;
+    expect(tab.syncStatus, 'a part-written tab is not reported as complete').toBe('NEEDS_EXPORT');
+    // Below the limit nothing is retired.
+    await replica.requestFullExport({ sheets: ['Supplier Master'] });
+    expect(await jobs.guardActiveJob()).toBeNull();
+    await runJobToCompletion();
+    const [after] = await sql(`SELECT sync_status FROM google_db_state WHERE sheet_name = 'Supplier Master'`);
+    expect(after.sync_status).toBe('OK');
+  });
+
+  it('resumes an export left mid-tab by the previous (OFFSET) exporter without restarting or duplicating', async () => {
+    expect(await jobs.activeJob()).toBeNull();
+    await exportAll(['Supplier Master']);
+    const v = viewsMod.viewBySheet('Supplier Master')!;
+    const [{ n }] = await sql(`SELECT COUNT(*)::int AS n FROM ${v.from}${v.where ? ` WHERE ${v.where}` : ''}`);
+    expect(Number(n)).toBeGreaterThan(600);
+    // The state a deploy can find: 500 rows written, an OFFSET cursor, no keyset cursor.
+    await sql(
+      `INSERT INTO google_db_jobs (kind, status, sheets, cursor_sheet, cursor_offset, done_rows, started_at)
+       VALUES ('FULL_EXPORT', 'RUNNING', ARRAY['Supplier Master'], 'Supplier Master', 500, 500, now())`,
+    );
+    await sql(`UPDATE google_db_state SET sync_status = 'RUNNING' WHERE sheet_name = 'Supplier Master'`);
+    fake.resetCalls();
+    await runJobToCompletion();
+    expect(fake.calls.clear, 'the tab is not restarted').toBe(0);
+    const rows = fake.rowsOf('Supplier Master');
+    expect(rows.length).toBe(Number(n));
+    expect(new Set(rows.map((r) => r['Supplier ID'])).size).toBe(rows.length);
+    const [done] = await jobs.recentJobs(1);
+    expect(done!.status).toBe('DONE');
+    expect(Number(done!.done_rows)).toBe(Number(n));
   });
 });

@@ -61,6 +61,9 @@ const STATUS: Record<string, StatusMeta> = {
   /* Documents: indent, PO, requisition, GRN (backend domain/status.ts) */
   DRAFT: m('neutral', 'Draft', PencilLine),
   PENDING_APPROVAL: m('pending', 'Waiting for Approval', Clock3),
+  /* Indent line HOD approval (migration 067): a line, or an indent with some lines, awaiting its HOD. */
+  PENDING_HOD: m('pending', 'Pending HOD approval', Clock3, { description: 'Not yet approved by an authorised HOD; cannot be ordered' }),
+  PARTIALLY_PENDING: m('pending', 'Partly pending HOD approval', Clock3, { description: 'Some lines still await HOD approval' }),
   APPROVED: m('success', 'Approved', CheckCircle2),
   REJECTED: m('danger', 'Rejected', XCircle),
   RETURNED: m('attention', 'Needs Attention', Undo2, { description: 'Returned for correction' }),

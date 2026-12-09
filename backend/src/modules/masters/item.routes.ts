@@ -20,8 +20,46 @@ import { toRate, dec, toQty } from '../../domain/money.js';
 import { getEligibleMlnsForItem } from '../../domain/stock.js';
 import { isIntegerUom } from '../../domain/uom.js';
 import { getDatabase } from '../../db/index.js';
+import { appCache, CACHE_NS, invalidateItemCache, invalidateLookupCache } from '../../core/cache.js';
+import { propagateItemToOpenDocuments } from '../../domain/item-propagation.js';
+import { listSubMainGroupsForMainGroup, linkSubMainGroupParent } from '../../domain/item-groups.js';
+import { resolveItemInventoryCategory } from '../../domain/inventory.js';
+import sheetReconciliationRoutes from './item-sheet-reconciliation.routes.js';
 
 const router = Router();
+
+// p3-items: the Item Master tab against the ERP (report, export, audited Indent Type backfill).
+// Mounted first, so "/sheet-reconciliation" is never read as an item id by "/:id".
+router.use('/sheet-reconciliation', sheetReconciliationRoutes);
+
+const subMainGroupQuerySchema = z.object({
+  mainGroupId: z.coerce.number().int().positive('Main group ID must be positive.'),
+  includeUnlinked: z.enum(['true', 'false']).optional(),
+  includeLookupId: z.coerce.number().int().positive().optional(),
+});
+
+/**
+ * Mapped Sub Main Groups for a chosen Main Group, combining lookups.parent_id
+ * and distinct Item Master usage (which preserves valid multi-parent sub-groups).
+ * Mounted before "/:id" so Express does not treat "sub-main-groups" as an item id.
+ */
+router.get(
+  '/sub-main-groups',
+  requirePermission('item.view'),
+  validateQuery(subMainGroupQuerySchema),
+  asyncHandler(async (_req, res) => {
+    const q = parsedQuery<z.infer<typeof subMainGroupQuerySchema>>(res);
+    const result = await listSubMainGroupsForMainGroup(q.mainGroupId, {
+      includeUnlinked: q.includeUnlinked === 'true',
+      includeLookupId: q.includeLookupId ?? null,
+    });
+    sendOk(res, result.rows, {
+      mainGroupId: q.mainGroupId,
+      mappedCount: result.mappedCount,
+      unlinkedCount: result.unlinkedCount,
+    });
+  }),
+);
 
 /**
  * Shared projection: an item plus every resolved master label. Its pending GRN quantity
@@ -30,10 +68,10 @@ const router = Router();
  * S2-D2).
  */
 const ITEM_SELECT = `
-  SELECT i.id, i.item_code, i.item_description, i.item_description AS item_name, i.hsn_code, i.item_specification,
-         '' AS rack_id,
+  SELECT i.id, i.item_code, i.item_description, i.item_name, i.hsn_code, i.item_specification,
+         i.rack_id, i.indent_type_source, i.lead_time_days,
          i.standard_rate, i.reorder_level, i.min_stock, i.max_stock, i.reorder_qty, i.gst_rate,
-         i.live_stock_qty, i.qc_required,
+         i.live_stock_qty, i.qc_required, COALESCE(i.urs_require, FALSE) AS urs_require,
          COALESCE((SELECT SUM(plb.open_pending_qty) FROM v_po_line_balance plb WHERE plb.item_id = i.id), 0) AS pending_grn_qty,
          i.is_active, i.created_at, i.updated_at,
          i.item_type_id,      it.name  AS item_type_name,
@@ -76,6 +114,8 @@ const SORTABLE: Record<string, string> = {
 export const listSchema = listQuerySchema.extend({
   isActive: z.enum(['true', 'false']).optional(),
   qcRequired: z.enum(['true', 'false']).optional(),
+  itemCode: z.string().trim().max(120).optional(),
+  itemDescription: z.string().trim().max(240).optional(),
   itemTypeId: csvIdArray,
   departmentId: csvIdArray,
   costCentreId: csvIdArray,
@@ -83,6 +123,10 @@ export const listSchema = listQuerySchema.extend({
   subMainGroupId: csvIdArray,
   uomId: csvIdArray,
   hodId: csvIdArray,
+  // p3-items: the Indent Type an item is classified under, and where that came from.
+  indentTypeId: csvIdArray,
+  indentTypeSource: z.enum(['SHEET', 'MANUAL', 'UNSOURCED', 'NONE']).optional(),
+  stockStatus: z.enum(['IN_STOCK', 'ZERO_STOCK', 'BELOW_REORDER', 'NEGATIVE_STOCK']).optional(),
 });
 
 /** The Item Master list's filter, shared with its export (the export searched fewer
@@ -92,12 +136,31 @@ export function buildItemFilter(q: z.infer<typeof listSchema>): SqlBuilder {
   b.addRaw('i.deleted_at IS NULL');
   if (q.isActive) b.addRaw(`i.is_active = ${q.isActive === 'true' ? 'TRUE' : 'FALSE'}`);
   if (q.qcRequired) b.addRaw(`i.qc_required = ${q.qcRequired === 'true' ? 'TRUE' : 'FALSE'}`);
+  if (q.itemCode) {
+    const p = b.push(`%${q.itemCode.toLowerCase()}%`);
+    b.addRaw(`lower(i.item_code) LIKE ${p}`);
+  }
+  if (q.itemDescription) {
+    const p = b.push(`%${q.itemDescription.toLowerCase()}%`);
+    b.addRaw(`(lower(i.item_description) LIKE ${p} OR lower(COALESCE(i.item_specification, '')) LIKE ${p} OR lower(COALESCE(i.item_name, '')) LIKE ${p})`);
+  }
+  if (q.stockStatus === 'IN_STOCK') b.addRaw('COALESCE(i.live_stock_qty, 0) > 0');
+  else if (q.stockStatus === 'ZERO_STOCK') b.addRaw('COALESCE(i.live_stock_qty, 0) = 0');
+  else if (q.stockStatus === 'NEGATIVE_STOCK') b.addRaw('COALESCE(i.live_stock_qty, 0) < 0');
+  else if (q.stockStatus === 'BELOW_REORDER') b.addRaw('COALESCE(i.reorder_level, 0) > 0 AND COALESCE(i.live_stock_qty, 0) <= i.reorder_level');
   b.addIn('i.item_type_id', q.itemTypeId);
   b.addIn('i.department_id', q.departmentId);
   b.addIn('i.cost_centre_id', q.costCentreId);
   b.addIn('i.main_group_id', q.mainGroupId);
   b.addIn('i.sub_main_group_id', q.subMainGroupId);
   b.addIn('i.uom_id', q.uomId);
+  b.addIn('i.indent_type_id', q.indentTypeId);
+  // UNSOURCED: a type no sheet row or user is recorded as having given (the legacy guesses);
+  // NONE: no Indent Type at all ("Not classified").
+  if (q.indentTypeSource === 'SHEET') b.addRaw(`i.indent_type_id IS NOT NULL AND i.indent_type_source = 'SHEET'`);
+  else if (q.indentTypeSource === 'MANUAL') b.addRaw(`i.indent_type_id IS NOT NULL AND i.indent_type_source = 'MANUAL'`);
+  else if (q.indentTypeSource === 'UNSOURCED') b.addRaw('i.indent_type_id IS NOT NULL AND i.indent_type_source IS NULL');
+  else if (q.indentTypeSource === 'NONE') b.addRaw('i.indent_type_id IS NULL');
   if (q.hodId && q.hodId.length > 0) {
     const p = b.push(q.hodId);
     b.addRaw(`EXISTS (SELECT 1 FROM lookups d WHERE d.id = i.department_id AND (d.extra->>'hodUserId')::bigint = ANY(${p}))`);
@@ -105,8 +168,8 @@ export function buildItemFilter(q: z.infer<typeof listSchema>): SqlBuilder {
   if (q.search) {
     const p = b.push(`%${q.search.toLowerCase()}%`);
     b.addRaw(
-      `(lower(i.item_code) LIKE ${p} OR lower(i.item_description) LIKE ${p} ` +
-      `OR lower(i.hsn_code) LIKE ${p} OR lower(i.item_specification) LIKE ${p})`,
+      `(lower(i.item_code) LIKE ${p} OR lower(i.item_description) LIKE ${p} OR lower(i.item_name) LIKE ${p} ` +
+      `OR lower(i.hsn_code) LIKE ${p} OR lower(i.item_specification) LIKE ${p} OR lower(i.rack_id) LIKE ${p})`,
     );
   }
   return b;
@@ -137,6 +200,14 @@ router.get(
          FROM items i ${b.where()}`,
       b.params,
     );
+    const statusFilter = buildItemFilter({ ...q, isActive: undefined });
+    const statusCounts = await queryOne<{ all_count: string; active_count: string; inactive_count: string }>(
+      `SELECT COUNT(*) AS all_count,
+              COUNT(CASE WHEN i.is_active = TRUE THEN 1 END) AS active_count,
+              COUNT(CASE WHEN i.is_active = FALSE THEN 1 END) AS inactive_count
+         FROM items i ${statusFilter.where()}`,
+      statusFilter.params,
+    );
 
     const order = resolveSort(q, SORTABLE, 'itemCode');
     const limit = b.push(q.pageSize);
@@ -149,139 +220,174 @@ router.get(
 
     sendPage(res, rows, total, q.page, q.pageSize, {
       totals: {
-        totalItems: total,
-        activeItems: Number(counts?.active_count ?? 0),
-        inactiveItems: Number(counts?.inactive_count ?? 0),
+        totalItems: Number(statusCounts?.all_count ?? total),
+        activeItems: Number(statusCounts?.active_count ?? counts?.active_count ?? 0),
+        inactiveItems: Number(statusCounts?.inactive_count ?? counts?.inactive_count ?? 0),
         qcRequiredItems: Number(counts?.qc_count ?? 0),
       },
     });
   }),
 );
 
+/* ── POST /items/bulk-activate ──────────────────────────────────────────────── */
+
+const bulkActivateSchema = z.object({
+  ids: z.array(z.coerce.number().int().positive()).max(5000).optional(),
+  activateAllInactive: z.boolean().optional(),
+}).refine((v) => v.activateAllInactive || (v.ids && v.ids.length > 0), {
+  message: 'Select at least one item to activate.',
+});
+
+router.post(
+  '/bulk-activate',
+  requirePermission('item.edit'),
+  validateBody(bulkActivateSchema),
+  asyncHandler(async (req, res) => {
+    const body = req.body as z.infer<typeof bulkActivateSchema>;
+    const updated = await withTransaction(async (tx) => {
+      const sql = body.activateAllInactive
+        ? `UPDATE items
+              SET is_active = TRUE, updated_at = now(), updated_by = $1
+            WHERE deleted_at IS NULL AND is_active = FALSE
+            RETURNING id, item_code`
+        : `UPDATE items
+              SET is_active = TRUE, updated_at = now(), updated_by = $2
+            WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL AND is_active = FALSE
+            RETURNING id, item_code`;
+      const params = body.activateAllInactive ? [req.user!.id] : [body.ids, req.user!.id];
+      const rows = (await tx.query(sql, params)).rows as { id: number; item_code: string }[];
+
+      if (rows.length > 0) {
+        await auditIn(tx, {
+          actor: actorFrom(req),
+          action: 'UPDATE',
+          entity: 'item',
+          entityId: Number(rows[0]!.id),
+          entityLabel: `${rows.length} item(s)`,
+          after: { is_active: true, activatedIds: rows.map((r) => Number(r.id)).slice(0, 100), totalActivated: rows.length },
+          message: `Bulk activated ${rows.length} item(s)`,
+        });
+      }
+      return rows;
+    });
+
+    if (updated.length > 0) invalidateItemCache();
+    sendOk(res, {
+      activatedCount: updated.length,
+      requestedCount: body.activateAllInactive ? updated.length : (body.ids?.length ?? 0),
+      message: updated.length > 0
+        ? `Activated ${updated.length} item(s) without modifying any item details.`
+        : 'All selected items are already active.',
+    });
+  }),
+);
+
 /* ── GET /items/search — typeahead & picker for indent/PO line entry ─────────── */
+
+/**
+ * With `indentTypeId`, exactly the items the Item Master classifies under that Indent Type
+ * (items.indent_type_id) — never items guessed into it from their description, group or
+ * inventory category (p3-items: the guesses of e74ad3c put "Bearing 32214 Taper Roller" under
+ * PACKING for the "tape" in "Taper"). `unclassified=true` lists the items with no Indent Type
+ * at all instead, so a form can offer them separately and say they are unclassified;
+ * `includeUnclassified=true` (with indentTypeId) lists the type's items first, then the
+ * unclassified ones (indent_type_id NULL: the indent form's "Unclassified items" toggle under
+ * indent.item_type_rule MAPPED_ONLY_WARN). Items of another type are never listed.
+ * Every row carries total_count (the full match count), so a caller pages with limit/offset
+ * and can always say how many it is not showing.
+ */
+export const itemSearchSchema = z.object({
+  q: z.string().trim().max(120).optional(),
+  limit: z.coerce.number().int().min(1).max(5000).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+  ids: csvIdArray,
+  indentTypeId: z.coerce.number().int().positive().optional(),
+  unclassified: z.enum(['true', 'false']).optional(),
+  includeUnclassified: z.enum(['true', 'false']).optional(),
+  category: z.string().trim().optional(),
+});
+
+/** The search's WHERE clause and parameters. */
+export function buildItemSearchFilter(s: z.infer<typeof itemSearchSchema>): { conditions: string[]; params: unknown[] } {
+  const params: unknown[] = [];
+  const conditions: string[] = ['i.deleted_at IS NULL'];
+  const next = (value: unknown): string => {
+    params.push(value);
+    return '$' + String(params.length);
+  };
+  if (s.ids && s.ids.length > 0) {
+    conditions.push(`i.id = ANY(${next(s.ids)}::bigint[])`);
+    return { conditions, params };
+  }
+  conditions.push('i.is_active = TRUE');
+  if (s.q && s.q.trim()) {
+    const p = next(`%${s.q.trim().toLowerCase()}%`);
+    conditions.push(
+      `(lower(i.item_code) LIKE ${p} OR lower(i.item_description) LIKE ${p} OR lower(i.item_name) LIKE ${p} ` +
+      `OR lower(COALESCE(i.item_specification, '')) LIKE ${p})`,
+    );
+  }
+  if (s.unclassified === 'true') {
+    conditions.push('i.indent_type_id IS NULL');
+  } else if (s.indentTypeId && s.includeUnclassified === 'true') {
+    conditions.push(`(i.indent_type_id = ${next(s.indentTypeId)} OR i.indent_type_id IS NULL)`);
+  } else if (s.indentTypeId) {
+    conditions.push(`i.indent_type_id = ${next(s.indentTypeId)}`);
+  }
+  if (s.category && s.category.trim()) {
+    const p = next(`%${s.category.trim().toLowerCase()}%`);
+    conditions.push(`(lower(COALESCE(it.name, '')) LIKE ${p} OR lower(COALESCE(mg.name, '')) LIKE ${p})`);
+  }
+  return { conditions, params };
+}
 
 router.get(
   '/search',
   requirePermission('item.view'),
-  validateQuery(z.object({
-    q: z.string().trim().max(120).optional(),
-    limit: z.coerce.number().int().min(1).max(5000).default(50),
-    offset: z.coerce.number().int().min(0).default(0),
-    ids: csvIdArray,
-    indentTypeId: z.coerce.number().int().positive().optional(),
-    category: z.string().trim().optional(),
-  })),
+  validateQuery(itemSearchSchema),
   asyncHandler(async (_req, res) => {
-    const { q, limit, offset, ids, indentTypeId, category } = parsedQuery<{
-      q?: string; limit: number; offset: number; ids?: number[]; indentTypeId?: number; category?: string;
-    }>(res);
+    const s = parsedQuery<z.infer<typeof itemSearchSchema>>(res);
+    const { q, limit, offset, ids, indentTypeId, category } = s;
 
-    const params: unknown[] = [];
-    const conditions: string[] = ['i.deleted_at IS NULL'];
+    const unclassifiedKey = s.unclassified === 'true' ? 'unclassified' : s.includeUnclassified === 'true' ? 'with-unclassified' : '*';
+    const cacheKey = `items:search:${q ? q.trim().toLowerCase() : '*'}:${indentTypeId ?? '*'}:${unclassifiedKey}:` +
+      `${category ? category.trim().toLowerCase() : '*'}:${ids && ids.length > 0 ? ids.join(',') : '*'}:${limit}:${offset}`;
 
-    if (ids && ids.length > 0) {
-      params.push(ids);
-      conditions.push(`i.id = ANY($${params.length}::bigint[])`);
-    } else {
-      conditions.push('i.is_active = TRUE');
-      if (q && q.trim()) {
-        params.push(`%${q.trim().toLowerCase()}%`);
-        const p = `$${params.length}`;
-        conditions.push(`(lower(i.item_code) LIKE ${p} OR lower(i.item_description) LIKE ${p} OR lower(COALESCE(i.item_specification, '')) LIKE ${p})`);
-      }
-      if (indentTypeId) {
-        const itRow = await queryOne<{ id: number; code: string; name: string }>(
-          `SELECT id, code, name FROM lookups WHERE id = $1 AND category = 'INDENT_TYPE' AND deleted_at IS NULL`,
-          [indentTypeId],
+    const rows = await appCache.getOrSet(
+      cacheKey,
+      async () => {
+        const { conditions, params } = buildItemSearchFilter(s);
+        params.push(limit);
+        const limitParam = `$${params.length}`;
+        params.push(offset);
+        const offsetParam = `$${params.length}`;
+
+        return await query(
+          `SELECT i.id, i.item_code, i.item_description, i.item_name, i.item_specification, i.standard_rate,
+                  i.uom_id, u.code AS uom_code, u.name AS uom_name, i.hsn_code, i.rack_id,
+                  COALESCE(i.live_stock_qty, 0)::numeric(18, 4) AS live_stock_qty,
+                  i.department_id, i.cost_centre_id, i.min_stock, i.max_stock,
+                  i.indent_type_id, ind.name AS indent_type_name, i.indent_type_source,
+                  i.item_type_id, it.name AS item_type_name,
+                  i.main_group_id, mg.name AS main_group_name,
+                  COALESCE(i.urs_require, FALSE) AS urs_require,
+                  COUNT(*) OVER()::int AS total_count
+             FROM items i
+             LEFT JOIN lookups u   ON u.id   = i.uom_id
+             LEFT JOIN lookups ind ON ind.id = i.indent_type_id
+             LEFT JOIN lookups it  ON it.id  = i.item_type_id
+             LEFT JOIN lookups mg  ON mg.id  = i.main_group_id
+            WHERE ${conditions.join(' AND ')}
+            ORDER BY ${s.includeUnclassified === 'true' ? '(i.indent_type_id IS NULL), ' : ''}i.item_code, i.id
+            LIMIT ${limitParam}
+            OFFSET ${offsetParam}`,
+          params,
         );
-        params.push(indentTypeId);
-        const idParam = `$${params.length}`;
-
-        if (itRow) {
-          const code = (itRow.code || '').toUpperCase();
-          const name = (itRow.name || '').toUpperCase();
-
-          if (code.includes('RAW_MATERIAL') || code.includes('NON_CONSUMABLE') || name.includes('RAW MATERIAL') || name.includes('NON CONSUMABLE')) {
-            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'RM'))`);
-          } else if (code.includes('TRADING') || name.includes('TRADING')) {
-            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'TRADING'))`);
-          } else if (code.includes('PACKING') || name.includes('PACKING')) {
-            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND (
-              lower(COALESCE(mg.name, '')) IN ('label', 'box', 'bag', 'wooden pallet', 'cap', 'ld plain bag', 'corrugated box', 'tape', 'stretch film', 'volte box', 'jar')
-              OR lower(i.item_description) LIKE '%packing%'
-              OR lower(i.item_description) LIKE '%corrugated%'
-              OR lower(i.item_description) LIKE '%box%'
-              OR lower(i.item_description) LIKE '%bag%'
-              OR lower(i.item_description) LIKE '%pallet%'
-              OR lower(i.item_description) LIKE '%label%'
-              OR lower(i.item_description) LIKE '%tape%'
-            )))`);
-          } else if (code.includes('CHEMICAL') || name.includes('CHEMICAL')) {
-            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND (
-              lower(COALESCE(mg.name, '')) LIKE '%chemical%'
-              OR lower(COALESCE(mg.name, '')) LIKE '%oil%'
-              OR lower(i.item_description) LIKE '%chemical%'
-              OR lower(i.item_description) LIKE '%acid%'
-              OR lower(i.item_description) LIKE '%thinner%'
-              OR lower(i.item_description) LIKE '%oil%'
-              OR lower(i.item_description) LIKE '%lubricant%'
-              OR lower(i.item_description) LIKE '%grease%'
-            )))`);
-          } else if (code.includes('CAPITAL') || name.includes('CAPITAL')) {
-            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND (
-              lower(COALESCE(mg.name, '')) LIKE '%die%'
-              OR lower(COALESCE(mg.name, '')) LIKE '%machine%'
-              OR lower(COALESCE(mg.name, '')) LIKE '%it division%'
-              OR lower(i.item_description) LIKE '%machine%'
-              OR lower(i.item_description) LIKE '%equipment%'
-            )))`);
-          } else if (code.includes('SEMI_FINISHED') || code.includes('WIP') || name.includes('SEMI FINISHED')) {
-            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'WIP'))`);
-          } else if (code.includes('CONSUMABLE') || code.includes('NEW_REQUIREMENT') || code.includes('SPARES') || code.includes('OTHER') || name.includes('CONSUMABLE') || name.includes('NEW REQUIREMENT') || name.includes('STORES') || name.includes('OTHER')) {
-            conditions.push(`(i.indent_type_id = ${idParam} OR (i.indent_type_id IS NULL AND i.inventory_category = 'GENERAL' AND NOT (
-              lower(COALESCE(mg.name, '')) IN ('label', 'box', 'bag', 'wooden pallet', 'cap', 'ld plain bag', 'corrugated box', 'tape', 'stretch film', 'volte box', 'jar')
-              OR lower(i.item_description) LIKE '%corrugated box%'
-              OR lower(i.item_description) LIKE '%wooden pallet%'
-            )))`);
-          } else {
-            conditions.push(`i.indent_type_id = ${idParam}`);
-          }
-        } else {
-          conditions.push(`i.indent_type_id = ${idParam}`);
-        }
-      }
-      if (category && category.trim()) {
-        params.push(`%${category.trim().toLowerCase()}%`);
-        const p = `$${params.length}`;
-        conditions.push(`(lower(COALESCE(it.name, '')) LIKE ${p} OR lower(COALESCE(mg.name, '')) LIKE ${p})`);
-      }
-    }
-
-    params.push(limit);
-    const limitParam = `$${params.length}`;
-    params.push(offset);
-    const offsetParam = `$${params.length}`;
-
-    const rows = await query(
-      `SELECT i.id, i.item_code, i.item_description, i.item_specification, i.standard_rate,
-              i.uom_id, u.code AS uom_code, u.name AS uom_name, i.hsn_code,
-              COALESCE(i.live_stock_qty, 0)::numeric(18, 4) AS live_stock_qty,
-              i.department_id, i.cost_centre_id, i.min_stock, i.max_stock,
-              i.indent_type_id, ind.name AS indent_type_name,
-              i.item_type_id, it.name AS item_type_name,
-              i.main_group_id, mg.name AS main_group_name,
-              COUNT(*) OVER()::int AS total_count
-         FROM items i
-         LEFT JOIN lookups u   ON u.id   = i.uom_id
-         LEFT JOIN lookups ind ON ind.id = i.indent_type_id
-         LEFT JOIN lookups it  ON it.id  = i.item_type_id
-         LEFT JOIN lookups mg  ON mg.id  = i.main_group_id
-        WHERE ${conditions.join(' AND ')}
-        ORDER BY i.item_code
-        LIMIT ${limitParam}
-        OFFSET ${offsetParam}`,
-      params,
+      },
+      3 * 60 * 1000,
+      CACHE_NS.ITEMS,
     );
+
     sendOk(res, rows);
   }),
 );
@@ -428,6 +534,7 @@ router.get(
     sendOk(res, {
       id: item.id,
       itemCode: item.item_code,
+      itemName: item.item_name ?? '',
       itemDescription: item.item_description,
       itemTypeId: item.item_type_id,
       itemTypeName: item.item_type_name,
@@ -454,6 +561,8 @@ router.get(
       gstRate: item.gst_rate,
       isActive: item.is_active,
       qcRequired: Boolean(item.qc_required),
+      ursRequire: Boolean(item.urs_require),
+      leadTimeDays: item.lead_time_days ?? null,
       live: {
         openIndentQty: live?.open_indent_qty ?? '0',
         pendingGrnQty: live?.pending_grn_qty ?? '0',
@@ -630,6 +739,7 @@ router.get(
          JOIN purchase_order_headers poh ON poh.id = pol.po_id
          JOIN suppliers s ON s.id = poh.supplier_id
         WHERE gl.item_id = $1 AND gh.status <> 'CANCELLED'
+          AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not a receipt
         ORDER BY gh.grn_date DESC, gl.id DESC
         LIMIT $2`,
       [id, historyLimit],
@@ -686,7 +796,8 @@ router.get(
 
 const itemSchema = z.object({
   itemCode: z.string().trim().min(1, 'Item code is required.').max(60),
-  itemDescription: z.string().trim().min(1, 'Item description is required.').max(300),
+  itemName: z.string().trim().max(300).optional(),
+  itemDescription: z.string().trim().max(300).default(''),
   itemTypeId: z.coerce.number().int().positive().nullable().optional(),
   departmentId: z.coerce.number().int().positive().nullable().optional(),
   costCentreId: z.coerce.number().int().positive().nullable().optional(),
@@ -704,7 +815,16 @@ const itemSchema = z.object({
   reorderQty: z.union([z.number(), z.string()]).nullable().optional(),
   gstRate: z.union([z.number(), z.string()]).nullable().optional(),
   isActive: z.boolean().default(true),
-  qcRequired: z.boolean().default(false),
+  // p3-items: left out = unchanged on an edit (the Item Master form did not send it, and the
+  // old default false switched QC off on every edit); a new item without it has no QC.
+  qcRequired: z.boolean().optional(),
+  ursRequire: z.boolean().optional(),
+  // p3-items: the item's own lead time in whole days (migration 068). Left out = unchanged on
+  // an edit; null clears it. The Item Master sync fills it from the sheet's "Lead Time" column.
+  leadTimeDays: z.number().int().min(0, 'Lead time cannot be negative.').max(3650, 'Lead time is at most 3,650 days.').nullable().optional(),
+}).refine((data) => Boolean(data.itemDescription.trim() || (data.itemName ?? '').trim()), {
+  message: 'Item description is required.',
+  path: ['itemDescription'],
 }).refine((data) => {
   if (data.minStock != null && data.minStock !== '' && data.maxStock != null && data.maxStock !== '') {
     return Number(data.minStock) <= Number(data.maxStock);
@@ -720,13 +840,15 @@ type ItemBody = z.infer<typeof itemSchema>;
 const numOrNull = (v: number | string | null | undefined) =>
   v === null || v === undefined || v === '' ? null : toRate(v);
 
+const resolvedItemDescription = (b: ItemBody) => b.itemDescription.trim() || (b.itemName ?? '').trim();
+
 const itemParams = (b: ItemBody, userId: number) => [
-  b.itemCode, b.itemDescription, b.itemTypeId ?? null, b.departmentId ?? null,
+  b.itemCode, resolvedItemDescription(b), b.itemTypeId ?? null, b.departmentId ?? null,
   b.costCentreId ?? null, b.mainGroupId ?? null, b.subMainGroupId ?? null,
   b.indentTypeId ?? null, b.uomId ?? null, b.hsnCode, b.itemSpecification,
   numOrNull(b.standardRate), numOrNull(b.reorderLevel),
   numOrNull(b.minStock), numOrNull(b.maxStock), numOrNull(b.reorderQty), numOrNull(b.gstRate),
-  b.isActive, b.qcRequired ?? false, userId,
+  b.isActive, b.qcRequired ?? null, userId,
 ];
 
 router.post(
@@ -735,27 +857,40 @@ router.post(
   validateBody(itemSchema),
   asyncHandler(async (req, res) => {
     const body = req.body as ItemBody;
+    const itemName = (body.itemName ?? '').trim();
+    const itemDesc = resolvedItemDescription(body);
 
-    const created = await withTransaction(async (tx) => {
+    const { created, linked } = await withTransaction(async (tx) => {
+      const invCat = await resolveItemInventoryCategory(tx, {
+        itemTypeId: body.itemTypeId ?? null,
+        indentTypeId: body.indentTypeId ?? null,
+      });
       const row = await txQueryOne<{ id: number }>(
         tx,
         `INSERT INTO items
            (item_code, item_description, item_type_id, department_id, cost_centre_id,
             main_group_id, sub_main_group_id, indent_type_id, uom_id, hsn_code,
             item_specification, standard_rate, reorder_level, min_stock, max_stock,
-            reorder_qty, gst_rate, is_active, qc_required, created_by, updated_by, source_date, source_time)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$20,
-                 CURRENT_DATE, to_char(now(),'HH24:MI:SS'))
+            reorder_qty, gst_rate, is_active, qc_required, created_by, updated_by, source_date, source_time,
+            indent_type_source, lead_time_days, item_name, urs_require, inventory_category)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,COALESCE($19::boolean, FALSE),$20,$20,
+                 CURRENT_DATE, to_char(now(),'HH24:MI:SS'),
+                 CASE WHEN $8::bigint IS NULL THEN NULL ELSE 'MANUAL' END, $21::int, $22::text, COALESCE($23::boolean, FALSE),
+                 COALESCE($24::text, 'GENERAL'))
+         -- qc_required: $19 is null when the request leaves it out (no QC for a new item).
          RETURNING id`,
-        itemParams(body, req.user!.id),
+        [...itemParams(body, req.user!.id), body.leadTimeDays ?? null, itemName, body.ursRequire ?? false, invCat],
       );
+      const didLink = await linkSubMainGroupParent(tx, body.mainGroupId ?? null, body.subMainGroupId ?? null);
       await auditIn(tx, {
         actor: actorFrom(req), action: 'CREATE', entity: 'item', entityId: row?.id,
-        entityLabel: `${body.itemCode} — ${body.itemDescription}`, after: body,
+        entityLabel: `${body.itemCode} — ${itemDesc}`, after: body,
       });
-      return row;
+      return { created: row, linked: didLink };
     });
 
+    invalidateItemCache();
+    if (linked) invalidateLookupCache();
     sendCreated(res, await queryOne(`${ITEM_SELECT} WHERE i.id = $1`, [created?.id]));
   }),
 );
@@ -767,28 +902,61 @@ router.put(
   asyncHandler(async (req, res) => {
     const id = idParam(req);
     const body = req.body as ItemBody;
+    const hasItemName = body.itemName !== undefined;
+    const itemName = (body.itemName ?? '').trim();
+    const itemDesc = resolvedItemDescription(body);
 
     const before = await queryOne('SELECT * FROM items WHERE id = $1 AND deleted_at IS NULL', [id]);
     if (!before) throw NotFoundError('Item');
 
-    await withTransaction(async (tx) => {
+    const linked = await withTransaction(async (tx) => {
+      const invCat = await resolveItemInventoryCategory(tx, {
+        itemTypeId: body.itemTypeId ?? (before.item_type_id as number | null) ?? null,
+        indentTypeId: body.indentTypeId !== undefined ? body.indentTypeId : ((before.indent_type_id as number | null) ?? null),
+        currentCategory: (before.inventory_category as string | null) ?? null,
+      });
       await tx.query(
         `UPDATE items
-            SET item_code = $1, item_description = $2, item_type_id = $3, department_id = $4,
+            SET item_code = $1, item_description = $2,
+                item_name = CASE WHEN $25::boolean THEN $26::text ELSE item_name END,
+                item_type_id = $3, department_id = $4,
                 cost_centre_id = $5, main_group_id = $6, sub_main_group_id = $7,
-                indent_type_id = $8, uom_id = $9, hsn_code = $10, item_specification = $11,
+                -- p10 (owner, 2026-12-04): the form sends an Indent Type only when the user changed
+                -- it; left out, it is kept. A chosen type is MANUAL and the sync keeps it; no type
+                -- (null) hands the item back to Item Master column L.
+                indent_type_id = CASE WHEN $24::boolean THEN $8::bigint ELSE indent_type_id END,
+                uom_id = $9, hsn_code = $10, item_specification = $11,
+                -- p3-items: a type a user changes here is theirs (MANUAL); an unchanged one keeps its source.
+                indent_type_source = CASE WHEN NOT $24::boolean OR indent_type_id IS NOT DISTINCT FROM $8::bigint THEN indent_type_source
+                                          WHEN $8::bigint IS NULL THEN NULL ELSE 'MANUAL' END,
                 standard_rate = $12, reorder_level = $13, min_stock = $14, max_stock = $15,
-                reorder_qty = $16, gst_rate = $17, is_active = $18, qc_required = $19,
+                reorder_qty = $16, gst_rate = $17, is_active = $18, qc_required = COALESCE($19::boolean, qc_required),
+                urs_require = CASE WHEN $27::boolean THEN $28::boolean ELSE urs_require END,
+                lead_time_days = CASE WHEN $22::boolean THEN $23::int ELSE lead_time_days END,
+                inventory_category = COALESCE($29::text, inventory_category),
                 updated_by = $20, updated_at = now()
           WHERE id = $21`,
-        [...itemParams(body, req.user!.id), id],
+        [...itemParams(body, req.user!.id), id, body.leadTimeDays !== undefined, body.leadTimeDays ?? null,
+         body.indentTypeId !== undefined, hasItemName, itemName, body.ursRequire !== undefined, body.ursRequire ?? false, invCat],
       );
+      const didLink = await linkSubMainGroupParent(tx, body.mainGroupId ?? null, body.subMainGroupId ?? null);
+      const propagated = await propagateItemToOpenDocuments(tx, id, {
+        itemCode: body.itemCode,
+        itemDescription: itemDesc,
+        itemSpecification: body.itemSpecification,
+        itemName: hasItemName ? itemName : null,
+        uomId: body.uomId ?? null,
+        mainGroupId: body.mainGroupId ?? null,
+      });
       await auditIn(tx, {
         actor: actorFrom(req), action: 'UPDATE', entity: 'item', entityId: id,
-        entityLabel: `${body.itemCode} — ${body.itemDescription}`, before, after: body,
+        entityLabel: `${body.itemCode} — ${itemDesc}`, before, after: { ...body, propagated },
       });
+      return didLink;
     });
 
+    invalidateItemCache();
+    if (linked) invalidateLookupCache();
     sendOk(res, await queryOne(`${ITEM_SELECT} WHERE i.id = $1`, [id]));
   }),
 );
@@ -844,6 +1012,7 @@ router.patch(
       });
     });
 
+    invalidateItemCache();
     sendOk(res, await queryOne(`${ITEM_SELECT} WHERE i.id = $1`, [id]));
   }),
 );
@@ -899,6 +1068,7 @@ router.delete(
       return { deleted: true, message: `${before.item_code} has been deleted.` };
     });
 
+    invalidateItemCache();
     sendOk(res, result);
   }),
 );

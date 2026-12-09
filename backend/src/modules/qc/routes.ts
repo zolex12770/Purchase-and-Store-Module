@@ -20,21 +20,45 @@ import { NotFoundError, ValidationError, BusinessRuleError } from '../../core/er
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { actorFrom, auditIn } from '../../core/audit.js';
 import { idempotent } from '../../core/idempotency.js';
-import { inwardGrnLine, type GrnLineForStock } from '../../domain/stock.js';
+import { inwardGrnLine, adjustGrnLineStock, stockReceivedByGrnLine, type GrnLineForStock } from '../../domain/stock.js';
 import { toQty, dec } from '../../domain/money.js';
 import { toDateOnly } from '../../domain/numbering.js';
 import { CLOSED_QC_STATUS, refreshGrnQcStatus } from '../../domain/qc.js';
+import { fyFilter } from '../../domain/list-filters.js';
+import { totalsByUom } from '../../domain/pending.js';
 
 const router = Router();
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
+/**
+ * A line removed from its posted GRN (migration 147, modules/grn/amend.ts) had its stock reversed and its
+ * open inspections closed: no decision may be recorded or changed on it any more (a release would put
+ * back stock the amendment took out).
+ */
+async function assertInspectionLineLive(
+  tx: Parameters<typeof txQueryOne>[0], qi: { grn_line_id: number | null; grn_no: string; item_code: string },
+): Promise<void> {
+  if (qi.grn_line_id == null) return;
+  const removed = await txQueryOne<{ line_no: number; void_reason: string | null }>(
+    tx, 'SELECT line_no, void_reason FROM grn_lines WHERE id = $1 AND voided_at IS NOT NULL', [qi.grn_line_id],
+  );
+  if (!removed) return;
+  throw BusinessRuleError(
+    `${qi.item_code} (line ${removed.line_no}) was removed from GRN ${qi.grn_no}` +
+    `${removed.void_reason ? ` (${removed.void_reason})` : ''}, so its inspection is closed: no decision can be recorded or changed on it.`,
+    { rule: 'GRN_LINE_REMOVED', grnNo: qi.grn_no, lineNo: removed.line_no },
+  );
+}
+
 /* ── GET /qc/stats ──────────────────────────────────────────────────────────── */
 
+// The filter bar sends several suppliers, items or employees as "12,15": a single number refused
+// a second pick with 422, and the QC page showed an error instead of the inspections.
 const statsSchema = z.object({
-  supplierId: z.coerce.number().int().positive().optional(),
-  itemId: z.coerce.number().int().positive().optional(),
-  inspectorId: z.coerce.number().int().positive().optional(),
-  userId: z.coerce.number().int().positive().optional(),
+  supplierId: csvIdArray,
+  itemId: csvIdArray,
+  inspectorId: csvIdArray,
+  userId: csvIdArray,
   departmentId: csvIdArray,
   costCentreId: csvIdArray,
   hodId: csvIdArray,
@@ -49,10 +73,9 @@ router.get(
   asyncHandler(async (_req, res) => {
     const q = parsedQuery<z.infer<typeof statsSchema>>(res);
     const b = new SqlBuilder();
-    if (q.supplierId) b.add('supplier_id = ?', q.supplierId);
-    if (q.itemId) b.add('item_id = ?', q.itemId);
-    const inspector = q.inspectorId || q.userId;
-    if (inspector) b.add('inspector_id = ?', inspector);
+    b.addIn('supplier_id', q.supplierId);
+    b.addIn('item_id', q.itemId);
+    b.addIn('inspector_id', q.inspectorId ?? q.userId);
     if (q.departmentId && q.departmentId.length > 0) {
       const p = b.push(q.departmentId);
       b.addRaw(`EXISTS (SELECT 1 FROM items i WHERE i.id = qc_inspections.item_id AND i.department_id = ANY(${p}))`);
@@ -98,15 +121,22 @@ const listSchema = listQuerySchema.extend({
   status: z.string().optional(),
   grnNo: z.string().optional(),
   itemCode: z.string().optional(),
-  itemId: z.coerce.number().int().positive().optional(),
-  supplierId: z.coerce.number().int().positive().optional(),
-  inspectorId: z.coerce.number().int().positive().optional(),
-  userId: z.coerce.number().int().positive().optional(),
+  itemText: z.string().trim().max(200).optional(),
+  itemId: csvIdArray,
+  supplierId: csvIdArray,
+  inspectorId: csvIdArray,
+  userId: csvIdArray,
   departmentId: csvIdArray,
   costCentreId: csvIdArray,
   hodId: csvIdArray,
+  /** p17: the inspected line's unit(s) of measure. */
+  uomId: csvIdArray,
   dateFrom: dateStr.optional(),
   dateTo: dateStr.optional(),
+  /** p8: financial year(s) of the inspection's GRN ('2026-27'). */
+  fy: fyFilter,
+  sortBy: z.enum(['createdAt', 'grnNo', 'itemCode', 'supplierName', 'status', 'receivedQty', 'acceptedQty']).optional(),
+  sortDir: z.enum(['asc', 'desc']).default('desc'),
 });
 
 router.get(
@@ -129,10 +159,14 @@ router.get(
       const p = b.push(`%${q.itemCode.toLowerCase()}%`);
       b.addRaw(`lower(qi.item_code) LIKE ${p}`);
     }
-    if (q.itemId) b.add('qi.item_id = ?', q.itemId);
-    if (q.supplierId) b.add('qi.supplier_id = ?', q.supplierId);
-    const inspector = q.inspectorId || q.userId;
-    if (inspector) b.add('qi.inspector_id = ?', inspector);
+    if (q.itemText) {
+      const p = b.push(`%${q.itemText.toLowerCase()}%`);
+      b.addRaw(`(lower(qi.item_code) LIKE ${p} OR lower(qi.item_name) LIKE ${p})`);
+    }
+    b.addIn('qi.item_id', q.itemId);
+    b.addIn('qi.uom_id', q.uomId);
+    b.addIn('qi.supplier_id', q.supplierId);
+    b.addIn('qi.inspector_id', q.inspectorId ?? q.userId);
     if (q.departmentId && q.departmentId.length > 0) {
       const p = b.push(q.departmentId);
       b.addRaw(`EXISTS (SELECT 1 FROM items i WHERE i.id = qi.item_id AND i.department_id = ANY(${p}))`);
@@ -145,6 +179,7 @@ router.get(
       const p = b.push(q.hodId);
       b.addRaw(`EXISTS (SELECT 1 FROM items i JOIN lookups d ON d.id = i.department_id WHERE i.id = qi.item_id AND (d.extra->>'hodUserId')::bigint = ANY(${p}))`);
     }
+    if (q.fy?.length) b.addRaw(`EXISTS (SELECT 1 FROM grn_headers fg WHERE fg.id = qi.grn_id AND fg.financial_year = ANY(${b.push(q.fy)}))`);
     if (q.dateFrom) b.add('qi.created_at >= ?::timestamptz', toKolkataStartOfDay(q.dateFrom));
     if (q.dateTo) b.add('qi.created_at <= ?::timestamptz', toKolkataEndOfDay(q.dateTo));
 
@@ -174,9 +209,23 @@ router.get(
        FROM qc_inspections qi ${b.where()}`,
       b.params,
     );
+    // p17: the same quantities per unit of measure (never added across units).
+    const byUom = await totalsByUom('qi.uom_id', {
+      receivedQty: 'qi.received_qty', acceptedQty: 'qi.accepted_qty', rejectedQty: 'qi.rejected_qty',
+    }, `FROM qc_inspections qi ${b.where()}`, b.params);
 
     const limit = b.push(q.pageSize);
     const offset = b.push(offsetOf(q));
+    const QC_SORT: Record<NonNullable<typeof q.sortBy>, string> = {
+      createdAt: 'qi.created_at',
+      grnNo: 'qi.grn_no',
+      itemCode: 'qi.item_code',
+      supplierName: 'qi.supplier_name',
+      status: 'qi.status',
+      receivedQty: 'qi.received_qty',
+      acceptedQty: 'qi.accepted_qty',
+    };
+    const qcOrder = `${QC_SORT[q.sortBy ?? 'createdAt']} ${q.sortDir === 'asc' ? 'ASC' : 'DESC'}`;
 
     const rows = await query(
       `SELECT qi.id, qi.grn_id, qi.grn_line_id, qi.grn_no, qi.item_id, qi.item_code,
@@ -184,11 +233,12 @@ router.get(
               qi.accepted_qty, qi.rejected_qty, qi.uom_id, qi.uom_code, qi.status,
               qi.inspector_id, qi.inspector_name, qi.inspection_date, qi.remarks,
               qi.rejection_reason, qi.next_action, qi.created_at, qi.updated_at,
-              gh.status AS grn_status
+              qi.decision_changed_at, qi.decision_changed_by_name, qi.decision_change_reason, qi.decision_change_count,
+              gh.status AS grn_status, gh.financial_year AS grn_financial_year
          FROM qc_inspections qi
          JOIN grn_headers gh ON gh.id = qi.grn_id
          ${b.where()}
-        ORDER BY qi.created_at DESC
+        ORDER BY ${qcOrder}, qi.id DESC
         LIMIT ${limit} OFFSET ${offset}`,
       b.params,
     );
@@ -199,6 +249,7 @@ router.get(
         totalReceivedQty: Number(totalsRow?.total_received ?? 0),
         totalAcceptedQty: Number(totalsRow?.total_accepted ?? 0),
         totalRejectedQty: Number(totalsRow?.total_rejected ?? 0),
+        byUom,
       },
     });
   }),
@@ -212,7 +263,7 @@ router.get(
   asyncHandler(async (req, res) => {
     const id = idParam(req);
     const inspection = await queryOne<Record<string, unknown>>(
-      `SELECT qi.*, gh.grn_date, gh.challan_no, gh.challan_date, gh.vehicle_no
+      `SELECT qi.*, gh.grn_date, gh.financial_year AS grn_financial_year, gh.challan_no, gh.challan_date, gh.vehicle_no
          FROM qc_inspections qi
          JOIN grn_headers gh ON gh.id = qi.grn_id
         WHERE qi.id = $1`,
@@ -263,6 +314,7 @@ router.post(
         [id],
       );
       if (!qi || !grn) throw NotFoundError('QC Inspection');
+      await assertInspectionLineLive(tx, qi);
 
       // Only a posted GRN's material is held for inspection. Nothing checked the
       // GRN, so a pass on a cancelled one would add the stock of a receipt that
@@ -323,12 +375,6 @@ router.post(
           `Sum of accepted (${shown(accepted)}) and rejected (${shown(rejected)}) cannot exceed received quantity (${shown(received)}).`,
           [{ field: 'acceptedQty', message: 'Accepted + Rejected exceeds received quantity.' }],
         );
-      }
-
-      if (isFail && !body.rejectionReason) {
-        throw ValidationError('Rejection reason is mandatory when failing inspection.', [
-          { field: 'rejectionReason', message: 'Rejection reason is required.' },
-        ]);
       }
 
       // A final decision accounts for the whole received quantity: what QC does
@@ -402,14 +448,26 @@ router.post(
           // "Sat Oct 17", and every release failed with a 500 (found 2026-10-17;
           // production had never run a QC pass). SR. NO. is the line's number,
           // as for every line received at posting.
-          await inwardGrnLine(tx, lineForStock, {
-            grnId: qi.grn_id,
-            grnNo: qi.grn_no,
-            grnDate: toDateOnly(grn.grn_date),
-            supplierId: grn.supplier_id,
-            srNo: grnLine.line_no,
-            userId: req.user!.id,
-          });
+          // A line released before and taken back by an admin decision change (Passed -> Failed /
+          // On Hold) already owns its lot: a second inward of that lot collided ("A record with
+          // these details already exists", live-copy check 4-Dec). Re-release it by the difference.
+          const lot = await txQueryOne<{ mln_no: string }>(tx, 'SELECT mln_no FROM grn_line_mlns WHERE grn_line_id = $1', [grnLine.id]);
+          if (lot?.mln_no) {
+            const inStock = (await stockReceivedByGrnLine(tx, qi.grn_id)).get(Number(grnLine.id)) ?? '0';
+            const delta = dec(accepted).minus(dec(inStock));
+            await adjustGrnLineStock(tx, lineForStock, toQty(delta), {
+              grnId: qi.grn_id, grnNo: qi.grn_no, grnDate: toDateOnly(grn.grn_date), supplierId: grn.supplier_id, userId: req.user!.id,
+            });
+          } else {
+            await inwardGrnLine(tx, lineForStock, {
+              grnId: qi.grn_id,
+              grnNo: qi.grn_no,
+              grnDate: toDateOnly(grn.grn_date),
+              supplierId: grn.supplier_id,
+              srNo: grnLine.line_no,
+              userId: req.user!.id,
+            });
+          }
           stockMoved = true;
         }
       }
@@ -446,6 +504,179 @@ router.post(
     sendOk(res, {
       ...result,
       message: `Quality inspection for ${result.itemCode} recorded as ${result.status.replace(/_/g, ' ')}.`,
+    });
+  }),
+);
+
+/* ── POST /qc/inspections/:id/change-decision ───────────────────────────────── */
+
+// Owner addendum 2026-12-04 (item 2): an authorised user (qc.adjust, migration 141) changes a RECORDED
+// decision — a pass included, which /decide treats as final — with a mandatory reason and an explicit
+// confirmation. The line's stock is re-posted through the same helpers as every receipt
+// (inwardGrnLine / adjustGrnLineStock): what the line has in stock now becomes what the new decision
+// releases (its accepted quantity for a pass, nothing otherwise). A change that would take out stock
+// already issued from the line's lot, or take the item below zero, is refused before anything is written.
+const changeSchema = decisionSchema.extend({
+  reason: z.string().trim().max(1000).optional().default(''),
+  confirm: z.boolean().refine((v) => v === true, 'Confirm that a recorded QC decision is being changed.'),
+});
+
+router.post(
+  '/inspections/:id/change-decision',
+  requirePermission('qc.adjust'),
+  idempotent(),
+  validateBody(changeSchema),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const body = req.body as z.infer<typeof changeSchema>;
+
+    const result = await withTransaction(async (tx) => {
+      const ref = await txQueryOne<{ grn_id: number }>(tx, 'SELECT grn_id FROM qc_inspections WHERE id = $1', [id]);
+      if (!ref) throw NotFoundError('QC Inspection');
+      const grn = await txQueryOne<{ grn_no: string; status: string; grn_date: string; supplier_id: number | null }>(
+        tx, 'SELECT grn_no, status, grn_date, supplier_id FROM grn_headers WHERE id = $1 FOR UPDATE', [ref.grn_id],
+      );
+      const qi = await txQueryOne<{
+        id: number; grn_id: number; grn_line_id: number; grn_no: string; item_id: number; item_code: string;
+        received_qty: string; accepted_qty: string; rejected_qty: string; status: string;
+      }>(
+        tx,
+        `SELECT id, grn_id, grn_line_id, grn_no, item_id, item_code, received_qty, accepted_qty, rejected_qty, status
+           FROM qc_inspections WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (!qi || !grn) throw NotFoundError('QC Inspection');
+      await assertInspectionLineLive(tx, qi);
+      if (grn.status !== 'POSTED' || qi.status === CLOSED_QC_STATUS) {
+        throw BusinessRuleError(
+          `GRN ${grn.grn_no} is ${grn.status === 'DRAFT' ? 'still a draft' : 'cancelled'}, so this inspection's decision cannot be changed.`,
+          { grnStatus: grn.status, inspectionStatus: qi.status },
+        );
+      }
+      if (qi.status === 'PENDING_QC') {
+        throw BusinessRuleError(`No QC decision has been recorded for ${qi.item_code} on GRN ${qi.grn_no} yet: inspect it first.`);
+      }
+
+      const accepted = toQty(body.acceptedQty);
+      const rejected = toQty(body.rejectedQty);
+      const received = toQty(qi.received_qty);
+      const split = dec(accepted).plus(dec(rejected));
+      const shown = (v: string) => dec(v).toString();
+      const isPass = body.status === 'QC_PASSED' || body.status === 'ACCEPTED_WITH_DEVIATION';
+      const isFail = body.status === 'QC_FAILED';
+      const isFinal = isPass || isFail;
+      // The same rules as a first decision (POST /decide).
+      if (isFail && dec(accepted).greaterThan(0)) {
+        throw ValidationError('A failed inspection rejects the whole lot; record a partial acceptance as Accepted with deviation.',
+          [{ field: 'acceptedQty', message: 'A failed inspection accepts nothing.' }]);
+      }
+      if (isPass && !dec(accepted).greaterThan(0)) {
+        throw ValidationError('A pass accepts some of the lot; to reject the whole lot, record QC Failed.',
+          [{ field: 'acceptedQty', message: 'A pass accepts more than 0.' }]);
+      }
+      if (split.greaterThan(dec(received))) {
+        throw ValidationError(`Sum of accepted (${shown(accepted)}) and rejected (${shown(rejected)}) cannot exceed received quantity (${shown(received)}).`,
+          [{ field: 'acceptedQty', message: 'Accepted + Rejected exceeds received quantity.' }]);
+      }
+      if (isFinal && !split.equals(dec(received))) {
+        throw ValidationError(
+          `A final QC decision must account for the whole received quantity: accepted (${shown(accepted)}) + rejected (${shown(rejected)}) must equal received (${shown(received)}).`,
+          [{ field: 'acceptedQty', message: 'Accepted + Rejected must equal the received quantity.' }]);
+      }
+      if (body.status === qi.status && dec(accepted).equals(dec(qi.accepted_qty)) && dec(rejected).equals(dec(qi.rejected_qty))) {
+        throw BusinessRuleError('This is the decision already recorded: nothing changes.');
+      }
+
+      // Stock: what the line has in stock now (net of its GRN ledger rows) becomes what the new decision releases.
+      const inStock = (await stockReceivedByGrnLine(tx, qi.grn_id)).get(Number(qi.grn_line_id)) ?? '0';
+      const newUsable = isPass ? accepted : toQty(0);
+      const delta = dec(newUsable).minus(dec(inStock));
+      const grnLine = await txQueryOne<{
+        id: number; line_no: number; item_id: number; po_line_id: number | null; uom_id: number | null;
+        batch_no: string; receipt_location: string;
+      }>(tx, 'SELECT id, line_no, item_id, po_line_id, uom_id, batch_no, receipt_location FROM grn_lines WHERE id = $1', [qi.grn_line_id]);
+      if (!grnLine) throw NotFoundError('GRN line');
+      const lot = await txQueryOne<{ mln_no: string }>(tx, 'SELECT mln_no FROM grn_line_mlns WHERE grn_line_id = $1', [grnLine.id]);
+
+      if (delta.isNegative()) {
+        if (lot?.mln_no) {
+          const issued = await txQueryOne<{ qty: string }>(
+            tx,
+            `SELECT COALESCE(SUM(outward_qty - inward_qty), 0) AS qty FROM stock_ledger
+              WHERE mln_no = $1 AND txn_type NOT IN ('GRN_INWARD', 'GRN_REVERSAL')`,
+            [lot.mln_no],
+          );
+          if (dec(issued?.qty ?? '0').greaterThan(dec(newUsable))) {
+            throw BusinessRuleError(
+              `${shown(toQty(issued!.qty))} of ${qi.item_code} from lot ${lot.mln_no} (GRN ${qi.grn_no}) has already been issued, `
+              + `so this decision cannot release less than that (the new decision releases ${shown(newUsable)}). `
+              + 'Reverse those issues first, then change the decision.',
+              { lot: lot.mln_no, issuedQty: toQty(issued!.qty), newReleaseQty: newUsable },
+            );
+          }
+        }
+        const item = await txQueryOne<{ live_stock_qty: string }>(tx, 'SELECT live_stock_qty FROM items WHERE id = $1 FOR UPDATE', [grnLine.item_id]);
+        if (dec(item?.live_stock_qty ?? '0').lessThan(delta.abs())) {
+          throw BusinessRuleError(
+            `This change takes ${shown(toQty(delta.abs()))} of ${qi.item_code} back out of stock, but only ${shown(toQty(item?.live_stock_qty ?? '0'))} `
+            + 'is in stock now (part of it has left the store). Bring that stock back first, then change the decision.',
+            { itemCode: qi.item_code, inStock: toQty(item?.live_stock_qty ?? '0'), takesOut: toQty(delta.abs()) },
+          );
+        }
+      }
+
+      let stockMoved = false;
+      if (!delta.isZero()) {
+        const lineForStock: GrnLineForStock = {
+          id: grnLine.id, item_id: grnLine.item_id, po_line_id: grnLine.po_line_id, grn_qty: received,
+          accepted_qty: newUsable, uom_id: grnLine.uom_id, batch_no: grnLine.batch_no ?? '', receipt_location: grnLine.receipt_location ?? '',
+        };
+        const ctx = { grnId: qi.grn_id, grnNo: qi.grn_no, grnDate: toDateOnly(grn.grn_date), supplierId: grn.supplier_id, userId: req.user!.id };
+        if (!lot?.mln_no && dec(inStock).isZero()) {
+          // Never released before (failed / held): the release issues the line's lot, as a first pass does.
+          await inwardGrnLine(tx, lineForStock, { ...ctx, srNo: grnLine.line_no });
+        } else {
+          await adjustGrnLineStock(tx, lineForStock, toQty(delta), ctx);
+        }
+        stockMoved = true;
+      }
+
+      await tx.query(
+        `UPDATE qc_inspections
+            SET status = $2, accepted_qty = $3, rejected_qty = $4,
+                remarks = CASE WHEN $5 = '' THEN remarks ELSE $5 END,
+                rejection_reason = $6, next_action = CASE WHEN $7 = '' THEN next_action ELSE $7 END,
+                decision_changed_at = now(), decision_changed_by = $8, decision_changed_by_name = $9,
+                decision_change_reason = $10, decision_change_count = decision_change_count + 1, updated_at = now()
+          WHERE id = $1`,
+        [id, body.status, accepted, rejected, body.remarks, body.rejectionReason, body.nextAction,
+          req.user!.id, req.user!.employeeName, body.reason],
+      );
+      await tx.query('UPDATE grn_lines SET accepted_qty = $2, rejected_qty = $3, updated_at = now() WHERE id = $1',
+        [qi.grn_line_id, isFinal ? accepted : null, isFinal ? rejected : null]);
+      const overallQcStatus = await refreshGrnQcStatus(tx, qi.grn_id);
+      const after = (await stockReceivedByGrnLine(tx, qi.grn_id)).get(Number(qi.grn_line_id)) ?? '0';
+
+      await auditIn(tx, {
+        actor: actorFrom(req),
+        action: 'QC_DECISION_CHANGE',
+        entity: 'qc_inspection',
+        entityId: id,
+        entityLabel: `${qi.grn_no} - ${qi.item_code}`,
+        before: { status: qi.status, acceptedQty: toQty(qi.accepted_qty), rejectedQty: toQty(qi.rejected_qty), lineStockQty: toQty(inStock) },
+        after: { status: body.status, acceptedQty: accepted, rejectedQty: rejected, lineStockQty: toQty(after), stockDelta: toQty(delta), overallQcStatus },
+        message: `QC decision for ${qi.item_code} on GRN ${qi.grn_no} changed from ${qi.status} to ${body.status}. Reason: ${body.reason}`,
+      });
+
+      return {
+        inspectionId: id, itemCode: qi.item_code, previousStatus: qi.status, status: body.status, overallQcStatus,
+        stockMoved, stockDelta: toQty(delta), acceptedQty: accepted, rejectedQty: rejected,
+      };
+    });
+
+    sendOk(res, {
+      ...result,
+      message: `QC decision for ${result.itemCode} changed from ${result.previousStatus.replace(/_/g, ' ')} to ${result.status.replace(/_/g, ' ')}.`,
     });
   }),
 );

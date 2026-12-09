@@ -204,6 +204,9 @@ beforeAll(async () => {
   await seed.seedSystem();
   seedSystem = seed.seedSystem;
   query = db.query as Q;
+  // p2-sec: these tests exercise the sync itself, which runs only while Live Sync (google_sync.enabled,
+  // seeded OFF) is ON since commit f0d5d1c. The OFF refusal is pinned in its own test.
+  await query(`UPDATE app_settings SET value = 'true'::jsonb WHERE key = 'google_sync.enabled'`);
   envRef = env as unknown as typeof envRef;
   // A key file that exists, so that "the Google key can be used"; `reader` replaces every Google read.
   keyFile = path.join(paths.root, `inventory-schedule-test-key-${process.pid}.json`);
@@ -382,6 +385,19 @@ describe('Header rows: a tab whose layout changed is not imported', () => {
     expect(await live()).toBe(5);
     expect(await posted('TRADING', 'Inward Trading')).toBe(0);
     books.TRADING = { stock: [{ code: 'TTR-1', live: 5 }], movements: [[], []], adjustments: [] };
+  });
+
+  it('a live-stock tab whose header row is completely blank still syncs when data rows match exact columns', async () => {
+    books.FG = {
+      stock: [{ code: 'LEZAUS66BM', live: 55, opening: 55 }],
+      stockHeader: [],
+      stockRows: [[1, 'LEZAUS66BM', '6-6BM', 2.7, 'ZOR', 'Copper FG Material', 'BA-01', 55, 0.1485]],
+      movements: [[], []],
+      adjustments: [],
+    };
+    const r = await engine.syncCategoryFromSheet('FG', { reader, userId: null });
+    expect(r.status).toBe('SUCCESS');
+    expect(r.items.inSheet).toBe(1);
   });
 });
 

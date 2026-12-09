@@ -13,7 +13,8 @@ import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
   parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvIdArray,
 } from '../../core/http.js';
-import { NotFoundError, ConflictError } from '../../core/errors.js';
+import { NotFoundError, ConflictError, BusinessRuleError, ValidationError } from '../../core/errors.js';
+import { BASE_CURRENCY, isIsoCurrency, normalizeCurrencyCode } from '../../domain/currencies.js';
 import { requirePermission } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
 import {
@@ -22,6 +23,7 @@ import {
   applyStrongProposals, scanSupplierMapping, verifySupplierMapping,
   exceptionListSchema, type ExceptionListQuery,
 } from './supplier-mapping.js';
+import { appCache, CACHE_NS, invalidateSupplierCache } from '../../core/cache.js';
 
 const router = Router();
 
@@ -38,6 +40,7 @@ const SORTABLE: Record<string, string> = {
 export const listSchema = listQuerySchema.extend({
   isActive: z.enum(['true', 'false']).optional(),
   verificationStatus: z.enum(['VERIFIED', 'UNVERIFIED', 'MERGED']).optional(),
+  origin: z.enum(['DOMESTIC', 'IMPORT']).optional(),
   state: z.string().trim().max(100).optional(),
   city: z.string().trim().max(100).optional(),
 });
@@ -48,6 +51,7 @@ export function buildSupplierFilter(q: z.infer<typeof listSchema>): SqlBuilder {
   b.addRaw('s.deleted_at IS NULL');
   if (q.isActive) b.addRaw(`s.is_active = ${q.isActive === 'true' ? 'TRUE' : 'FALSE'}`);
   if (q.verificationStatus) b.add('s.verification_status = ?', q.verificationStatus);
+  if (q.origin) b.add('s.origin = ?', q.origin);
   b.add('lower(s.state) = lower(?)', q.state);
   b.add('lower(s.city) = lower(?)', q.city);
   if (q.search) {
@@ -59,6 +63,43 @@ export function buildSupplierFilter(q: z.infer<typeof listSchema>): SqlBuilder {
     );
   }
   return b;
+}
+
+/**
+ * Owner directive 8-Dec-2026 (migration 150): the supplier's two contact persons in camelCase, as the
+ * create, update, detail and profile answers return them (contactPerson stays the first contact's name,
+ * the Supplier sheet's column).
+ */
+export function contactPersonsOf(s: Record<string, unknown> | null | undefined): Record<string, string> {
+  const t = (v: unknown) => (v == null ? '' : String(v));
+  return {
+    contactPerson: t(s?.contact_person),
+    contactPersonDesignation: t(s?.contact_person_designation),
+    contactPersonMobile: t(s?.contact_person_mobile),
+    contactPersonEmail: t(s?.contact_person_email),
+    contactPerson2: t(s?.contact_person2),
+    contactPerson2Designation: t(s?.contact_person2_designation),
+    contactPerson2Mobile: t(s?.contact_person2_mobile),
+    contactPerson2Email: t(s?.contact_person2_email),
+  };
+}
+
+/**
+ * The supplier currency to store (owner directive 8-Dec-2026): one of the ISO 4217 currencies
+ * (domain/currencies.ts), saved in capitals; INR when none is chosen. On an edit, an absent currency keeps
+ * the stored one, and the stored value sent back unchanged is kept as it is, even an older free-text value,
+ * so an unrelated edit never fails on it.
+ */
+export function supplierCurrencyToStore(sent: string | undefined, stored?: string | null): string {
+  if (sent === undefined) return stored ?? BASE_CURRENCY;
+  const code = normalizeCurrencyCode(sent);
+  if (stored != null && code === normalizeCurrencyCode(stored)) return stored;
+  if (code === '') return BASE_CURRENCY;
+  if (!isIsoCurrency(code)) {
+    const message = `"${sent.trim()}" is not a currency code. Choose the currency from the list (for example INR - Indian Rupee).`;
+    throw ValidationError(message, [{ field: 'currencyCode', message }]);
+  }
+  return code;
 }
 
 /* ── GET /suppliers ─────────────────────────────────────────────────────────── */
@@ -121,6 +162,9 @@ router.get(
               s.mobile_no, s.email, s.gst_no, s.payment_terms, s.currency_code,
               s.contact_person, s.pin_code, s.is_active, s.verification_status, s.origin,
               s.gst_return_type, s.account_group, s.quality_person_name, s.quality_person_mobile, s.quality_person_email,
+              -- Migration 150: the first contact's details and the second contact.
+              s.contact_person_designation, s.contact_person_mobile, s.contact_person_email,
+              s.contact_person2, s.contact_person2_designation, s.contact_person2_mobile, s.contact_person2_email,
               s.created_at, s.updated_at,
               COALESCE(p.po_count, 0)::int   AS po_count,
               COALESCE(p.total_value, 0)     AS total_purchase_value,
@@ -162,20 +206,40 @@ router.get(
     // Names the records a filter holds by id (a drill-down's ?supplierId=), inactive ones
     // too: the filter bar showed "Supplier: #10039" for any not in its results (C41).
     ids: csvIdArray,
+    verifiedOnly: z.enum(['true', 'false']).optional(),
   })),
   asyncHandler(async (_req, res) => {
-    const { q, limit, ids } = parsedQuery<{ q?: string; limit: number; ids?: number[] }>(res);
+    const { q, limit, ids, verifiedOnly } = parsedQuery<{
+      q?: string; limit: number; ids?: number[]; verifiedOnly?: 'true' | 'false';
+    }>(res);
+    const onlyVerified = verifiedOnly === 'true';
+    const normQ = (q ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
     const match = ids
       ? { sql: 'id = ANY($1::bigint[])', param: ids }
-      : { sql: `is_active = TRUE AND ($1 = '%%' OR lower(supplier_name) LIKE $1 OR lower(supplier_code) LIKE $1 OR lower(gst_no) LIKE $1)`, param: `%${(q ?? '').toLowerCase()}%` };
-    const rows = await query(
-      `SELECT id, supplier_code, supplier_name, address, city, state, payment_terms, currency_code, gst_no, mobile_no, email
-         FROM suppliers
-        WHERE deleted_at IS NULL AND ${match.sql}
-        ORDER BY supplier_name
-        LIMIT $2`,
-      [match.param, limit],
+      : {
+          sql: `is_active = TRUE${onlyVerified ? " AND verification_status = 'VERIFIED'" : ''} AND ($1 = '%%' OR lower(supplier_name) LIKE $1 OR lower(supplier_name_key(supplier_name)) LIKE $1 OR lower(supplier_code) LIKE $1 OR lower(gst_no) LIKE $1)`,
+          param: `%${normQ}%`,
+        };
+
+    const cacheKey = `suppliers:search:${onlyVerified ? 'verified' : 'all'}:${normQ || '*'}:${ids && ids.length > 0 ? ids.join(',') : '*'}:${limit}`;
+
+    const rows = await appCache.getOrSet(
+      cacheKey,
+      async () => {
+        return await query(
+          `SELECT id, supplier_code, supplier_name, address, city, state, payment_terms, currency_code, gst_no, mobile_no, email,
+                  verification_status, origin
+             FROM suppliers
+            WHERE deleted_at IS NULL AND ${match.sql}
+            ORDER BY (verification_status = 'VERIFIED') DESC, supplier_name
+            LIMIT $2`,
+          [match.param, limit],
+        );
+      },
+      5 * 60 * 1000,
+      CACHE_NS.SUPPLIERS,
     );
+
     sendOk(res, rows);
   }),
 );
@@ -187,46 +251,60 @@ router.get(
   requirePermission('supplier.view'),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
-    const s = await queryOne<Record<string, unknown>>(
-      `SELECT id, supplier_code, supplier_name, address, state, city, country,
-              mobile_no, email, gst_no, payment_terms, currency_code, contact_person, pin_code, is_active,
-              verification_status, origin,
-              gst_return_type, account_group, quality_person_name, quality_person_mobile, quality_person_email
-         FROM suppliers WHERE id = $1 AND deleted_at IS NULL`,
-      [id],
-    );
-    if (!s) throw NotFoundError('Supplier');
 
-    // Everything a PO header needs from a supplier, in one round-trip.
-    sendOk(res, {
-      id: s.id,
-      supplierCode: s.supplier_code,
-      supplierName: s.supplier_name,
-      address: s.address,
-      state: s.state,
-      city: s.city,
-      country: s.country,
-      mobileNo: s.mobile_no,
-      email: s.email,
-      gstNo: s.gst_no,
-      paymentTerms: s.payment_terms,
-      currencyCode: s.currency_code,
-      contactPerson: s.contact_person,
-      pinCode: s.pin_code,
-      isActive: s.is_active,
-      verificationStatus: s.verification_status,
-      origin: s.origin,
-      gstReturnType: s.gst_return_type,
-      gst_return_type: s.gst_return_type,
-      accountGroup: s.account_group,
-      account_group: s.account_group,
-      qualityPersonName: s.quality_person_name,
-      quality_person_name: s.quality_person_name,
-      qualityPersonMobile: s.quality_person_mobile,
-      quality_person_mobile: s.quality_person_mobile,
-      qualityPersonEmail: s.quality_person_email,
-      quality_person_email: s.quality_person_email,
-    });
+    const profile = await appCache.getOrSet(
+      `suppliers:profile:${id}`,
+      async () => {
+        const s = await queryOne<Record<string, unknown>>(
+          `SELECT id, supplier_code, supplier_name, address, state, city, country,
+                  mobile_no, email, gst_no, payment_terms, currency_code, contact_person, pin_code, is_active,
+                  verification_status, origin,
+                  gst_return_type, account_group, quality_person_name, quality_person_mobile, quality_person_email,
+                  contact_person_designation, contact_person_mobile, contact_person_email,
+                  contact_person2, contact_person2_designation, contact_person2_mobile, contact_person2_email
+             FROM suppliers WHERE id = $1 AND deleted_at IS NULL`,
+          [id],
+        );
+        if (!s) throw NotFoundError('Supplier');
+
+        // Everything a PO header needs from a supplier, in one round-trip.
+        return {
+          id: s.id,
+          supplierCode: s.supplier_code,
+          supplierName: s.supplier_name,
+          address: s.address,
+          state: s.state,
+          city: s.city,
+          country: s.country,
+          mobileNo: s.mobile_no,
+          email: s.email,
+          gstNo: s.gst_no,
+          paymentTerms: s.payment_terms,
+          currencyCode: s.currency_code,
+          contactPerson: s.contact_person,
+          pinCode: s.pin_code,
+          isActive: s.is_active,
+          verificationStatus: s.verification_status,
+          origin: s.origin,
+          gstReturnType: s.gst_return_type,
+          gst_return_type: s.gst_return_type,
+          accountGroup: s.account_group,
+          account_group: s.account_group,
+          qualityPersonName: s.quality_person_name,
+          quality_person_name: s.quality_person_name,
+          qualityPersonMobile: s.quality_person_mobile,
+          quality_person_mobile: s.quality_person_mobile,
+          qualityPersonEmail: s.quality_person_email,
+          quality_person_email: s.quality_person_email,
+          // Migration 150: the first contact's details (contactPerson is the name) and the second contact.
+          ...contactPersonsOf(s),
+        };
+      },
+      10 * 60 * 1000,
+      CACHE_NS.SUPPLIERS,
+    );
+
+    sendOk(res, profile);
   }),
 );
 
@@ -345,7 +423,7 @@ router.post(
   validateBody(z.object({
     targetSupplierId: z.coerce.number().int().positive(),
     expectedOriginalSupplierId: z.coerce.number().int().positive(),
-    note: z.string().trim().min(1, 'Reason or note is required for correction.').max(500),
+    note: z.string().trim().max(500).optional().default(''),
   })),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -357,6 +435,7 @@ router.post(
       const plan = await planCorrection(tx, id, targetSupplierId, expectedOriginalSupplierId);
       return applyCorrection(tx, plan, note, actor, req.user!.id);
     });
+    invalidateSupplierCache();
     sendOk(res, result);
   }),
 );
@@ -384,7 +463,7 @@ router.post(
     qualityPersonName: z.string().trim().default(''),
     qualityPersonMobile: z.string().trim().default(''),
     qualityPersonEmail: z.string().trim().default(''),
-    note: z.string().trim().min(1, 'Confirmation note is required.').max(500),
+    note: z.string().trim().max(500).optional().default(''),
   })),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -392,6 +471,7 @@ router.post(
     const result = await withTransaction((tx) =>
       confirmNewSupplier(tx, id, req.body, actor, req.user!.id, generateSupplierCode),
     );
+    invalidateSupplierCache();
     sendOk(res, result);
   }),
 );
@@ -400,7 +480,7 @@ router.post(
   '/exceptions/:id/dismiss',
   requirePermission('supplier.approve'),
   validateBody(z.object({
-    note: z.string().trim().min(1, 'Dismissal reason is required.').max(500),
+    note: z.string().trim().max(500).optional().default(''),
   })),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -409,6 +489,7 @@ router.post(
     const result = await withTransaction((tx) =>
       dismissException(tx, id, note, actor, req.user!.id),
     );
+    invalidateSupplierCache();
     sendOk(res, result);
   }),
 );
@@ -455,11 +536,19 @@ router.get(
       [id],
     );
 
-    sendOk(res, { ...supplier, summary, recentPurchaseOrders: recentPos, topItems });
+    sendOk(res, { ...supplier, ...contactPersonsOf(supplier), summary, recentPurchaseOrders: recentPos, topItems });
   }),
 );
 
 /* ── Create / update ────────────────────────────────────────────────────────── */
+
+/** A contact person's mobile: digits, with a leading + and - or spaces between them (6 to 15 digits). */
+const contactMobileSchema = z.string().trim().max(30).refine(
+  (v) => v === '' || (/^\+?[0-9][0-9 -]*$/.test(v) && v.replace(/[^0-9]/g, '').length >= 6 && v.replace(/[^0-9]/g, '').length <= 15),
+  'Enter a valid mobile number: 6 to 15 digits, with + - or spaces only.',
+);
+const contactEmailSchema = z.string().trim().max(200)
+  .refine((v) => v === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), 'Enter a valid email address.');
 
 const supplierSchema = z.object({
   supplierCode: z.string().trim().max(50).optional(),
@@ -479,8 +568,19 @@ const supplierSchema = z.object({
       'Enter a valid 15-character GSTIN (e.g. 27AAACP1234F1Z5).',
     ),
   paymentTerms: z.string().trim().max(100).default(''),
-  currencyCode: z.string().trim().max(10).default('INR'),
+  // Owner directive 8-Dec-2026: an ISO 4217 currency (supplierCurrencyToStore). Absent: INR for a new
+  // supplier, the stored currency on an edit.
+  currencyCode: z.string().trim().max(10).optional(),
   contactPerson: z.string().trim().max(150).default(''),
+  // Migration 150: the first contact's details and a second contact person, all optional. Absent on an
+  // edit keeps the stored value (older clients do not send them).
+  contactPersonDesignation: z.string().trim().max(100).optional(),
+  contactPersonMobile: contactMobileSchema.optional(),
+  contactPersonEmail: contactEmailSchema.optional(),
+  contactPerson2: z.string().trim().max(150).optional(),
+  contactPerson2Designation: z.string().trim().max(100).optional(),
+  contactPerson2Mobile: contactMobileSchema.optional(),
+  contactPerson2Email: contactEmailSchema.optional(),
   pinCode: z.string().trim().max(12).default(''),
   notes: z.string().trim().max(1000).default(''),
   isActive: z.boolean().default(true),
@@ -519,6 +619,7 @@ router.post(
     await ensureSupplierColumns();
     const body = req.body as z.infer<typeof supplierSchema>;
     let code = body.supplierCode && body.supplierCode.length > 0 ? body.supplierCode : '';
+    const currencyCode = supplierCurrencyToStore(body.currencyCode);
 
     const created = await withTransaction(async (tx) => {
       if (!code) code = await generateSupplierCode(tx);
@@ -528,24 +629,32 @@ router.post(
            (supplier_code, supplier_name, address, state, city, country, mobile_no, email,
             gst_no, payment_terms, currency_code, contact_person, pin_code, notes, is_active,
             gst_return_type, account_group, quality_person_name, quality_person_mobile, quality_person_email,
-            created_by, updated_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$21)
+            created_by, updated_by,
+            contact_person_designation, contact_person_mobile, contact_person_email,
+            contact_person2, contact_person2_designation, contact_person2_mobile, contact_person2_email)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$21,
+                 $22,$23,$24,$25,$26,$27,$28)
          RETURNING id`,
         [code, body.supplierName, body.address, body.state, body.city, body.country,
          body.mobileNo, body.email, body.gstNo.toUpperCase(), body.paymentTerms,
-         body.currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive,
+         currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive,
          body.gstReturnType || null, body.accountGroup || null, body.qualityPersonName || null,
          body.qualityPersonMobile || null, body.qualityPersonEmail || null,
-         req.user!.id],
+         req.user!.id,
+         body.contactPersonDesignation ?? '', body.contactPersonMobile ?? '', body.contactPersonEmail ?? '',
+         body.contactPerson2 ?? '', body.contactPerson2Designation ?? '', body.contactPerson2Mobile ?? '',
+         body.contactPerson2Email ?? ''],
       );
       await auditIn(tx, {
         actor: actorFrom(req), action: 'CREATE', entity: 'supplier', entityId: row?.id,
-        entityLabel: body.supplierName, after: { ...body, supplierCode: code },
+        entityLabel: body.supplierName, after: { ...body, supplierCode: code, currencyCode },
       });
       return row;
     });
 
-    sendCreated(res, await queryOne('SELECT * FROM suppliers WHERE id = $1', [created?.id]));
+    invalidateSupplierCache();
+    const saved = await queryOne<Record<string, unknown>>('SELECT * FROM suppliers WHERE id = $1', [created?.id]);
+    sendCreated(res, saved ? { ...saved, ...contactPersonsOf(saved), currencyCode: saved.currency_code } : saved);
   }),
 );
 
@@ -562,6 +671,7 @@ router.put(
       'SELECT * FROM suppliers WHERE id = $1 AND deleted_at IS NULL', [id],
     );
     if (!before) throw NotFoundError('Supplier');
+    const currencyCode = supplierCurrencyToStore(body.currencyCode, before.currency_code == null ? null : String(before.currency_code));
 
     await withTransaction(async (tx) => {
       await tx.query(
@@ -571,21 +681,111 @@ router.put(
                 currency_code = $12, contact_person = $13, pin_code = $14, notes = $15, is_active = $16,
                 gst_return_type = $17, account_group = $18, quality_person_name = $19,
                 quality_person_mobile = $20, quality_person_email = $21,
-                updated_at = now(), updated_by = $22
+                updated_at = now(), updated_by = $22,
+                contact_person_designation = COALESCE($23, contact_person_designation),
+                contact_person_mobile = COALESCE($24, contact_person_mobile),
+                contact_person_email = COALESCE($25, contact_person_email),
+                contact_person2 = COALESCE($26, contact_person2),
+                contact_person2_designation = COALESCE($27, contact_person2_designation),
+                contact_person2_mobile = COALESCE($28, contact_person2_mobile),
+                contact_person2_email = COALESCE($29, contact_person2_email)
           WHERE id = $1`,
         [id, body.supplierCode || (before.supplier_code as string), body.supplierName, body.address,
          body.state, body.city, body.country, body.mobileNo, body.email, body.gstNo.toUpperCase(),
-         body.paymentTerms, body.currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive,
+         body.paymentTerms, currencyCode, body.contactPerson, body.pinCode, body.notes, body.isActive,
          body.gstReturnType || null, body.accountGroup || null, body.qualityPersonName || null,
          body.qualityPersonMobile || null, body.qualityPersonEmail || null,
-         req.user!.id],
+         req.user!.id,
+         body.contactPersonDesignation ?? null, body.contactPersonMobile ?? null, body.contactPersonEmail ?? null,
+         body.contactPerson2 ?? null, body.contactPerson2Designation ?? null, body.contactPerson2Mobile ?? null,
+         body.contactPerson2Email ?? null],
       );
       await auditIn(tx, {
         actor: actorFrom(req), action: 'UPDATE', entity: 'supplier', entityId: id,
-        entityLabel: body.supplierName, before, after: body,
+        entityLabel: body.supplierName, before, after: { ...body, currencyCode },
       });
     });
 
+    invalidateSupplierCache();
+    const saved = await queryOne<Record<string, unknown>>('SELECT * FROM suppliers WHERE id = $1', [id]);
+    sendOk(res, saved ? { ...saved, ...contactPersonsOf(saved), currencyCode: saved.currency_code } : saved);
+  }),
+);
+
+/* ── POST /suppliers/:id/verify — verify an existing Supplier Master record ─── */
+
+router.post(
+  '/:id/verify',
+  requirePermission('supplier.approve'),
+  validateBody(z.object({
+    note: z.string().trim().max(500).optional(),
+  }).default({})),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const { note } = req.body as { note?: string };
+    const before = await queryOne<{
+      id: number; supplier_code: string; supplier_name: string; verification_status: string;
+      origin: string; country: string | null; is_active: boolean;
+    }>(
+      'SELECT id, supplier_code, supplier_name, verification_status, origin, country, is_active FROM suppliers WHERE id = $1 AND deleted_at IS NULL',
+      [id],
+    );
+    if (!before) throw NotFoundError('Supplier');
+    if (before.verification_status === 'MERGED') {
+      throw ConflictError(`${before.supplier_name} has already been merged into another supplier and cannot be verified.`);
+    }
+    if (before.origin === 'SYNC_BLANK') {
+      throw BusinessRuleError(`${before.supplier_name} is a blank-supplier placeholder and cannot be verified as a master vendor.`);
+    }
+    // p10 (2026-12-04): a supplier the sync or an import created from an unmatched name is not
+    // verified with one click: that skipped the duplicate-name, duplicate-GSTIN and GSTIN checks
+    // and could turn a spelling variant into a second master record. It goes through Supplier
+    // Exceptions (correct to the master record, or confirm as a new supplier with those checks).
+    if (before.origin === 'SYNC_UNMATCHED' || before.origin === 'IMPORT_PLACEHOLDER') {
+      throw BusinessRuleError(
+        `${before.supplier_name} was created by the Google Sheets sync or an import from a name that matched no Supplier Master record. ` +
+        'Resolve it in Masters > Supplier Exceptions: correct its documents to the right master supplier, or confirm it as a new supplier (GSTIN and duplicate checks apply).',
+      );
+    }
+
+    const actor = actorFrom(req);
+    await withTransaction(async (tx) => {
+      const normalizedOrigin = before.origin === 'SYNC_UNMATCHED' || before.origin === 'IMPORT_PLACEHOLDER'
+        ? 'MASTER'
+        : before.origin;
+      await tx.query(
+        `UPDATE suppliers
+            SET verification_status = 'VERIFIED',
+                origin = $2,
+                is_active = TRUE,
+                verified_at = COALESCE(verified_at, now()),
+                verified_by = COALESCE(verified_by, $3),
+                updated_at = now(),
+                updated_by = $3
+          WHERE id = $1`,
+        [id, normalizedOrigin, req.user!.id],
+      );
+      await tx.query(
+        `UPDATE supplier_mapping_exceptions
+            SET status = 'CONFIRMED_NEW',
+                resolved_supplier_id = $1,
+                resolved_by = $2,
+                resolved_at = now(),
+                resolution_note = $3,
+                updated_at = now()
+          WHERE original_supplier_id = $1 AND status = 'OPEN'`,
+        [id, req.user!.id, note?.trim() || 'Verified in Supplier Master'],
+      );
+      await auditIn(tx, {
+        actor, action: 'APPROVE', entity: 'supplier', entityId: id,
+        entityLabel: `${before.supplier_name} (${before.supplier_code})`,
+        before: { verification_status: before.verification_status, origin: before.origin },
+        after: { verification_status: 'VERIFIED', origin: normalizedOrigin, is_active: true },
+        message: note?.trim() || 'Verified existing Supplier Master record for transactions',
+      });
+    });
+
+    invalidateSupplierCache();
     sendOk(res, await queryOne('SELECT * FROM suppliers WHERE id = $1', [id]));
   }),
 );
@@ -640,6 +840,7 @@ router.delete(
       return { deleted: true, message: `${before.supplier_name} has been deleted.` };
     });
 
+    invalidateSupplierCache();
     sendOk(res, result);
   }),
 );

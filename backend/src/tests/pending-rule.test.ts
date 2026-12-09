@@ -26,6 +26,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
+import { typeLookup } from './type-lookups.js';
 
 process.env.NODE_ENV = 'test';
 process.env.SEED_DEMO_DATA = 'false';
@@ -104,9 +105,7 @@ beforeAll(async () => {
 
   const options = await request(app).get(api('/lookups/options')).set(auth(adminToken));
   const uomId = options.body.data.UOM[0].id as number;
-  const pt = await request(app).post(api('/lookups/PO_TYPE')).set(auth(adminToken)).send({ code: 'PEND-PT', name: 'Pending Rule' });
-  expect(pt.status).toBe(201);
-  ids.poType = pt.body.data.id;
+  ids.poType = await typeLookup('PO_TYPE', 'PEND-PT', 'Pending Rule');
   const s = await request(app).post(api('/suppliers')).set(auth(adminToken)).send({ supplierName: 'Pending Rule Supplier', city: 'Pune', state: 'Maharashtra' });
   expect(s.status).toBe(201);
   ids.supplier = s.body.data.id;

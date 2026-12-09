@@ -81,6 +81,9 @@ beforeAll(async () => {
   await db.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
+  await (await import('../db/index.js')).query(`UPDATE app_settings SET value = '"NOT_REQUIRED"'::jsonb WHERE key = 'purchasing.indent_required'`);
 
   app = createApp();
 

@@ -8,36 +8,45 @@
  * Every user sees the status, so it carries a state, its label and two times: never a
  * count, a spreadsheet id, a sheet name, an error code or technical text.
  *
- * State rules, first match wins:
+ * State rules, first match wins (p7/live, 3-Dec-2026: the badge says what the READS say;
+ * refused rows, conflicts, open issues and quarantined rows are counts on System Health,
+ * never a reason to call the data stale - every run refused some rows, so the badge could
+ * never say "Data up to date"):
  *  1. NOT_CONFIGURED  Live Sync (google_sync.enabled) is off, or Google credentials are not
- *                     configured.
+ *                     configured ("Automatic updates are off", with the reason).
  *  2. UPDATING        a business sync or an inventory sync is running.
- *  3. ATTENTION       any of: the newest finished business sync is FAILED or PARTIAL; an
- *                     open sync issue; the newest finished business sync finished more than
- *                     3 intervals ago, or there is none; with automatic inventory sync on, a
- *                     category whose newest run is not SUCCESS or has a BLOCKED tab, or whose
- *                     newest SUCCESS is older than 3 inventory intervals; a PENDING inventory
- *                     quarantine row.
- *  4. UP_TO_DATE.
+ *  3. ERROR           the newest business run FAILED, or the newest read of the business sheet
+ *                     (scheduler check or run) could not read a tab (google-sync/live-status.ts);
+ *                     with automatic inventory sync on, a category whose newest run FAILED.
+ *  4. DELAYED         the business sheet was last read successfully more than 2 intervals ago
+ *                     (or never); with automatic inventory sync on, a category never synchronised,
+ *                     with a BLOCKED tab in its newest run, or whose newest SUCCESS is older than
+ *                     3 inventory intervals.
+ *  5. UP_TO_DATE.
  * A dry run writes nothing, so it neither refreshes the data nor stands in for a real run.
  */
 import { query, queryOne } from '../../db/index.js';
 import { INVENTORY_CATEGORIES, type InventoryCategory } from '../../domain/inventory.js';
-import { isSyncEnabled, isSyncRunning, syncConfig, DRY_RUN_MESSAGE, type SyncConfig } from '../google-sync/engine.js';
-import { syncIntervalMinutes, armedSyncIntervalMinutes } from '../google-sync/scheduler.js';
+import { syncConfig, DRY_RUN_MESSAGE, type SyncConfig } from '../google-sync/engine.js';
+import { syncIntervalMinutes } from '../google-sync/scheduler.js';
 import { activeInventorySync } from '../inventory/sync-engine.js';
 import { parseIntervalMinutes } from '../inventory/scheduler.js';
 import { googleDbConfig } from '../google-db/client.js';
 import { issueText } from './issue-texts.js';
+import { liveSyncSummary, type LiveSyncSummary } from '../google-sync/live-status.js';
 
-export type HealthState = 'UP_TO_DATE' | 'UPDATING' | 'ATTENTION' | 'NOT_CONFIGURED';
+export type HealthState = 'UP_TO_DATE' | 'UPDATING' | 'DELAYED' | 'ERROR' | 'NOT_CONFIGURED';
 
 const LABELS: Record<HealthState, string> = {
   UP_TO_DATE: 'Data up to date',
   UPDATING: 'Updating',
-  ATTENTION: 'Needs administrator attention',
+  DELAYED: 'Data update delayed',
+  ERROR: 'Data update failed',
   NOT_CONFIGURED: 'Automatic updates are off',
 };
+
+/** What a user without the detail rights is told when the server has no Google connection. */
+const NOT_CONFIGURED_PLAIN = 'The Google Sheets connection is not set up on the server.';
 
 export interface HealthStatus {
   state: HealthState;
@@ -45,6 +54,10 @@ export interface HealthStatus {
   checkedAt: string;
   /** When the business data was last refreshed by a business sync or an inventory sync. */
   lastUpdatedAt: string | null;
+  /** When the business sheet was last read successfully (a run, or the scheduler's unchanged-sheet check). */
+  lastCheckedAt: string | null;
+  /** Why the state is not UP_TO_DATE, in plain words (no counts, sheet names or codes); null otherwise. */
+  reason: string | null;
   canViewDetails: boolean;
 }
 
@@ -81,6 +94,8 @@ export interface HealthDiagnostics {
       unchanged: number; rejected: number; conflicts: number; message: string | null;
     }>;
     openIssues: { total: number; conflicts: number; errors: number; warnings: number };
+    /** p7/live: the header's Live Sync summary (heartbeat, next run, paused tabs, newest run's counts). */
+    live: LiveSyncSummary;
     issueGroups: Array<{
       sheet: string; severity: 'CONFLICT' | 'ERROR' | 'WARNING'; code: string; count: number;
       firstSeen: string; lastSeen: string; meaning: string; action: string;
@@ -104,7 +119,7 @@ export interface HealthDiagnostics {
   backups: { lastVerifiedAt: string | null; lastAttemptAt: string | null; lastStatus: string | null };
 }
 
-/** A run is late once it is older than this many intervals. */
+/** An inventory category is late once its newest success is older than this many inventory intervals. */
 const STALE_AFTER_INTERVALS = 3;
 const ALL_TABS = '(all tabs)';
 /** `detail @> $1` holds for a dry run's job: the engine gives every sheet it read DRY_RUN_MESSAGE. */
@@ -128,25 +143,13 @@ interface BusinessFacts {
   cfg: SyncConfig;
   running: boolean;
   intervalMinutes: number;
-  staleAfterMinutes: number;
-  /** The newest finished real (not dry) run. */
-  newestRun: { status: string; finishedAt: string } | null;
+  /** google-sync/live-status.ts: the state of the business sheet reads. */
+  live: LiveSyncSummary;
   lastRefreshAt: string | null;
-  openIssues: number;
 }
 
 async function businessFacts(): Promise<BusinessFacts> {
-  const enabled = await isSyncEnabled();
-  const intervalMinutes = await syncIntervalMinutes();
-  // Until its next tick the timer may still run at an interval the setting has since
-  // replaced; the longer of the two decides when a run is late.
-  const staleAfterMinutes = STALE_AFTER_INTERVALS * Math.max(intervalMinutes, armedSyncIntervalMinutes() ?? 0);
-  const newestRun = await queryOne<{ status: string; finished_at: string }>(
-    `SELECT status, finished_at FROM google_sync_jobs
-      WHERE finished_at IS NOT NULL AND ${NOT_DRY_RUN}
-      ORDER BY started_at DESC, id DESC LIMIT 1`,
-    [DRY_RUN_DETAIL],
-  );
+  const live = await liveSyncSummary();
   // A run that applied or confirmed rows refreshed the data; a failed one did not.
   const refreshed = await queryOne<{ finished_at: string }>(
     `SELECT finished_at FROM google_sync_jobs
@@ -155,18 +158,13 @@ async function businessFacts(): Promise<BusinessFacts> {
       ORDER BY started_at DESC, id DESC LIMIT 1`,
     [DRY_RUN_DETAIL],
   );
-  const open = await queryOne<{ n: number }>(
-    'SELECT COUNT(*)::int AS n FROM google_sync_errors WHERE resolved_at IS NULL',
-  );
   return {
-    enabled,
+    enabled: live.enabled,
     cfg: syncConfig(),
-    running: isSyncRunning(),
-    intervalMinutes,
-    staleAfterMinutes,
-    newestRun: newestRun ? { status: newestRun.status, finishedAt: iso(newestRun.finished_at)! } : null,
+    running: live.running,
+    intervalMinutes: await syncIntervalMinutes(),
+    live,
     lastRefreshAt: iso(refreshed?.finished_at),
-    openIssues: num(open?.n),
   };
 }
 
@@ -262,36 +260,40 @@ async function inventoryFacts(): Promise<InventoryFacts> {
 
 /* ── State ──────────────────────────────────────────────────────────────────── */
 
-function inventoryCategoryNeedsAttention(inv: InventoryFacts, category: string, now: number): boolean {
+/** A category's state while automatic inventory sync is on; null when it is current. */
+function inventoryCategoryState(inv: InventoryFacts, category: string, now: number): 'ERROR' | 'DELAYED' | null {
   const latest = inv.latest.get(category);
-  if (!latest || latest.status !== 'SUCCESS' || (inv.blocked.get(category)?.length ?? 0) > 0) return true;
+  if (!latest) return 'DELAYED';
+  if (latest.status === 'FAILED') return 'ERROR';
+  if ((inv.blocked.get(category)?.length ?? 0) > 0) return 'DELAYED';
   const success = inv.lastSuccessAt.get(category);
-  return !success || minutesSince(success, now) > STALE_AFTER_INTERVALS * inv.intervalMinutes;
+  return !success || minutesSince(success, now) > STALE_AFTER_INTERVALS * inv.intervalMinutes ? 'DELAYED' : null;
 }
 
-function needsAttention(b: BusinessFacts, inv: InventoryFacts, now: number): boolean {
-  // Never synchronised: there is nothing to call up to date.
-  if (!b.newestRun) return true;
-  if (b.newestRun.status === 'FAILED' || b.newestRun.status === 'PARTIAL') return true;
-  if (b.openIssues > 0) return true;
-  if (minutesSince(b.newestRun.finishedAt, now) > b.staleAfterMinutes) return true;
-  if (inv.automatic && INVENTORY_CATEGORIES.some((c) => inventoryCategoryNeedsAttention(inv, c, now))) return true;
-  return [...inv.pending.values()].some((n) => n > 0);
-}
-
-function stateOf(b: BusinessFacts, inv: InventoryFacts, now: number): HealthState {
-  if (!b.enabled || !b.cfg.configured) return 'NOT_CONFIGURED';
-  if (b.running || inv.running) return 'UPDATING';
-  return needsAttention(b, inv, now) ? 'ATTENTION' : 'UP_TO_DATE';
+function stateOf(b: BusinessFacts, inv: InventoryFacts, now: number, canViewDetails: boolean): { state: HealthState; reason: string | null } {
+  if (b.live.state === 'OFF') {
+    // Missing credentials: the server's own reason (it may name a file) is for administrators only.
+    const plain = b.enabled && !b.cfg.configured && !canViewDetails ? NOT_CONFIGURED_PLAIN : b.live.reason;
+    return { state: 'NOT_CONFIGURED', reason: plain };
+  }
+  if (b.running || inv.running) return { state: 'UPDATING', reason: null };
+  const invStates = inv.automatic ? INVENTORY_CATEGORIES.map((c) => inventoryCategoryState(inv, c, now)) : [];
+  if (b.live.state === 'ERROR') return { state: 'ERROR', reason: b.live.reason };
+  if (invStates.includes('ERROR')) return { state: 'ERROR', reason: 'The last refresh of a stock sheet failed.' };
+  if (b.live.state === 'DELAYED') return { state: 'DELAYED', reason: b.live.reason };
+  if (invStates.includes('DELAYED')) return { state: 'DELAYED', reason: 'A stock sheet has not been refreshed on time.' };
+  return { state: 'UP_TO_DATE', reason: null };
 }
 
 function statusFrom(b: BusinessFacts, inv: InventoryFacts, canViewDetails: boolean, checked: Date): HealthStatus {
-  const state = stateOf(b, inv, checked.getTime());
+  const { state, reason } = stateOf(b, inv, checked.getTime(), canViewDetails);
   return {
     state,
     label: LABELS[state],
     checkedAt: checked.toISOString(),
     lastUpdatedAt: newest(b.lastRefreshAt, inv.lastRefreshAt),
+    lastCheckedAt: b.live.lastSuccessfulReadAt,
+    reason,
     canViewDetails,
   };
 }
@@ -403,6 +405,7 @@ async function businessDiagnostics(b: BusinessFacts): Promise<HealthDiagnostics[
     lastCompleted: jobSummary(lastCompleted),
     lastSuccess: jobSummary(lastSuccess),
     sheets: sheetsOf(lastCompleted?.detail),
+    live: b.live,
     openIssues: {
       total: num(open?.total), conflicts: num(open?.conflicts), errors: num(open?.errors), warnings: num(open?.warnings),
     },

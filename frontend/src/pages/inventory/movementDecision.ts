@@ -137,7 +137,6 @@ export function decisionRequest(
 ): { body: DecisionBody } | { error: string } {
   if (!form.decision) return { error: 'Choose a decision.' };
   const reason = form.reason.trim();
-  if (!reason) return { error: 'Give the reason for this decision; it is kept in the item’s history.' };
   // Only Booked in Open Order holds a booking. The Sales Order No. and quantity are hidden for every
   // other decision, and what they still held was sent: an item changed away from Booked stayed booked.
   const booking = form.decision === 'BOOKED_IN_ORDER';

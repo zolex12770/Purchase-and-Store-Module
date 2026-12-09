@@ -24,6 +24,12 @@ import { BACKUP_TABLES } from '../../db/restore.js';
 export const EXCLUDED_TABLES = new Set<string>([
   'user_sessions',      // refresh-token hashes; ephemeral auth state, not business data
   'schema_migrations',  // migration bookkeeping
+  // p2-auth (migration 057): password hashes, hashed reset links / challenges / recovery codes and
+  // encrypted TOTP secrets must never reach a spreadsheet.
+  'password_history', 'password_reset_tokens', 'user_two_factor', 'user_recovery_codes', 'login_challenges',
+  // p3-invsync (migration 069): the append-only Document History. Mirrored, a sheet edit would come back
+  // as an import the history's guard refuses, or as a fabricated entry; it is read in the ERP only.
+  'document_history',
 ]);
 
 /** Columns replaced with '[redacted]' on export and ignored on import. */

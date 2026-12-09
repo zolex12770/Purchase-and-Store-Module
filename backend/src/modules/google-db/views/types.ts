@@ -60,7 +60,31 @@ export interface SourceBinding {
    * background job, not in a 60-second drain tick.
    */
   fanoutLimit?: number;
+  /**
+   * Which component of the tab's primary key a changed record's key IS, when the
+   * record identifies rows of the tab (a requisition line IS component 1 of
+   * "Requisition ID + Requisition Line ID"; its header is component 0). `'ALL'`
+   * marks a binding whose predicate re-reads the whole (small) tab.
+   *
+   * It is what lets the drain see a row that has GONE. A restricted query only
+   * returns rows that still exist, so without it a deleted record — and every
+   * edit of a requisition, which deletes and re-inserts its lines with new ids —
+   * left its old row on the sheet for good: a stale duplicate of the document.
+   * With it, a row the index holds for that record but the query no longer
+   * returns is known to be gone and is cleared from the sheet.
+   */
+  keyPart?: number | 'ALL';
+  /** Key components that must also match for `keyPart` (History & Audit's Source literal). */
+  keyFixed?: Record<number, string>;
 }
+
+/**
+ * One column of a tab's keyset (ORDER BY) — the expression and its SQL type, so
+ * the previous page's last value can be bound back as a parameter of the right
+ * type. A timestamptz is carried as TEXT: a JS Date keeps milliseconds only, and
+ * comparing against a truncated microsecond timestamp re-reads the boundary row.
+ */
+export interface KeysetColumn { expr: string; type: string }
 
 /**
  * Where a sheet column is written back to on a controlled Google -> SQL import.
@@ -98,6 +122,17 @@ export interface BusinessView {
    * below it to shift down.
    */
   orderBy: string;
+  /**
+   * The ORDER BY columns as a keyset — must be UNIQUE together and NOT NULL, so
+   * "after the last row of the previous page" is exact. With it the export reads
+   * each page with `WHERE (keys) > (last keys)` instead of OFFSET: OFFSET made
+   * Postgres build — and throw away — every row before the page, so on Purchase
+   * Indent page 7 cost 9 s of in-process PGlite time against 1.3 s for page 1.
+   * A tab without a keyset (a handful of rows) is paged by OFFSET.
+   */
+  keyset?: KeysetColumn[];
+  /** Largest export page for this tab (default PAGE_DEFAULT). Heavy tabs use smaller pages. */
+  pageSize?: number;
   columns: BusinessColumn[];
   primaryKey: string[];
   sources: SourceBinding[];
@@ -134,6 +169,78 @@ export function buildViewSql(view: BusinessView): string {
  */
 export function buildPagedSql(view: BusinessView, limit: number, offset: number): string {
   return `${buildViewSql(view)}\n LIMIT ${Number(limit)} OFFSET ${Number(offset)}`;
+}
+
+/** Default export page, in rows. */
+export const PAGE_DEFAULT = 1000;
+
+export function pageSizeOf(view: BusinessView): number {
+  return Math.max(1, Math.min(view.pageSize ?? PAGE_DEFAULT, PAGE_DEFAULT));
+}
+
+/** Hidden column carrying keyset value `i` of each row (never rendered: cellsOf reads `columns` only). */
+export const keysetAlias = (i: number) => `__k${i}`;
+
+function keyCast(type: string): string {
+  return /^timestamp/i.test(type) ? 'text' : type;
+}
+
+/**
+ * One page of a tab by KEYSET: the rows after `after` (the previous page's last
+ * keys, as `keysetAfter` reads them off that page), in tab order.
+ *
+ * The keyset predicate goes into the view's WHERE, against the base table's own
+ * column, so Postgres starts from an index range scan of the page's rows instead
+ * of producing every earlier row first.
+ */
+export function buildKeysetSql(
+  view: BusinessView, limit: number, after: unknown[] | null,
+): { sql: string; params: unknown[] } {
+  const keys = view.keyset ?? [];
+  if (keys.length === 0) throw new Error(`${view.sheet}: no keyset declared`);
+  const select = [
+    ...view.columns.map((c) => `${c.expr} AS ${quoteIdent(c.header)}`),
+    ...keys.map((k, i) => `(${k.expr})::${keyCast(k.type)} AS ${quoteIdent(keysetAlias(i))}`),
+  ].join(',\n       ');
+  const params: unknown[] = [];
+  const where: string[] = view.where ? [`(${view.where})`] : [];
+  if (after) {
+    const lhs = keys.map((k) => `(${k.expr})`);
+    const rhs = keys.map((k, i) => { params.push(after[i]); return `$${i + 1}::${k.type}`; });
+    where.push(keys.length === 1 ? `${lhs[0]} > ${rhs[0]}` : `(${lhs.join(', ')}) > (${rhs.join(', ')})`);
+  }
+  const sql = [
+    `SELECT ${select}`,
+    `  FROM ${view.from}`,
+    where.length ? ` WHERE ${where.join(' AND ')}` : '',
+    ` ORDER BY ${keys.map((k) => k.expr).join(', ')}`,
+    ` LIMIT ${Number(limit)}`,
+  ].filter(Boolean).join('\n');
+  return { sql, params };
+}
+
+/** The keyset values of a page's LAST row — what the next page starts after. */
+export function keysetAfter(view: BusinessView, row: Record<string, unknown> | undefined): unknown[] | null {
+  if (!row || !view.keyset?.length) return null;
+  const values = view.keyset.map((_, i) => row[keysetAlias(i)]);
+  // A NULL key cannot be compared; such a tab must not declare a keyset.
+  if (values.some((v) => v === null || v === undefined)) {
+    throw new Error(`${view.sheet}: a keyset value is NULL — the keyset must be NOT NULL`);
+  }
+  return values.map((v) => (typeof v === 'bigint' ? v.toString() : v));
+}
+
+/** The keyset values of the row at a 0-based OFFSET — resumes a cursor saved by the old OFFSET exporter. */
+export function buildKeyAtSql(view: BusinessView, offset: number): string {
+  const keys = view.keyset ?? [];
+  const select = keys.map((k, i) => `(${k.expr})::${keyCast(k.type)} AS ${quoteIdent(keysetAlias(i))}`).join(', ');
+  return [
+    `SELECT ${select}`,
+    `  FROM ${view.from}`,
+    view.where ? ` WHERE ${view.where}` : '',
+    ` ORDER BY ${keys.map((k) => k.expr).join(', ')}`,
+    ` LIMIT 1 OFFSET ${Number(offset)}`,
+  ].filter(Boolean).join('\n');
 }
 
 /**

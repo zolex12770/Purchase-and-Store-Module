@@ -18,7 +18,12 @@ export type ErrorCode =
   | 'SYNC_NOT_CONFIGURED'
   | 'RATE_LIMITED'
   | 'PAYLOAD_TOO_LARGE'
-  | 'SERVER_ERROR';
+  // The shared PDF renderer (core/pdf.ts): too many documents waiting (503), or one that took too long (504).
+  | 'SERVICE_BUSY'
+  | 'SERVICE_TIMEOUT'
+  | 'SERVER_ERROR'
+  // p2-auth: the account's role requires two-factor authentication and it is not enrolled yet.
+  | 'TWO_FACTOR_ENROLLMENT_REQUIRED';
 
 export interface FieldIssue {
   field: string;
@@ -67,6 +72,10 @@ export const AuthorizationError = (message = 'You do not have permission to perf
 export const PasswordChangeRequiredError = (message = 'You must change your password before you can continue.') =>
   new AppError('PASSWORD_CHANGE_REQUIRED', 403, message);
 
+// p2-auth: like PasswordChangeRequiredError, for an account that must enrol in two-factor authentication first.
+export const TwoFactorEnrollmentRequiredError = (message = 'Your role requires two-factor authentication. Set it up before you continue.') =>
+  new AppError('TWO_FACTOR_ENROLLMENT_REQUIRED', 403, message);
+
 export const NotFoundError = (what = 'Record') =>
   new AppError('NOT_FOUND', 404, `${what} was not found.`);
 
@@ -90,6 +99,14 @@ export const IntegrationError = (message: string, details?: Record<string, unkno
 export const NotConfiguredError = (message: string, details?: Record<string, unknown>) =>
   new AppError('SYNC_NOT_CONFIGURED', 503, message, { details });
 
+/** A shared service of this server (the PDF renderer) has as much work waiting as it takes: try again shortly. */
+export const ServiceBusyError = (message: string, details?: Record<string, unknown>) =>
+  new AppError('SERVICE_BUSY', 503, message, { details });
+
+/** Work this server ran for the request (rendering a PDF) passed its time limit and was stopped. */
+export const ServiceTimeoutError = (message: string, details?: Record<string, unknown>) =>
+  new AppError('SERVICE_TIMEOUT', 504, message, { details });
+
 export const ServerError = (message = 'An unexpected error occurred.') =>
   new AppError('SERVER_ERROR', 500, message, { expected: false });
 
@@ -108,6 +125,13 @@ const CONSTRAINT_MESSAGES: Record<string, string> = {
   uq_indent_no: 'That indent number is already in use.',
   uq_po_no: 'That PO number is already in use.',
   uq_grn_no: 'That GRN number is already in use.',
+  // 120: numbers are unique per financial year (April-March), dates stay inside their number's FY.
+  uq_indent_fy_no: 'That indent number is already in use in this financial year.',
+  uq_po_fy_no: 'That PO number is already in use in this financial year.',
+  uq_grn_fy_no: 'That GRN number is already in use in this financial year.',
+  chk_indent_fy: 'The indent date must stay inside the financial year (April-March) its number belongs to.',
+  chk_po_fy: 'The PO date must stay inside the financial year (April-March) its number belongs to.',
+  chk_grn_fy: 'The GRN date must stay inside the financial year (April-March) its number belongs to.',
   uq_po_source: 'This purchase order line already draws from that indent line.',
   chk_indent_qty: 'Indent quantity must be greater than zero.',
   chk_po_qty: 'PO quantity must be greater than zero.',
@@ -125,6 +149,8 @@ const CONSTRAINT_MESSAGES: Record<string, string> = {
   chk_po_packing_gst_pct: 'Packing GST % must be between 0 and 100.',
   chk_po_insurance_gst_pct: 'Insurance GST % must be between 0 and 100.',
   chk_po_line_hsn: 'HSN code must be 4 to 8 digits.',
+  // migration 074 (backstop trigger of the Zero Live Stock restriction)
+  chk_requisition_zero_stock: 'Requisition cannot be created because Live Available Stock is zero.',
 };
 
 interface PgErrorShape {
@@ -153,6 +179,9 @@ export function translateDatabaseError(err: unknown): AppError | null {
   const isFk = pgCode === '23503' || /foreign key constraint/i.test(text);
   const isNotNull = pgCode === '23502' || /null value in column/i.test(text);
   const isTooLong = pgCode === '22001' || /value too long for type/i.test(text);
+  // 22003: a number larger than its column holds (a quantity of 1e15 in NUMERIC(18,4)) is the
+  // caller's input, never a server fault; it was a 500 (owner P0 2026-12-01, lines F14).
+  const isOutOfRange = pgCode === '22003' || /numeric field overflow|out of range for type/i.test(text);
 
   if (isUnique) {
     return ConflictError(friendly ?? 'A record with these details already exists.', { constraint });
@@ -174,6 +203,9 @@ export function translateDatabaseError(err: unknown): AppError | null {
   if (isTooLong) {
     // A value longer than its column: the caller's input, never a server fault.
     return ValidationError('A value is longer than the register can hold. Shorten it and save again.');
+  }
+  if (isOutOfRange) {
+    return ValidationError('A number is larger than the register can hold. Check the quantities and amounts, then save again.');
   }
   return null;
 }

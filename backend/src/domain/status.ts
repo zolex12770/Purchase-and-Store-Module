@@ -59,7 +59,8 @@ export type PoStatus = (typeof PO_STATUSES)[number];
 
 const PO_TRANSITIONS: Record<PoStatus, PoStatus[]> = {
   DRAFT:              ['OPEN', 'CANCELLED'],
-  OPEN:               ['PARTIALLY_RECEIVED', 'COMPLETED', 'SHORT_CLOSED', 'CANCELLED'],
+  // DRAFT: unapproved (POST /purchase-orders/:id/unapprove, owner 2026-12-04) before anything is received.
+  OPEN:               ['PARTIALLY_RECEIVED', 'COMPLETED', 'SHORT_CLOSED', 'CANCELLED', 'DRAFT'],
   PARTIALLY_RECEIVED: ['COMPLETED', 'SHORT_CLOSED', 'PARTIALLY_RECEIVED', 'OPEN'],
   // Reachable again when a GRN is cancelled and receipts fall back below the ordered qty.
   COMPLETED:          ['PARTIALLY_RECEIVED', 'OPEN', 'SHORT_CLOSED'],
@@ -81,6 +82,8 @@ export const PO_RECEIVABLE: ReadonlySet<PoStatus> = new Set<PoStatus>([
 export const REQUISITION_STATUSES = [
   'DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'RETURNED',
   'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CANCELLED',
+  // p3-invsync (migration 069): complete with at least one line short-closed (docs/CLOSE_LOGIC_REQUISITION.md).
+  'CLOSED',
 ] as const;
 export type RequisitionStatus = (typeof REQUISITION_STATUSES)[number];
 
@@ -106,15 +109,18 @@ const REQUISITION_TRANSITIONS: Record<RequisitionStatus, RequisitionStatus[]> = 
   // directly. APPROVED is deliberately absent here: the HOD's approve action
   // checks this table, and must never pull an issued requisition back to
   // APPROVED with stock still out against it (a stale approval screen).
-  PARTIALLY_ISSUED:  ['PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CANCELLED'],
-  FULLY_ISSUED:      ['PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CANCELLED'],
+  PARTIALLY_ISSUED:  ['PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CLOSED', 'CANCELLED'],
+  FULLY_ISSUED:      ['PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CLOSED', 'CANCELLED'],
+  // p3-invsync: every line issued or short-closed. Reopening a line takes it back (recomputeRequisitionStatus);
+  // cancelling is still refused while anything is issued (requisition/routes.ts).
+  CLOSED:            ['PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CANCELLED'],
   CANCELLED:         [],
 };
 
 /** DRAFT, PENDING_APPROVAL (mirrors Indent — HOD can review-and-edit before
  *  deciding) and RETURNED are all directly editable. */
 export const REQUISITION_LOCKED: ReadonlySet<RequisitionStatus> = new Set<RequisitionStatus>([
-  'APPROVED', 'REJECTED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CANCELLED',
+  'APPROVED', 'REJECTED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CANCELLED', 'CLOSED',
 ]);
 
 /** A requisition must be HOD-approved (and not yet fully issued beyond recall) before Store can act on it. */

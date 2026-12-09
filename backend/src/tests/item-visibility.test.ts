@@ -12,6 +12,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import crypto from 'node:crypto';
 import request from 'supertest';
 import type { Express } from 'express';
+import { typeLookup } from './type-lookups.js';
 
 process.env.NODE_ENV = 'test';
 process.env.SEED_DEMO_DATA = 'false';
@@ -73,6 +74,9 @@ beforeAll(async () => {
   closeDb = closeDatabase;
   await runMigrations({ silent: true });
   await seedSystem();
+  // This suite keeps the database an earlier suite left: the URS rule for new items (migration 148) is
+  // switched on by the URS suites, and is off unless a suite switches it on itself.
+  await (await import('../db/index.js')).query("DELETE FROM app_settings WHERE key = 'urs.required_for_new_items'");
   app = createApp();
   adminToken = await signIn('10221', 'Admin@12345');
   roles = (await request(app).get(api('/roles')).set(auth(adminToken))).body.data;
@@ -82,8 +86,7 @@ beforeAll(async () => {
   // One item bought twice from one supplier: 10 at 100, then 5 at 120.
   const options = await request(app).get(api('/lookups/options')).set(auth(adminToken));
   const uomId = options.body.data.UOM[0].id as number;
-  const poType = await request(app).post(api('/lookups/PO_TYPE')).set(auth(adminToken)).send({ code: `IV-${RUN}`, name: `Item visibility ${RUN}` });
-  expect(poType.status).toBe(201);
+  const poTypeId = await typeLookup('PO_TYPE', `IV-${RUN}`, `Item visibility ${RUN}`);
   const supplier = await request(app).post(api('/suppliers')).set(auth(adminToken))
     .send({ supplierName: `Item Visibility Supplier ${RUN}`, city: 'Pune', state: 'Maharashtra' });
   expect(supplier.status).toBe(201);
@@ -93,7 +96,7 @@ beforeAll(async () => {
   itemId = item.body.data.id as number;
   for (const [poQty, rate] of [['10', '100'], ['5', '120']]) {
     const po = await request(app).post(api('/purchase-orders')).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
-      supplierId: supplier.body.data.id, poTypeId: poType.body.data.id, issue: true,
+      supplierId: supplier.body.data.id, poTypeId, issue: true,
       lines: [{ itemId, poQty, rate, discountPct: '0', sources: [] }],
     });
     expect(po.status).toBe(201);

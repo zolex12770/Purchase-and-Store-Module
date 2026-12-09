@@ -382,6 +382,18 @@ export function isSheetError(v: Cell): boolean {
   return typeof v === 'string' && /^#[A-Z0-9/!?]+/.test(v.trim());
 }
 
+/**
+ * The marker the ERP writes into an existing text column of every row it adds ("ERP-<doc no>/<line>",
+ * migration 080). Nothing typed in those columns starts with "ERP-" (checked on 1-Dec-2026).
+ */
+export const ERP_MARKER_PREFIX = 'ERP-';
+
+/** The ERP marker a cell holds, or null. */
+export function readMarker(v: Cell): string | null {
+  const t = text(v);
+  return t.length > ERP_MARKER_PREFIX.length && t.toUpperCase().startsWith(ERP_MARKER_PREFIX) ? t : null;
+}
+
 /** Number from a cell; `null` when blank, NaN when present but not a number. */
 export function num(v: Cell): number | null {
   if (v === undefined || v === null) return null;
@@ -569,7 +581,9 @@ export type ExclusionCode =
   | 'INVALID_DATE'
   | 'ITEM_NOT_IN_STOCK_SHEET'
   | 'NEGATIVE_STOCK'
-  | 'DUPLICATE_CODE_CONFLICT';
+  | 'DUPLICATE_CODE_CONFLICT'
+  | 'ERP_REF_UNKNOWN'
+  | 'ERP_ROW_EDITED';
 
 /** Plain-language reason shown to store users. */
 export const EXCLUSION_TEXT: Record<ExclusionCode, string> = {
@@ -584,6 +598,8 @@ export const EXCLUSION_TEXT: Record<ExclusionCode, string> = {
   ITEM_NOT_IN_STOCK_SHEET: 'This item code has no row in the live-stock tab, so the sheet never counts this movement. Add the item to the Item Master or correct the code.',
   NEGATIVE_STOCK: 'The sheet shows negative live stock for this item. Check its inward and outward entries.',
   DUPLICATE_CODE_CONFLICT: 'The same item code appears more than once in the live-stock tab with different figures.',
+  ERP_REF_UNKNOWN: 'The row carries an ERP marker ("ERP-…") that matches no movement the ERP wrote (copied or typed by hand). It is not imported; check the row.',
+  ERP_ROW_EDITED: 'The ERP wrote this row, and its item code or quantity was changed on the sheet since. It is not imported; the ERP keeps its own movement until someone checks the row.',
 };
 
 /** Exclusions that are only counted in the report (nothing to fix). */
@@ -597,6 +613,8 @@ export interface QuarantineCandidate {
   raw: Row;
   key: string;
   itemCode: string | null;
+  /** The ERP marker of a row the ERP wrote. */
+  erpMarker?: string;
 }
 
 /* ── Stock tab ──────────────────────────────────────────────────────────────── */
@@ -734,6 +752,17 @@ export interface MovementParse {
   /** Rows the sheet counts, but that its owner should still correct. */
   warnings: Partial<Record<'MONTH_CELL_IS_DATE', number>>;
   quarantine: QuarantineCandidate[];
+  /**
+   * Counted rows the ERP wrote (they carry its marker): never imported as sheet movements, they
+   * confirm the ERP's own entries (migration 080). The sheet's live stock counts them.
+   */
+  marked: MarkedRecord[];
+}
+
+export interface MarkedRecord extends MovementRecord {
+  erpMarker: string;
+  /** The row as read, for the quarantine when it is not the ERP's (edited, or an unknown marker). */
+  raw: Row;
 }
 
 export interface MovementContext {
@@ -742,6 +771,8 @@ export interface MovementContext {
   stockCodes: ReadonlySet<string>;
   /** Year Google Sheets resolves a "Mmm-YY" criterion in (defaults to this year). */
   criterionYear?: number;
+  /** The column the ERP writes its marker into on this tab (none on a tab the ERP never writes). */
+  markerCol?: number;
 }
 
 const MONTH_LABEL = /^([A-Za-z]{3})-(\d{2})$/;
@@ -786,7 +817,7 @@ function positiveOr0(row: Row, col: number | undefined): number {
   return n !== null && n > 0 ? n : 0;
 }
 
-function candidate(tab: string, rowNumber: number, code: ExclusionCode, raw: Row, itemCode: string | null, reason?: string): QuarantineCandidate {
+export function candidate(tab: string, rowNumber: number, code: ExclusionCode, raw: Row, itemCode: string | null, reason?: string): QuarantineCandidate {
   const cells = (raw ?? []).map((c) => text(c));
   while (cells.length && !cells[cells.length - 1]) cells.pop();
   return { tab, rowNumber, code, reason: reason ?? EXCLUSION_TEXT[code], raw: cells, key: sha([tab, code, ...cells]), itemCode };
@@ -799,7 +830,7 @@ function bump(p: MovementParse, code: ExclusionCode, rowNumber: number): void {
 }
 
 /** Gives identical problem rows distinct keys (row order), like identical movements. */
-function numberDuplicateKeys(cands: QuarantineCandidate[]): void {
+export function numberDuplicateKeys(cands: QuarantineCandidate[]): void {
   const seen = new Map<string, number>();
   for (const c of cands) {
     const n = (seen.get(c.key) ?? 0) + 1;
@@ -810,11 +841,15 @@ function numberDuplicateKeys(cands: QuarantineCandidate[]): void {
 
 /** `rows[0]` is sheet row `cfg.firstRow`. */
 export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: MovementContext): MovementParse {
-  const p: MovementParse = { tab: cfg.tab, sourceRows: rows.length, blankRows: 0, records: [], excluded: {}, excludedRows: {}, warnings: {}, quarantine: [] };
+  const p: MovementParse = { tab: cfg.tab, sourceRows: rows.length, blankRows: 0, records: [], excluded: {}, excludedRows: {}, warnings: {}, quarantine: [], marked: [] };
   const ordinals = new Map<string, number>();
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i] ?? [];
     const rowNumber = cfg.firstRow + i;
+    // A row the ERP wrote (migration 080): never imported as a sheet movement, never numbered among
+    // people's rows (their content keys stay as they were).
+    const marker = ctx.markerCol === undefined ? null : readMarker(row[ctx.markerCol]);
+    const hold = (c: QuarantineCandidate) => p.quarantine.push(marker ? { ...c, erpMarker: marker } : c);
     const code = text(row[cfg.codeCol]);
     const rawQty = row[cfg.qtyCol];
     const qty = num(rawQty);
@@ -823,7 +858,7 @@ export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: Movem
 
     if (!code) {
       if (hasQty) {
-        p.quarantine.push(candidate(cfg.tab, rowNumber, 'NO_ITEM_CODE', row, null));
+        hold(candidate(cfg.tab, rowNumber, 'NO_ITEM_CODE', row, null));
         bump(p, 'NO_ITEM_CODE', rowNumber);
       } else {
         p.blankRows += 1;
@@ -831,13 +866,13 @@ export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: Movem
       continue;
     }
     if (isSheetError(rawQty) || (qty !== null && Number.isNaN(qty))) {
-      p.quarantine.push(candidate(cfg.tab, rowNumber, 'INVALID_QTY', row, code));
+      hold(candidate(cfg.tab, rowNumber, 'INVALID_QTY', row, code));
       bump(p, 'INVALID_QTY', rowNumber);
       continue;
     }
     if (!hasQty) {
       if (pending !== null && !Number.isNaN(pending) && pending > 0) {
-        p.quarantine.push(candidate(cfg.tab, rowNumber, 'PENDING_VERIFICATION', row, code,
+        hold(candidate(cfg.tab, rowNumber, 'PENDING_VERIFICATION', row, code,
           `${EXCLUSION_TEXT.PENDING_VERIFICATION} Unverified quantity: ${pending}.`));
         bump(p, 'PENDING_VERIFICATION', rowNumber);
       } else {
@@ -846,13 +881,13 @@ export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: Movem
       continue;
     }
     if ((qty as number) < 0) {
-      p.quarantine.push(candidate(cfg.tab, rowNumber, 'NEGATIVE_QTY', row, code));
+      hold(candidate(cfg.tab, rowNumber, 'NEGATIVE_QTY', row, code));
       bump(p, 'NEGATIVE_QTY', rowNumber);
       continue;
     }
     const monthCell = countedMonthOf(row[cfg.monthCol], ctx.countedMonths, ctx.criterionYear);
     if (!monthCell) {
-      p.quarantine.push(candidate(cfg.tab, rowNumber, 'MONTH_NOT_COUNTED', row, code,
+      hold(candidate(cfg.tab, rowNumber, 'MONTH_NOT_COUNTED', row, code,
         `${EXCLUSION_TEXT.MONTH_NOT_COUNTED} Month cell: "${text(row[cfg.monthCol]) || 'blank'}".`));
       bump(p, 'MONTH_NOT_COUNTED', rowNumber);
       continue;
@@ -860,13 +895,13 @@ export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: Movem
     const month = monthCell.label;
     const codeKey = code.toUpperCase();
     if (!ctx.stockCodes.has(codeKey)) {
-      p.quarantine.push(candidate(cfg.tab, rowNumber, 'ITEM_NOT_IN_STOCK_SHEET', row, code));
+      hold(candidate(cfg.tab, rowNumber, 'ITEM_NOT_IN_STOCK_SHEET', row, code));
       bump(p, 'ITEM_NOT_IN_STOCK_SHEET', rowNumber);
       continue;
     }
     const dateIso = sheetDate(row[cfg.dateCol]);
     if (!dateIso) {
-      p.quarantine.push(candidate(cfg.tab, rowNumber, 'INVALID_DATE', row, code,
+      hold(candidate(cfg.tab, rowNumber, 'INVALID_DATE', row, code,
         `${EXCLUSION_TEXT.INVALID_DATE} Date cell: "${text(row[cfg.dateCol]) || 'blank'}".`));
       bump(p, 'INVALID_DATE', rowNumber);
       continue;
@@ -882,8 +917,8 @@ export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: Movem
     const fromLocation = field(cfg.fromLocationCol) || null;
     const toLocation = field(cfg.toLocationCol) || null;
     const base = sha([month, dateIso, codeKey, q.toFixed(4), docNo, refDoc, po, supplier, type, dept, fromLocation, toLocation]);
-    const n = (ordinals.get(base) ?? 0) + 1;
-    ordinals.set(base, n);
+    const n = marker ? 0 : (ordinals.get(base) ?? 0) + 1;
+    if (!marker) ordinals.set(base, n);
     const weightKg = cfg.weightCol !== undefined ? optNum(row, cfg.weightCol) : null;
     const uom = field(cfg.uomCol) || cfg.fallbackUom;
     let rate = positiveOr0(row, cfg.rateCol);
@@ -892,15 +927,17 @@ export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: Movem
     else if (rate === 0 && amount > 0) rate = round4(amount / q);
     const description = field(cfg.descCol);
     if (monthCell.viaDate) p.warnings.MONTH_CELL_IS_DATE = (p.warnings.MONTH_CELL_IS_DATE ?? 0) + 1;
-    p.records.push({
+    const rec: MovementRecord = {
       rowNumber, code, codeKey, direction: cfg.direction, qty: q, month, dateIso,
       weightKg, uom, rate, amount, docNo, refDoc, po, supplier, type, dept, fromLocation, toLocation, description,
-      key: `${base}:${n}`,
+      key: marker ? `${base}:${marker}` : `${base}:${n}`,
       attrHash: sha([description, uom, rate.toFixed(4), amount.toFixed(4), weightKg === null ? '' : weightKg.toFixed(4)]),
       note: monthCell.viaDate
         ? `Month cell holds the date ${text(row[cfg.monthCol])}; the sheet counts it as ${month} — please re-type the Month as text.`
         : null,
-    });
+    };
+    if (marker) p.marked.push({ ...rec, erpMarker: marker, raw: row });
+    else p.records.push(rec);
   }
   numberDuplicateKeys(p.quarantine);
   return p;
@@ -915,17 +952,20 @@ export function parseMovementTab(cfg: MovementTabConfig, rows: Row[], ctx: Movem
  */
 export function parseAdjustmentTab(rows: Row[], ctx: Pick<MovementContext, 'stockCodes'>): MovementParse {
   const A = ADJUSTMENT_TAB;
-  const p: MovementParse = { tab: A.tab, sourceRows: rows.length, blankRows: 0, records: [], excluded: {}, excludedRows: {}, warnings: {}, quarantine: [] };
+  const p: MovementParse = { tab: A.tab, sourceRows: rows.length, blankRows: 0, records: [], excluded: {}, excludedRows: {}, warnings: {}, quarantine: [], marked: [] };
   const ordinals = new Map<string, number>();
   for (let i = 0; i < rows.length; i += 1) {
     const row = rows[i] ?? [];
     const rowNumber = A.firstRow + i;
+    // The ERP writes its marker into Remarks (migration 080).
+    const marker = readMarker(row[A.remarksCol]);
+    const hold = (c: QuarantineCandidate) => p.quarantine.push(marker ? { ...c, erpMarker: marker } : c);
     const code = text(row[A.codeCol]);
     const qty = num(row[A.qtyCol]);
     const hasQty = qty !== null && !Number.isNaN(qty) && qty !== 0;
     if (!code) {
       if (hasQty) {
-        p.quarantine.push(candidate(A.tab, rowNumber, 'NO_ITEM_CODE', row, null));
+        hold(candidate(A.tab, rowNumber, 'NO_ITEM_CODE', row, null));
         bump(p, 'NO_ITEM_CODE', rowNumber);
       } else {
         p.blankRows += 1;
@@ -933,7 +973,7 @@ export function parseAdjustmentTab(rows: Row[], ctx: Pick<MovementContext, 'stoc
       continue;
     }
     if (isSheetError(row[A.qtyCol]) || (qty !== null && Number.isNaN(qty))) {
-      p.quarantine.push(candidate(A.tab, rowNumber, 'INVALID_QTY', row, code));
+      hold(candidate(A.tab, rowNumber, 'INVALID_QTY', row, code));
       bump(p, 'INVALID_QTY', rowNumber);
       continue;
     }
@@ -943,13 +983,13 @@ export function parseAdjustmentTab(rows: Row[], ctx: Pick<MovementContext, 'stoc
     }
     const codeKey = code.toUpperCase();
     if (!ctx.stockCodes.has(codeKey)) {
-      p.quarantine.push(candidate(A.tab, rowNumber, 'ITEM_NOT_IN_STOCK_SHEET', row, code));
+      hold(candidate(A.tab, rowNumber, 'ITEM_NOT_IN_STOCK_SHEET', row, code));
       bump(p, 'ITEM_NOT_IN_STOCK_SHEET', rowNumber);
       continue;
     }
     const dateIso = sheetDate(row[A.dateCol]);
     if (!dateIso) {
-      p.quarantine.push(candidate(A.tab, rowNumber, 'INVALID_DATE', row, code,
+      hold(candidate(A.tab, rowNumber, 'INVALID_DATE', row, code,
         `${EXCLUSION_TEXT.INVALID_DATE} Date cell: "${text(row[A.dateCol]) || 'blank'}".`));
       bump(p, 'INVALID_DATE', rowNumber);
       continue;
@@ -959,10 +999,10 @@ export function parseAdjustmentTab(rows: Row[], ctx: Pick<MovementContext, 'stoc
     const reason = text(row[A.reasonCol]);
     const approval = text(row[A.approvalCol]);
     const base = sha([dateIso, codeKey, signed.toFixed(4), findings, reason]);
-    const n = (ordinals.get(base) ?? 0) + 1;
-    ordinals.set(base, n);
+    const n = marker ? 0 : (ordinals.get(base) ?? 0) + 1;
+    if (!marker) ordinals.set(base, n);
     const notApproved = /not\s*approved|reject/i.test(approval);
-    p.records.push({
+    const rec: MovementRecord = {
       rowNumber, code, codeKey,
       direction: signed > 0 ? 'IN' : 'OUT',
       qty: Math.abs(signed), month: '', dateIso,
@@ -970,7 +1010,7 @@ export function parseAdjustmentTab(rows: Row[], ctx: Pick<MovementContext, 'stoc
       docNo: '', refDoc: '', po: '', supplier: '', type: findings, dept: '',
       fromLocation: null, toLocation: null,
       description: text(row[A.nameCol]),
-      key: `${base}:${n}`,
+      key: marker ? `${base}:${marker}` : `${base}:${n}`,
       attrHash: sha([approval, text(row[A.remarksCol]), text(row[A.liveCol]), text(row[A.actualCol])]),
       note: [
         findings && `Findings: ${findings}`,
@@ -979,7 +1019,9 @@ export function parseAdjustmentTab(rows: Row[], ctx: Pick<MovementContext, 'stoc
         text(row[A.remarksCol]) && `Remarks: ${text(row[A.remarksCol])}`,
         notApproved ? 'Counted by the sheet although not approved' : '',
       ].filter(Boolean).join(' | '),
-    });
+    };
+    if (marker) p.marked.push({ ...rec, erpMarker: marker, raw: row });
+    else p.records.push(rec);
   }
   numberDuplicateKeys(p.quarantine);
   return p;

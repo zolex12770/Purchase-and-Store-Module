@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   splitBySupplier, heldSupplier, otherSupplierReason, keepOnlySupplier, supplierCheck,
   sourceModeLabel, poFormStep, waitingAfter, OTHER_SUPPLIER, type SupplierNamedLine,
+  splitByIndentType, heldIndentType, otherIndentTypeReason, keepOnlyIndentType, OTHER_INDENT_TYPE, seriesOfIndentLine, type TypedIndentLine,
 } from './poFromIndent';
 import { groupRows, selectAll, skippedText, toggleGroup, selectionText } from './pickSelection';
 
@@ -116,5 +117,69 @@ describe('the words and steps of the PO screens', () => {
     expect(waitingAfter('0.3', '0.1')).toBe(0.2);
     expect(waitingAfter(6, 6)).toBe(0);
     expect(waitingAfter(6, 9)).toBe(0);
+  });
+});
+
+// Owner, 2026-12-01 evening + directive 2-Dec-2026: a PO is numbered in its indents' series (the
+// indent NUMBER's, else the Indent Type's), so one PO has one series; one series with two legacy types may share a PO.
+describe('one Indent Type series per purchase order', () => {
+  interface TLine extends TypedIndentLine { indent_line_id: number }
+  const tline = (id: number, indentNo: string, typeId: number | null, typeName: string | null): TLine => ({
+    indent_line_id: id, indent_no: indentNo, indent_type_id: typeId, indent_type_name: typeName,
+  });
+  // Indents 1 and 2 are of the RM series (one Raw Material, one a legacy Consumable type), indent 3 of
+  // the TM series, indent 4 (ZI/AI/, legacy type) of no series.
+  const trows: TLine[] = [
+    tline(11, 'ZI/RM/0001', 1, 'Raw Material Purchase Indent'),
+    tline(21, 'ZI/RM/0002', 5, 'Consumable'),
+    tline(31, 'ZI/TM/0003', 2, 'Trading Material Purchase Indent'),
+    tline(41, 'ZI/AI/00004', 6, 'Non Consumable'),
+  ];
+  const tid = (l: TLine) => l.indent_line_id;
+  const tpick = (...ids: number[]) => new Map(trows.filter((r) => ids.includes(r.indent_line_id)).map((r) => [r.indent_line_id, r]));
+
+  it("reads a line's series from its indent number, else its Indent Type", () => {
+    expect(seriesOfIndentLine(trows[1]!)).toBe('RM');
+    expect(seriesOfIndentLine(trows[3]!)).toBeNull();
+    expect(seriesOfIndentLine(tline(51, 'ZI/AI/00005', 7, 'Packing Material Purchase Indent'))).toBe('PM');
+    expect(seriesOfIndentLine(tline(61, 'ZI/TD/0001', 8, 'Tools & Dies Purchase Indent'))).toBe('TD');
+  });
+
+  it("falls back to the item's Item Master column-L type for a ZI/AI/ indent of a legacy type, as the server does", () => {
+    const ai = { ...tline(71, 'ZI/AI/00007', 6, 'Non Consumable'), item_indent_type_name: 'Chemical Material Purchase Indent' };
+    expect(seriesOfIndentLine(ai)).toBe('CM');
+    // The number and the indent's own type still come first.
+    expect(seriesOfIndentLine({ ...trows[1]!, item_indent_type_name: 'Chemical Material Purchase Indent' })).toBe('RM');
+    // So it cannot be ticked together with an RM indent.
+    const picked = new Map([[11, trows[0]!]]);
+    expect(otherIndentTypeReason(ai, picked, tid)).toContain('CM series');
+  });
+
+  it("splits lines by their indent's series and counts the lines of no series", () => {
+    expect(splitByIndentType(trows)).toEqual({
+      types: [
+        { series: 'RM', indentTypeName: 'RM series (Raw Material Purchase Indent / Consumable)', lineCount: 2, indentNos: ['ZI/RM/0001', 'ZI/RM/0002'] },
+        { series: 'TM', indentTypeName: 'TM series (Trading Material Purchase Indent)', lineCount: 1, indentNos: ['ZI/TM/0003'] },
+      ],
+      untypedLines: 1,
+    });
+  });
+
+  it('greys out lines of another series once one is held, never the same series (other legacy type), no-series or ticked lines', () => {
+    expect(heldIndentType(tpick(41))).toBeNull();
+    const picked = tpick(11);
+    expect(heldIndentType(picked)).toEqual({ series: 'RM', name: 'RM series (Raw Material Purchase Indent)' });
+    expect(otherIndentTypeReason(trows[2]!, picked, tid)).toBe(`${OTHER_INDENT_TYPE}: TM series (Trading Material Purchase Indent)`);
+    expect(otherIndentTypeReason(trows[1]!, picked, tid)).toBeNull();
+    expect(otherIndentTypeReason(trows[3]!, picked, tid)).toBeNull();
+    expect(otherIndentTypeReason(trows[2]!, tpick(31), tid)).toBeNull();
+  });
+
+  it('Select All skips the other series and says why; "Keep only" keeps one series and the no-series lines', () => {
+    const groups = groupRows(trows, (l) => l.indent_line_id);
+    const r = selectAll(tpick(11), groups, tid, (row, soFar) => otherIndentTypeReason(row, soFar, tid));
+    expect([...r.picked.keys()].sort()).toEqual([11, 21, 41]);
+    expect(skippedText(r.skipped)).toContain('TM series');
+    expect([...keepOnlyIndentType(tpick(11, 31, 41), 'TM').keys()].sort()).toEqual([31, 41]);
   });
 });

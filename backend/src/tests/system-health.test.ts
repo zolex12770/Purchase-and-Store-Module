@@ -4,9 +4,12 @@
  *   1. The status every signed-in user sees carries a state, its label, two times and
  *      whether the caller may open the detail: no count, id, sheet name, error code or
  *      technical text.
- *   2. The state rules: Live Sync off -> NOT_CONFIGURED; a sync running -> UPDATING; a
- *      FAILED or PARTIAL newest run, an open issue, a late run, a blocked, failed or late
- *      inventory category, a pending quarantine row -> ATTENTION; otherwise UP_TO_DATE.
+ *   2. The state rules (p7/live, 3-Dec-2026: the badge says what the READS say): Live Sync
+ *      off -> NOT_CONFIGURED; a sync running -> UPDATING; a FAILED newest run, a tab that
+ *      could not be read, a failed inventory category -> ERROR; no good read of the business
+ *      sheet within 2 intervals, a blocked or late inventory category -> DELAYED; otherwise
+ *      UP_TO_DATE. Refused rows, conflicts, open issues and quarantined rows are counts on
+ *      System Health, never a reason to call the data stale.
  *   3. Diagnostics, the issue log and the quarantine are refused (403) without
  *      sync.admin or system.admin.
  *   4. Issues are grouped per sheet, severity and code with a plain meaning and action,
@@ -61,7 +64,7 @@ let syncAdminId = 0;
 const PASSWORD = 'Health@Test2026';
 const SHEET_ID = 'TEST_INBOUND_SHEET_NOT_REAL';
 const CATEGORIES = ['RM', 'FG', 'TRADING', 'WIP', 'GENERAL'];
-const LABELS = ['Data up to date', 'Updating', 'Needs administrator attention', 'Automatic updates are off'];
+const LABELS = ['Data up to date', 'Updating', 'Data update delayed', 'Data update failed', 'Automatic updates are off'];
 const auth = (t: string) => ({ Authorization: `Bearer ${t}` });
 const api = (p: string) => `/api/v1${p}`;
 
@@ -99,7 +102,9 @@ async function clean(): Promise<void> {
   await query('DELETE FROM inventory_sync_checkpoints');
   await query('DELETE FROM inventory_quarantine');
   await query('DELETE FROM backup_metadata');
-  await query(`DELETE FROM app_settings WHERE key IN ('inventory_sync.enabled', 'inventory_sync.interval_minutes')`);
+  await query(`DELETE FROM app_settings WHERE key IN ('inventory_sync.enabled', 'inventory_sync.interval_minutes',
+                                                   'google_sync.last_check', 'google_sync.unchanged_baseline')`);
+  await query('UPDATE google_sheet_mappings SET is_enabled = TRUE');
   await setSetting('google_sync.enabled', true);
   await setSetting('google_sync.interval_minutes', 15);
 }
@@ -269,8 +274,10 @@ describe('the status every signed-in user sees', () => {
     const res = await request(app).get(api('/system-health/status')).set(auth(storeToken));
     expect(res.status).toBe(200);
     const data = res.body.data as Record<string, unknown>;
-    expect(Object.keys(data).sort()).toEqual(['canViewDetails', 'checkedAt', 'label', 'lastUpdatedAt', 'state']);
-    expect(data).toMatchObject({ state: 'ATTENTION', label: 'Needs administrator attention', canViewDetails: false });
+    expect(Object.keys(data).sort()).toEqual(['canViewDetails', 'checkedAt', 'label', 'lastCheckedAt', 'lastUpdatedAt', 'reason', 'state']);
+    // The business run read every tab 2 minutes ago (its refused rows are information); the
+    // RM category's newest run has a blocked tab: delayed.
+    expect(data).toMatchObject({ state: 'DELAYED', label: 'Data update delayed', canViewDetails: false });
     expect(LABELS).toContain(data.label);
     expect(Object.values(data).some((v) => typeof v === 'number')).toBe(false);
     expect(res.body.meta).toBeUndefined();
@@ -304,62 +311,91 @@ describe('state rules', () => {
     expect(Math.abs(Date.parse(s.checkedAt) - Date.now())).toBeLessThan(30_000);
   });
 
-  it('an open issue: ATTENTION, until it is resolved', async () => {
+  it('an open issue is information, not a reason to call the data stale', async () => {
     await allClean();
     const jobId = await job('SUCCESS', 1);
-    const id = await issue(jobId, 'Item Master', 'WARNING', 'INVALID_UNIT', { row: 4, key: 'RM004' });
-    expect((await status()).state).toBe('ATTENTION');
-    await query('UPDATE google_sync_errors SET resolved_at = now() WHERE id = $1', [id]);
+    await issue(jobId, 'Item Master', 'WARNING', 'INVALID_UNIT', { row: 4, key: 'RM004' });
     expect((await status()).state).toBe('UP_TO_DATE');
   });
 
-  it('a FAILED or PARTIAL newest run: ATTENTION, and a later dry run does not hide it', async () => {
+  it('a FAILED newest run or a tab that could not be read: ERROR; a PARTIAL one (refused rows): up to date; a later dry run hides nothing', async () => {
     await freshInventory();
     await job('FAILED', 2);
-    expect((await status()).state).toBe('ATTENTION');
+    const failed = await status();
+    expect(failed).toMatchObject({ state: 'ERROR', label: 'Data update failed' });
+    expect(failed.reason).toBeTruthy();
 
     await clean();
     await freshInventory();
-    await job('PARTIAL', 2);
-    expect((await status()).state).toBe('ATTENTION');
+    await job('PARTIAL', 2, { detail: [{ sheet: 'GRN', entity: 'grns', rowsRead: 10, rejected: 3, conflicts: 2 }] });
+    expect((await status()).state).toBe('UP_TO_DATE');
+
+    await clean();
+    await freshInventory();
+    await job('PARTIAL', 2, { detail: [
+      { sheet: 'GRN', entity: 'grns', rowsRead: 0, message: 'Could not read sheet "GRN": Quota exceeded for quota metric' },
+      { sheet: 'Item Master', entity: 'items', rowsRead: 10, issuesResolved: 0 },
+    ] });
+    const unread = await status(storeToken);
+    expect(unread.state).toBe('ERROR');
+    expect(JSON.stringify(unread)).not.toContain('GRN');
 
     await clean();
     await freshInventory(5);
     await job('FAILED', 10);
     await job('SUCCESS', 1, { detail: [{ sheet: 'Item Master', entity: 'items', rowsRead: 10, skipped: 10, message: engine.DRY_RUN_MESSAGE }] });
     const s = await status();
-    expect(s.state).toBe('ATTENTION');
+    expect(s.state).toBe('ERROR');
     // A dry run refreshed nothing: last updated is the inventory runs' time, 5 minutes ago.
     expect(Math.abs(Date.parse(s.lastUpdatedAt!) - (Date.now() - 5 * 60_000))).toBeLessThan(30_000);
   });
 
-  it('a late run: ATTENTION after 3 intervals, the interval being the Settings value', async () => {
+  it('a late read: DELAYED after 2 intervals, the interval being the Settings value; a heartbeat counts as a read', async () => {
     await freshInventory();
-    await job('SUCCESS', 120);
-    expect((await status()).state).toBe('ATTENTION'); // 120 > 3 x 15
-    await setSetting('google_sync.interval_minutes', 60);
-    expect((await status()).state).toBe('UP_TO_DATE'); // 120 < 3 x 60
+    await job('SUCCESS', 40);
+    expect((await status()).state).toBe('DELAYED'); // 40 > 2 x 15
+    await setSetting('google_sync.interval_minutes', 30);
+    expect((await status()).state).toBe('UP_TO_DATE'); // 40 < 2 x 30
     await setSetting('google_sync.interval_minutes', 'every hour');
-    expect((await status()).state).toBe('ATTENTION'); // an invalid value: the server default (15)
+    expect((await status()).state).toBe('DELAYED'); // an invalid value: the server default (15)
+
+    // The scheduler's unchanged-sheet check 3 minutes ago read every tab.
+    await setSetting('google_sync.last_check', {
+      at: new Date(Date.now() - 3 * 60_000).toISOString(), result: 'UNCHANGED', trigger: 'SCHEDULED', tabs: 10, failedTabs: [], jobId: null,
+    });
+    const s = await status();
+    expect(s.state).toBe('UP_TO_DATE');
+    expect(Math.abs(Date.parse(s.lastCheckedAt!) - (Date.now() - 3 * 60_000))).toBeLessThan(30_000);
+    // A later check that could not read a tab: ERROR.
+    await setSetting('google_sync.last_check', {
+      at: new Date(Date.now() - 60_000).toISOString(), result: 'READ_FAILED', trigger: 'SCHEDULED', tabs: 10, failedTabs: ['GRN'], jobId: null,
+    });
+    expect((await status()).state).toBe('ERROR');
   });
 
-  it('never synchronised: ATTENTION', async () => {
+  it('never synchronised: DELAYED', async () => {
     await freshInventory();
-    expect((await status()).state).toBe('ATTENTION');
+    expect((await status()).state).toBe('DELAYED');
   });
 
-  it('inventory: a blocked tab, a failed or a late category: ATTENTION while automatic inventory sync is on', async () => {
+  it('every per-tab switch off: automatic updates are off', async () => {
+    await allClean();
+    await query('UPDATE google_sheet_mappings SET is_enabled = FALSE');
+    expect(await status(storeToken)).toMatchObject({ state: 'NOT_CONFIGURED', label: 'Automatic updates are off' });
+  });
+
+  it('inventory: a blocked tab or a late category: DELAYED, a failed one: ERROR, while automatic inventory sync is on', async () => {
     await job('SUCCESS', 2);
     for (const c of CATEGORIES.filter((x) => x !== 'RM')) await inventoryRun(c, 'SUCCESS', 5);
     await inventoryRun('RM', 'SUCCESS', 20);
     await inventoryRun('RM', 'PARTIAL', 4, { blockedTab: 'RM Outward' });
-    expect((await status()).state).toBe('ATTENTION');
+    expect((await status()).state).toBe('DELAYED');
     await setSetting('inventory_sync.enabled', false);
     expect((await status()).state).toBe('UP_TO_DATE');
     await setSetting('inventory_sync.enabled', true);
 
     await inventoryRun('RM', 'FAILED', 1);
-    expect((await status()).state).toBe('ATTENTION');
+    expect((await status()).state).toBe('ERROR');
 
     await inventoryRun('RM', 'SUCCESS', 0);
     expect((await status()).state).toBe('UP_TO_DATE');
@@ -368,7 +404,7 @@ describe('state rules', () => {
     await query(`DELETE FROM inventory_sync_checkpoints WHERE category = 'FG'`);
     await inventoryRun('FG', 'SUCCESS', 35);
     await setSetting('inventory_sync.interval_minutes', 10);
-    expect((await status()).state).toBe('ATTENTION');
+    expect((await status()).state).toBe('DELAYED');
     await setSetting('inventory_sync.interval_minutes', 30);
     expect((await status()).state).toBe('UP_TO_DATE');
     // An interval the scheduler refuses (outside 10 to 240 minutes) counts as its default, as the scheduler runs it.
@@ -377,15 +413,13 @@ describe('state rules', () => {
     await setSetting('inventory_sync.interval_minutes', 30);
 
     await query(`DELETE FROM inventory_sync_checkpoints WHERE category = 'WIP'`);
-    expect((await status()).state).toBe('ATTENTION'); // a category never synchronised
+    expect((await status()).state).toBe('DELAYED'); // a category never synchronised
   });
 
-  it('a pending quarantine row: ATTENTION, even with automatic inventory sync off', async () => {
+  it('a pending quarantine row is information (System Health lists it), not a stale-data state', async () => {
     await allClean();
     await setSetting('inventory_sync.enabled', false);
-    const id = await quarantine('FG', { tab: 'FG Stock Live' });
-    expect((await status()).state).toBe('ATTENTION');
-    await query(`UPDATE inventory_quarantine SET resolution_status = 'IGNORED' WHERE id = $1`, [id]);
+    await quarantine('FG', { tab: 'FG Stock Live' });
     expect((await status()).state).toBe('UP_TO_DATE');
   });
 
@@ -471,7 +505,8 @@ describe('diagnostics', () => {
     const res = await request(app).get(api('/system-health/diagnostics')).set(auth(syncAdminToken));
     expect(res.status).toBe(200);
     const d = res.body.data;
-    expect(d.overall).toMatchObject({ state: 'ATTENTION', label: 'Needs administrator attention', canViewDetails: true });
+    // RM's newest scheduled run has a blocked tab: delayed (the issues and quarantine are counts below).
+    expect(d.overall).toMatchObject({ state: 'DELAYED', label: 'Data update delayed', canViewDetails: true });
 
     const b = d.businessSync;
     expect(b).toMatchObject({ enabled: true, connection: 'API_KEY', connectionNote: null, intervalMinutes: 15, running: false });

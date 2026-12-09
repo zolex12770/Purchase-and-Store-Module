@@ -6,6 +6,11 @@
  * row click · selection · density · export · print · loading / empty / error
  * states · totals footer · frozen identifier and status/actions columns.
  *
+ * Bulk selection (owner, 2-Dec: "bulk selection + Excel/PDF export where the page lists
+ * documents"): with `selectable`, each row has a checkbox and the header one ticks the page;
+ * the ticks survive paging and are cleared when `selectionResetKey` (the filters) changes, and
+ * "Export selected" hands the ticked keys to `onExport`.
+ *
  * Sorting and paging are SERVER-side by design: the browser must never be asked
  * to hold or filter an enterprise-sized dataset (SRS §30). A list that already
  * holds every row client-side can still page it (`clientPageSize`) instead of
@@ -49,6 +54,10 @@ export interface Column<T> {
   footer?: ReactNode | ((rows: T[]) => ReactNode);
 }
 
+export type ExportFormat = 'xlsx' | 'csv' | 'pdf';
+
+const EXPORT_LABEL: Record<ExportFormat, string> = { xlsx: 'Excel (.xlsx)', pdf: 'PDF (.pdf)', csv: 'CSV (.csv)' };
+
 export interface DataTableProps<T> {
   columns: Column<T>[];
   rows: T[];
@@ -76,8 +85,20 @@ export interface DataTableProps<T> {
   selectedKey?: string | number | null;
 
   toolbar?: ReactNode;
-  onExport?: (format: 'xlsx' | 'csv') => void;
+  /**
+   * The Export menu; `selected` holds the ticked rows' keys when the user exports a selection.
+   * Method syntax: a handler written for Excel and CSV alone still fits where PDF is not offered.
+   */
+  onExport?(format: ExportFormat, selected?: (string | number)[]): void;
+  /** The formats the Export menu offers (default Excel and CSV). */
+  exportFormats?: ExportFormat[];
   onPrint?: () => void;
+  /** A checkbox per row and an "Export selected" menu (needs `onExport`). */
+  selectable?: boolean;
+  /** Optional bulk action buttons shown alongside Export selected when rows are ticked. */
+  selectionActions?: (selected: (string | number)[], clearSelection: () => void) => ReactNode;
+  /** Ticks are cleared when this changes: pass the list's filters, so a selection never outlives them. */
+  selectionResetKey?: string;
 
   emptyTitle?: string;
   emptyMessage?: ReactNode;
@@ -138,7 +159,7 @@ type CellProps = { colSpan?: number; className?: string; style?: React.CSSProper
 function normaliseFooterRow(
   node: ReactNode, defaultKeys: string[], visibleKeys: string[],
   sticky: (colIndex: number) => { className: string; style?: React.CSSProperties },
-  hasExpandable?: boolean,
+  leading = 0,
 ): ReactNode {
   if (!isValidElement(node) || node.type !== 'tr') return node;
   const tr = node as ReactElement<{ children?: ReactNode }>;
@@ -159,9 +180,7 @@ function normaliseFooterRow(
       style: sp.style ? { ...c.props.style, ...sp.style } : c.props.style,
     });
   });
-  if (hasExpandable) {
-    renderedCells.unshift(<td key="blank-expand" style={{ width: 38 }} />);
-  }
+  for (let i = 0; i < leading; i++) renderedCells.unshift(<td key={`blank-lead-${i}`} style={{ width: 38 }} />);
   return cloneElement(tr, {}, ...renderedCells);
 }
 
@@ -171,7 +190,7 @@ export function DataTable<T>({
   sortBy, sortDir = 'desc', onSortChange,
   meta, onPageChange, onPageSizeChange, clientPageSize,
   onRowClick, selectedKey,
-  toolbar, onExport, onPrint,
+  toolbar, onExport, exportFormats = ['xlsx', 'csv'], onPrint, selectable, selectionActions, selectionResetKey,
   emptyTitle = 'Nothing to show', emptyMessage, emptyAction,
   footer, footerLabel, compact, storageKey,
   freezeFirstColumn = true, freezeLastColumn = 'auto',
@@ -354,6 +373,30 @@ export function DataTable<T>({
   const goPage = meta ? onPageChange : clientMeta ? setClientPage : undefined;
   const setSize = meta ? onPageSizeChange : clientMeta ? setClientSize : undefined;
 
+  /* Bulk selection: keys ticked on any page, cleared when the filters change. */
+  const [ticked, setTicked] = useState<Set<string | number>>(() => new Set());
+  useEffect(() => { setTicked(new Set()); }, [selectionResetKey]);
+  const pageTicked = selectable ? pageRows.filter((r) => ticked.has(rowKey(r))).length : 0;
+  const allPageTicked = pageRows.length > 0 && pageTicked === pageRows.length;
+  const headTickRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (headTickRef.current) headTickRef.current.indeterminate = pageTicked > 0 && !allPageTicked;
+  }, [pageTicked, allPageTicked]);
+  const toggleTick = (k: string | number) => setTicked((prev) => {
+    const next = new Set(prev);
+    if (next.has(k)) next.delete(k); else next.add(k);
+    return next;
+  });
+  const togglePageTicks = () => setTicked((prev) => {
+    const next = new Set(prev);
+    for (const r of pageRows) {
+      if (allPageTicked) next.delete(rowKey(r)); else next.add(rowKey(r));
+    }
+    return next;
+  });
+  /** Cells before the first column: the tick box and the expand toggle. */
+  const leading = (selectable ? 1 : 0) + (hasExpandable ? 1 : 0);
+
   const allPageExpanded = hasExpandable && pageRows.length > 0 && pageRows.every((r) => activeExpandedKeys.has(rowKey(r)));
   const toggleExpandAll = () => {
     if (onToggleExpand) {
@@ -384,7 +427,7 @@ export function DataTable<T>({
     const row = headRowRef.current;
     if (!wrap || !row) return;
     const cells = Array.from(row.children) as HTMLElement[];
-    const offsetIndex = hasExpandable ? 1 : 0;
+    const offsetIndex = leading;
     if (freezeLastColumn === 'auto') {
       // Freezing never changes a column's width, so this settles in one pass.
       const right = autoFrozenRight(
@@ -394,7 +437,8 @@ export function DataTable<T>({
       setAutoRight((prev) => (prev.join('\n') === right.join('\n') ? prev : right));
     }
     const next: Record<string, number> = {};
-    let acc = hasExpandable ? (cells[0]?.offsetWidth ?? 38) : 0;
+    let acc = 0;
+    for (let i = 0; i < leading; i++) acc += cells[i]?.offsetWidth ?? 38;
     visible.forEach((c, i) => { if (stickySide[c.key] === 'left') { next[c.key] = acc; acc += cells[i + offsetIndex]?.offsetWidth ?? 0; } });
     acc = 0;
     for (let i = visible.length - 1; i >= 0; i--) {
@@ -405,7 +449,7 @@ export function DataTable<T>({
     const left = wrap.scrollLeft > 1;
     const right = wrap.scrollLeft + wrap.clientWidth < wrap.scrollWidth - 1;
     setOverflow((p) => (p.left === left && p.right === right ? p : { left, right }));
-  }, [visible, stickySide, freezeLastColumn, hasExpandable]);
+  }, [visible, stickySide, freezeLastColumn, leading]);
 
   useLayoutEffect(() => {
     const wrap = wrapRef.current;
@@ -450,7 +494,7 @@ export function DataTable<T>({
     const lead0 = leadSpan === 1 ? stickyProps(visible[0]!) : { className: '', style: undefined };
     footerNode = (
       <tr>
-        {hasExpandable && <td key="footer-expand" style={{ width: 38 }} />}
+        {Array.from({ length: leading }, (_, i) => <td key={`footer-lead-${i}`} style={{ width: 38 }} />)}
         {leadSpan > 0 && (
           <td colSpan={leadSpan > 1 ? leadSpan : undefined} className={lead0.className} style={lead0.style}>{footerLabel}</td>
         )}
@@ -469,7 +513,7 @@ export function DataTable<T>({
       columns.filter((c) => !c.optional).map((c) => c.key),
       visible.map((c) => c.key),
       (i) => (visible[i] ? stickyProps(visible[i]!) : { className: '' }),
-      hasExpandable,
+      leading,
     );
   }
 
@@ -556,14 +600,26 @@ export function DataTable<T>({
             </>
           )}
 
+          {selectable && ticked.size > 0 && (
+            <>
+              <span className="table-count" aria-live="polite">{ticked.size.toLocaleString('en-IN')} selected</span>
+              {selectionActions?.([...ticked], () => setTicked(new Set()))}
+              {onExport && (
+                <OverflowMenu
+                  triggerLabel="Export selected"
+                  icon={<Download size={14} />}
+                  items={exportFormats.map((f) => ({ key: `sel-${f}`, label: EXPORT_LABEL[f], onClick: () => onExport(f, [...ticked]) }))}
+                />
+              )}
+              <Button variant="ghost" size="sm" icon={<X size={14} />} onClick={() => setTicked(new Set())}>Clear selection</Button>
+            </>
+          )}
+
           {onExport && (
             <OverflowMenu
-              triggerLabel="Export"
+              triggerLabel={selectable && ticked.size > 0 ? 'Export all' : 'Export'}
               icon={<Download size={14} />}
-              items={[
-                { key: 'xlsx', label: 'Excel (.xlsx)', onClick: () => onExport('xlsx') },
-                { key: 'csv', label: 'CSV (.csv)', onClick: () => onExport('csv') },
-              ]}
+              items={exportFormats.map((f) => ({ key: f, label: EXPORT_LABEL[f], onClick: () => onExport(f) }))}
             />
           )}
           {onPrint && (
@@ -597,6 +653,18 @@ export function DataTable<T>({
             <table className={`table ${compact ? 'table-compact' : density === 'comfortable' ? 'table-comfortable' : ''} ${resizingKey ? 'is-resizing' : ''}`}>
               <thead>
                 <tr ref={headRowRef}>
+                  {selectable && (
+                    <th scope="col" style={{ width: 38, padding: '0 4px', textAlign: 'center' }}>
+                      <input
+                        ref={headTickRef}
+                        type="checkbox"
+                        className="checkbox"
+                        checked={allPageTicked}
+                        onChange={togglePageTicks}
+                        aria-label={allPageTicked ? 'Untick every row on this page' : 'Tick every row on this page'}
+                      />
+                    </th>
+                  )}
                   {hasExpandable && (
                     <th scope="col" style={{ width: 38, padding: '0 4px', textAlign: 'center' }} aria-label="Expand">
                       <ChevronsUpDown size={13} style={{ opacity: 0.4 }} aria-hidden />
@@ -667,7 +735,7 @@ export function DataTable<T>({
                   return (
                     <Fragment key={key}>
                       <tr
-                        className={`${onRowClick || (hasExpandable && expandOnRowClick) ? 'clickable' : ''} ${selectedKey === key ? 'selected' : ''} ${isExpanded ? 'is-expanded' : ''}`}
+                        className={`${onRowClick || (hasExpandable && expandOnRowClick) ? 'clickable' : ''} ${selectedKey === key || (selectable && ticked.has(key)) ? 'selected' : ''} ${isExpanded ? 'is-expanded' : ''}`}
                         onClick={handleRowClick}
                         tabIndex={hasExpandable || onRowClick ? 0 : undefined}
                         onKeyDown={(e) => {
@@ -676,6 +744,17 @@ export function DataTable<T>({
                           }
                         }}
                       >
+                        {selectable && (
+                          <td style={{ width: 38, padding: '0 4px', textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              className="checkbox"
+                              checked={ticked.has(key)}
+                              onChange={() => toggleTick(key)}
+                              aria-label="Tick this row"
+                            />
+                          </td>
+                        )}
                         {hasExpandable && (
                           <td
                             style={{ width: 38, padding: '0 4px', textAlign: 'center' }}
@@ -722,7 +801,7 @@ export function DataTable<T>({
                       </tr>
                       {isExpanded && renderSubRow && (
                         <tr className="sub-row">
-                          <td colSpan={visible.length + 1} style={{ padding: 0, background: 'var(--surface-sunken)' }}>
+                          <td colSpan={visible.length + leading} style={{ padding: 0, background: 'var(--surface-sunken)' }}>
                             {renderSubRow(row, true)}
                           </td>
                         </tr>

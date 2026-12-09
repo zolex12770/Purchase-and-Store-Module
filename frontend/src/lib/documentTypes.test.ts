@@ -1,37 +1,54 @@
 import { describe, it, expect } from 'vitest';
-import { categoryTokenFromText, matchLookupByToken, type CategoryToken } from './documentTypes';
+import {
+  categoryTokenFromText, tryCategoryTokenFromText, seriesOfDocumentNo, matchLookupByToken, type CategoryToken,
+} from './documentTypes';
 import { consolidateEligibleLines, type EligibleIndentLine } from './consolidateIndentLines';
 
-describe('Deliverable 2: Automatic Document Types across all 8 material groups', () => {
+describe('Deliverable 2 (p7, directive 2-Dec-2026): document numbering series by Indent Type', () => {
   const groups: Array<{ token: CategoryToken; sampleText: string }> = [
-    { token: 'CG', sampleText: 'Capital Goods Indent /CG/' },
-    { token: 'CM', sampleText: 'Chemical Material Indent /CM/' },
-    { token: 'OM', sampleText: 'Other Materials Indent /OM/' },
-    { token: 'PM', sampleText: 'Packing Material Indent /PM/' },
-    { token: 'RM', sampleText: 'Raw Material Indent /RM/' },
-    { token: 'SM', sampleText: 'Semi Finished Material Indent /SM/' },
-    { token: 'SS', sampleText: 'Store & Spares Indent /SS/' },
-    { token: 'TM', sampleText: 'Trading Material Indent /TM/' },
+    { token: 'CG', sampleText: 'CAPITAL GOODS PURCHASE INDENT' },
+    { token: 'CM', sampleText: 'Chemical Material Purchase Indent' },
+    { token: 'OM', sampleText: 'OTHER MATERIAL PURCHASE INDENT' },
+    { token: 'PM', sampleText: 'Packing Material Purchase Indent' },
+    { token: 'PM', sampleText: 'Packaging Item Purchase Indent' },
+    { token: 'RM', sampleText: 'Raw Material Purchase Indent' },
+    { token: 'SM', sampleText: 'SEMI FINISHED MATERIAL GRN' },
+    { token: 'TM', sampleText: 'Trading Material Purchase Indent' },
+    { token: 'TM', sampleText: 'TRADING MATERIAL  GOODS RECEIPT NOTE' },
+    { token: 'SS', sampleText: 'Maintenance Spares Purchase Indent' },
+    { token: 'SS', sampleText: 'General Item Purchase Indent' },
+    { token: 'SS', sampleText: 'Electrical Material Purchase Indent' },
+    { token: 'SS', sampleText: 'STORES & SPARES GOODS RECEIPT NOTE' },
+    { token: 'TD', sampleText: 'Tools & Dies Purchase Indent' },
+    { token: 'TD', sampleText: 'TOOLS & DIES GOODS RECEIPT NOTE' },
+    { token: 'RM', sampleText: 'Z/RM/00318' },
   ];
 
   const lookupOptions = [
-    { value: 101, label: 'Capital Goods (CG)' },
-    { value: 102, label: 'Chemical Material (CM)' },
-    { value: 103, label: 'Other Materials (OM)' },
-    { value: 104, label: 'Packing Material (PM)' },
-    { value: 105, label: 'Raw Material (RM)' },
-    { value: 106, label: 'Semi Finished (SM)' },
-    { value: 107, label: 'Stores & Spares (SS)' },
-    { value: 108, label: 'Trading Material (TM)' },
+    { value: 101, label: 'CAPITAL GOODS RECEIPT NOTE' },
+    { value: 102, label: 'CHEMICAL GOODS RECEIPT NOTE' },
+    { value: 103, label: 'OTHER MATERIALS GOODS RECEIPT NOTE' },
+    { value: 104, label: 'PACKING MATERIALS GOODS RECEIPT NOTE' },
+    { value: 105, label: 'RAW MATERIAL GOODS RECEIPT NOTE' },
+    { value: 106, label: 'SEMI FINISHED MATERIAL GRN' },
+    { value: 107, label: 'STORES & SPARES GOODS RECEIPT NOTE' },
+    { value: 108, label: 'TRADING MATERIAL  GOODS RECEIPT NOTE' },
+    { value: 109, label: 'TOOLS & DIES GOODS RECEIPT NOTE' },
   ];
 
-  it('correctly maps text from all 8 groups to CategoryToken', () => {
+  it('maps every Indent Type / GRN Type name to its series; legacy types name none', () => {
     for (const g of groups) {
-      expect(categoryTokenFromText(g.sampleText)).toBe(g.token);
+      expect(tryCategoryTokenFromText(g.sampleText), g.sampleText).toBe(g.token);
     }
+    for (const legacy of ['Consumable', 'Non Consumable', 'New Requirement', 'DIESEL', '']) {
+      expect(tryCategoryTokenFromText(legacy), legacy).toBeNull();
+      expect(categoryTokenFromText(legacy)).toBe('SS');
+    }
+    expect(seriesOfDocumentNo('ZI/TM/0132')).toBe('TM');
+    expect(seriesOfDocumentNo('ZI/AI/00012')).toBeNull();
   });
 
-  it('correctly matches lookup options by token for all 8 groups', () => {
+  it('matches the GRN type of every series', () => {
     expect(matchLookupByToken('CG', lookupOptions)).toBe(101);
     expect(matchLookupByToken('CM', lookupOptions)).toBe(102);
     expect(matchLookupByToken('OM', lookupOptions)).toBe(103);
@@ -40,6 +57,7 @@ describe('Deliverable 2: Automatic Document Types across all 8 material groups',
     expect(matchLookupByToken('SM', lookupOptions)).toBe(106);
     expect(matchLookupByToken('SS', lookupOptions)).toBe(107);
     expect(matchLookupByToken('TM', lookupOptions)).toBe(108);
+    expect(matchLookupByToken('TD', lookupOptions)).toBe(109);
   });
 });
 

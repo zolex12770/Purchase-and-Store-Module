@@ -8,10 +8,12 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Download, Eye, Filter } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
-import { useDownload } from '../../lib/useDownload';
+import { useDownload, listExportPath } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
-import { useFilters } from '../../lib/useFilters';
+import { useFilters, filterIdentity } from '../../lib/useFilters';
+import { useEmployees, employeeLabel } from '../../lib/masters';
 import { PageHeader } from '../../layout/AppShell';
+import { DateRangeFilter } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import {
   Button, Badge, Drawer, DetailItem, DetailGrid, SectionTitle, LoadingBlock, Select,
@@ -33,6 +35,9 @@ interface AuditRow {
   actor_user_id: number | null;
   actor_employee_id: string | null;
   actor_name: string | null;
+  /** Roles and department at the time of the action (migration 140; empty on older rows). */
+  actor_roles?: string | null;
+  actor_department?: string | null;
   has_detail: boolean;
 }
 
@@ -68,6 +73,7 @@ export default function AuditLog() {
 
   const query = qs({
     page: filters.page, pageSize: filters.pageSize, search: filters.search,
+    sortBy: filters.sortBy, sortDir: filters.sortDir,
     action: filters.action, entity: filters.entity, source: filters.source,
     actorUserId: filters.actorUserId, dateFrom: filters.dateFrom, dateTo: filters.dateTo,
   });
@@ -78,6 +84,12 @@ export default function AuditLog() {
   });
 
   const facets = useQuery({ queryKey: ['audit', 'facets'], queryFn: () => api.get<Facets>('/audit/facets') });
+  const facetActions = Array.isArray(facets.data?.actions) ? facets.data.actions : [];
+  const facetEntities = Array.isArray(facets.data?.entities) ? facets.data.entities : [];
+  const facetSources = Array.isArray(facets.data?.sources) ? facets.data.sources : [];
+  const facetActors = Array.isArray(facets.data?.actors) ? facets.data.actors : [];
+  const { data: employees } = useEmployees({ includeInactive: true });
+  const actorCount = new Map(facetActors.filter((a) => a.value != null).map((a) => [String(a.value), a.count]));
 
   const detail = useQuery({
     queryKey: ['audit', detailId],
@@ -87,7 +99,7 @@ export default function AuditLog() {
 
   const columns: Column<AuditRow>[] = [
     {
-      key: 'time', header: 'When', width: '160px',
+      key: 'time', header: 'When', sortKey: 'createdAt', width: '160px',
       render: (r) => (
         <div>
           <div>{formatDateTime(r.created_at)}</div>
@@ -96,12 +108,17 @@ export default function AuditLog() {
       ),
     },
     {
-      key: 'actor', header: 'User',
+      key: 'actor', header: 'User', sortKey: 'actorName',
       render: (r) => (
         <div>
           <div className="cell-strong">{text(r.actor_name)}</div>
           {r.actor_employee_id && (
             <div className="mono" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>{r.actor_employee_id}</div>
+          )}
+          {(r.actor_roles || r.actor_department) && (
+            <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
+              {[r.actor_roles, r.actor_department].filter(Boolean).join(' · ')}
+            </div>
           )}
         </div>
       ),
@@ -163,12 +180,18 @@ export default function AuditLog() {
         search={filters.search as string}
         onSearchChange={(v) => setFilters({ search: v || undefined })}
         searchPlaceholder="Search record, user, message…"
+        sortBy={filters.sortBy as string}
+        sortDir={filters.sortDir as 'asc' | 'desc'}
+        onSortChange={(sortBy, sortDir) => setFilters({ sortBy, sortDir })}
         meta={list.data?.meta}
         onPageChange={(p) => setFilters({ page: p }, { resetPage: false })}
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => setDetailId(r.id)}
         selectedKey={detailId}
-        onExport={can('audit.export') ? (format) => void download(`/io/export/audit?format=${format}${query.replace('?', '&')}`, `audit-log.${format}`) : undefined}
+        selectable={can('audit.export')}
+        selectionResetKey={filterIdentity(filters)}
+        exportFormats={['xlsx', 'pdf', 'csv']}
+        onExport={can('audit.export') ? (format, ids) => void download(listExportPath('audit', format, query, ids), `audit-log.${format}`) : undefined}
         emptyTitle="No audit records"
         emptyMessage={activeCount > 0 ? 'No records match the current filters.' : 'Audit records appear as soon as work happens in the system.'}
         compact
@@ -179,7 +202,7 @@ export default function AuditLog() {
                     onChange={(e) => setFilters({ action: e.target.value ? [e.target.value] : undefined })}
                     aria-label="Action filter">
               <option value="">All actions</option>
-              {(facets.data?.actions ?? []).map((a) => (
+              {facetActions.map((a) => (
                 <option key={a.value} value={a.value}>{a.value.replace(/_/g, ' ')} ({a.count})</option>
               ))}
             </Select>
@@ -188,7 +211,7 @@ export default function AuditLog() {
                     onChange={(e) => setFilters({ entity: e.target.value ? [e.target.value] : undefined })}
                     aria-label="Entity filter">
               <option value="">All entities</option>
-              {(facets.data?.entities ?? []).map((a) => (
+              {facetEntities.map((a) => (
                 <option key={a.value} value={a.value}>{a.value.replace(/_/g, ' ')} ({a.count})</option>
               ))}
             </Select>
@@ -197,27 +220,26 @@ export default function AuditLog() {
                     onChange={(e) => setFilters({ source: e.target.value ? [e.target.value] : undefined })}
                     aria-label="Source filter">
               <option value="">All sources</option>
-              {(facets.data?.sources ?? []).map((a) => <option key={a.value} value={a.value}>{a.value}</option>)}
+              {facetSources.map((a) => <option key={a.value} value={a.value}>{a.value}</option>)}
             </Select>
             <Select className="input-sm" style={{ width: 150, height: 30 }}
                     value={(filters.userId as string[])?.[0] ?? (filters.actorUserId as string[])?.[0] ?? ''}
                     onChange={(e) => setFilters({ actorUserId: e.target.value ? [e.target.value] : undefined, userId: e.target.value ? [e.target.value] : undefined })}
                     aria-label="User filter">
               <option value="">All users</option>
-              {(facets.data?.actors ?? []).map((a) => (
-                <option key={a.value} value={a.value ?? ''}>{a.label} ({a.count})</option>
+              {employees.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {employeeLabel(u)}{u.isActive === false ? ' · inactive' : ''}{actorCount.has(String(u.id)) ? ` (${actorCount.get(String(u.id))})` : ''}
+                </option>
               ))}
             </Select>
-            <input type="date" className="input input-sm" style={{ width: 138 }}
-                   value={(filters.dateFrom as string) ?? ''}
-                   onChange={(e) => setFilters({ dateFrom: e.target.value || undefined })}
-                   aria-label="From date" />
-            <input type="date" className="input input-sm" style={{ width: 138 }}
-                   value={(filters.dateTo as string) ?? ''}
-                   onChange={(e) => setFilters({ dateTo: e.target.value || undefined })}
-                   aria-label="To date" />
+            <DateRangeFilter
+              dateFrom={filters.dateFrom as string | undefined}
+              dateTo={filters.dateTo as string | undefined}
+              onApply={(dateFrom, dateTo) => setFilters({ dateFrom, dateTo })}
+            />
             {activeCount > 0 && (
-              <Button variant="ghost" size="sm" icon={<Filter size={13} />} onClick={() => clearFilters()}>Clear</Button>
+              <Button variant="ghost" size="sm" icon={<Filter size={13} />} onClick={() => clearFilters()}>Clear all ({activeCount})</Button>
             )}
           </>
         }
@@ -237,6 +259,8 @@ export default function AuditLog() {
               <DetailItem label="Action"><Badge tone={ACTION_TONE[detail.data.action] ?? 'neutral'}>{detail.data.action.replace(/_/g, ' ')}</Badge></DetailItem>
               <DetailItem label="User">{text(detail.data.actor_name)}</DetailItem>
               <DetailItem label="Employee ID" mono>{text(detail.data.actor_employee_id)}</DetailItem>
+              <DetailItem label="Role at the time">{text(detail.data.actor_roles ?? null)}</DetailItem>
+              <DetailItem label="Department at the time">{text(detail.data.actor_department ?? null)}</DetailItem>
               <DetailItem label="Entity">{detail.data.entity.replace(/_/g, ' ')}</DetailItem>
               <DetailItem label="Record">{text(detail.data.entity_label)}</DetailItem>
               <DetailItem label="Source"><Badge tone="neutral" plain>{detail.data.source}</Badge></DetailItem>

@@ -45,28 +45,36 @@ import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import {
-  Button, Card, CardBody, CardHeader, Field, Input, Textarea, SearchSelect,
+  Button, Card, CardBody, CardHeader, Field, Input, QtyInput, Textarea, SearchSelect,
   Modal, EmptyState, ErrorState, LoadingBlock, Badge,
 } from '../../components/ui';
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
+import { EditConflictNotice } from '../../components/EditConflictNotice';
 import { StatTile } from '../../components/KpiCard';
 import {
   ChoiceCards, StepBar, HelpStrip, SelectionBar, ReviewGrid, TriCheck, useDebounced,
 } from '../../components/simple';
-import { ItemSelect, SupplierSelect } from '../../components/MasterSelect';
-import { useLookupOptions, fetchItemProfile, type SupplierOption } from '../../lib/masters';
-import { qty, money, today, text, formatDate, count } from '../../lib/format';
+import { ItemSelect, SupplierSelect, RequesterSelect } from '../../components/MasterSelect';
+import { useLookupOptions, useItemMasterIndentTypes, fetchItemProfile, type SupplierOption } from '../../lib/masters';
+import { qty, money, today, text, formatDate, count, isIntegerUom, toShortUom } from '../../lib/format';
+import { QTY_PATTERN, checkLineQuantities, compareQty, minusQty, sumQty } from '../../lib/quantity';
+import { useEditLoad, isStaleEdit } from '../../lib/editForm';
 import {
   groupRows, groupState, toggleOne, toggleGroup, clearSelection,
 } from '../../lib/pickSelection';
-import { categoryTokenFromText, matchLookupByToken } from '../../lib/documentTypes';
+import { tryCategoryTokenFromText, seriesOfDocumentNo, matchLookupByToken } from '../../lib/documentTypes';
 import {
   GRN_BLOCK, grnBlockReason, grnSupplierOf, selectAllPoLines, selectAllNote, grnSelectionText, grnFormStep,
   type GrnPickContext, type EligibleSupplier, groupPoSummary,
 } from '../../lib/grnPick';
-import { grnSaveOutcome } from '../../lib/grnQc';
+import { grnSaveOutcome, lineQcView, lineQcProblem, qcOnLoad, QC_WAIVER_PERMISSION } from '../../lib/grnQc';
 import { refreshAfterGrnChange } from '../../lib/grnRefresh';
 import { handleFormKeyDown } from '../../lib/keyboardNav';
+import {
+  grnExcessLines, excessLinesFromError, excessOf, excessWarning, withExcess, type ExcessConfirmation, type ExcessLine,
+} from '../../lib/excessQty';
+import { docFyOf, fyLabelOf } from '../../lib/fyLabel';
+import { ExcessConfirmDialog } from '../../components/ExcessConfirmDialog';
 import './grn.css';
 
 type Mode = 'choose' | 'PO' | 'DIRECT';
@@ -76,6 +84,8 @@ export interface PoItemRow {
   po_id: number;
   po_no: string;
   po_date: string;
+  /** The PO's financial year (migration 120), when the server sends it; else derived from po_date (lib/fyLabel). */
+  financial_year?: string | null;
   supplier_id: number;
   supplier_name: string;
   po_type_id: number | null;
@@ -86,18 +96,24 @@ export interface PoItemRow {
   item_specification: string;
   uom_id: number | null;
   uom_code: string | null;
+  /** The item's own unit (Item Master): it decides whole-number entry, not the PO line's copy. */
+  item_uom_code?: string | null;
   po_qty: string;
   received_qty: string;
   pending_grn_qty: string;
   rate: string;
+  discount_pct?: string;
   final_rate: string;
   amount: string;
+  gst_pct?: string;
   line_status: string;
   is_receivable: boolean;
   indent_no: string | null;
   po_remarks?: string | null;
   line_remarks?: string | null;
   qc_required?: boolean;
+  /** The indent's Requested By (GET /grn/po-items, p3-items). */
+  requested_by_name?: string | null;
 }
 
 interface LineDraft {
@@ -117,6 +133,8 @@ interface LineDraft {
   itemSpecification: string;
   indentNo: string | null;
   poNo: string | null;
+  /** The PO's financial year: PO numbers restart every 1 April (lib/fyLabel). */
+  poFinancialYear?: string | null;
   poTypeName: string | null;
   supplierId: number | null;
   supplierName: string | null;
@@ -126,8 +144,14 @@ interface LineDraft {
   invoiceQty: string;
   grnQty: string;
   rate: string;
+  discountPct?: string;
+  gstPct?: string;
   uomId: number | null;
   uomCode: string | null;
+  /** The item's Item Master unit: a whole-number unit takes whole quantities (lines F15). */
+  itemUnit: string;
+  /** A saved line's received quantity as loaded: the whole-number rule applies once it is changed, as on the server. */
+  savedGrnQty?: string;
   batchNo: string;
   packageCount: string;
   packingType: string;
@@ -138,7 +162,19 @@ interface LineDraft {
   location: string;
   remarks: string;
   qcRequired: boolean;
+  /** The item's Item Master setting (items.qc_required), the line's starting point (lib/grnQc lineQcView). */
+  itemQcRequired: boolean;
+  /** Why an item the Item Master marks QC Required is received without inspection (a waiver). */
+  qcOverrideReason: string;
+  /** The indent's Requested By, for a PO line (read-only). */
+  requestedByName: string | null;
+  /** A posted line: what has left its own lot (issues) and what it holds in stock (owner 5-Dec-2026 amendments). */
+  lotIssuedQty?: string;
+  lineStockQty?: string;
 }
+
+/** A line removed from this posted GRN earlier: shown, never sent back (migration 147). */
+interface VoidedLineView { id: number; itemCode: string; itemDescription: string; mlnNo: string | null; when: string | null; by: string | null; reason: string | null }
 
 /**
  * What POST /grn and PUT /grn/:id take: only what the user entered or picked, so the
@@ -147,7 +183,8 @@ interface LineDraft {
 interface GrnPayload {
   mode: 'PO' | 'DIRECT';
   supplierId?: number | null;
-  grnTypeId: number | null;
+  /** A Direct GRN's type only: a PO-based GRN's is derived on the server from its POs' Indent Type. */
+  grnTypeId?: number | null;
   grnDate: string;
   invoiceNo: string;
   invoiceDate: string | null;
@@ -159,7 +196,18 @@ interface GrnPayload {
   lrNo: string;
   lrDate: string | null;
   remarks: string;
+  /** Received By (Employee): the shared RequesterSelect; null keeps the recorded one on an edit. */
+  receivedByUserId: number | null;
+  /** Requested By: the employee who requested / indented the material. */
+  requesterUserId?: number | null;
+  requesterName?: string | null;
   post: boolean;
+  /** PUT: the version the form was filled from (lib/editForm.ts). */
+  expectedUpdatedAt?: string | null;
+  /** PUT of a POSTED GRN (an amendment, owner 5-Dec-2026): the reason, the posted lines removed, and their confirmation. */
+  amendReason?: string;
+  removeLineIds?: number[];
+  confirmAmendment?: boolean;
   lines: {
     id: number | null; poLineId: number | null; itemId: number | null;
     grnQty: string; invoiceQty: string | null; rate?: string;
@@ -168,13 +216,17 @@ interface GrnPayload {
     labelAllocations?: string[] | null;
     location: string; remarks: string;
     qcRequired?: boolean;
+    qcOverrideReason?: string | null;
   }[];
 }
 
 interface GrnSaved { id: number; grn_no: string; qc_status?: string }
 
 const newUid = () => `l-${Math.random().toString(36).slice(2)}-${Date.now()}`;
-const amountOf = (l: LineDraft) => Number(l.grnQty || 0) * Number(l.rate || 0);
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+const subtotalOf = (l: LineDraft) => round2(Number(l.grnQty || 0) * Number(l.rate || 0));
+const gstAmountOf = (l: LineDraft) => round2(Number(l.grnQty || 0) * Number(l.rate || 0) * Number(l.gstPct || 0) / 100);
+const amountOf = (l: LineDraft) => round2(subtotalOf(l) + gstAmountOf(l));
 const poLineIdOf = (r: PoItemRow) => r.po_line_id;
 const poIdOf = (r: PoItemRow) => r.po_id;
 
@@ -182,20 +234,23 @@ const poIdOf = (r: PoItemRow) => r.po_id;
 const draftFromPoRow = (r: PoItemRow): LineDraft => ({
   uid: newUid(), id: null, mlnNo: null, qtyLocked: false, poLineId: r.po_line_id, itemId: r.item_id,
   itemCode: r.item_code, itemDescription: r.item_description, itemSpecification: r.item_specification,
-  indentNo: r.indent_no, poNo: r.po_no, poTypeName: r.po_type_name,
+  indentNo: r.indent_no, poNo: r.po_no, poFinancialYear: docFyOf(r), poTypeName: r.po_type_name,
   supplierId: r.supplier_id, supplierName: r.supplier_name,
   orderQty: r.po_qty, previouslyReceivedQty: r.received_qty, pendingGrnQty: r.pending_grn_qty,
   invoiceQty: '', grnQty: r.pending_grn_qty, rate: r.final_rate,
-  uomId: r.uom_id, uomCode: r.uom_code,
+  discountPct: r.discount_pct ?? '0', gstPct: r.gst_pct ?? '0',
+  uomId: r.uom_id, uomCode: r.uom_code, itemUnit: r.item_uom_code ?? '',
   batchNo: '', packageCount: '', packingType: '', expiryDate: '', labelCount: '', labelQty: '',
   labelAllocations: undefined,
   location: '', remarks: r.line_remarks ?? '',
-  qcRequired: Boolean(r.qc_required),
+  // The Item Master's QC Required, per line: several items with different settings in one GRN.
+  qcRequired: Boolean(r.qc_required), itemQcRequired: Boolean(r.qc_required), qcOverrideReason: '',
+  requestedByName: r.requested_by_name ?? null,
 });
 
 /** Whether any of the optional per-line details has been filled in. */
 const hasDetails = (l: LineDraft) =>
-  Boolean(l.batchNo || l.packageCount || l.packingType || l.expiryDate || l.labelCount || l.labelQty || l.labelAllocations?.length || l.location || l.remarks || l.qcRequired);
+  Boolean(l.batchNo || l.packageCount || l.packingType || l.expiryDate || l.labelCount || l.labelQty || l.labelAllocations?.length || l.location || l.remarks || l.qcRequired || l.qcOverrideReason);
 
 /**
  * One form per GRN: editing another GRN starts afresh, its own submission key included
@@ -211,7 +266,8 @@ function GrnFormView() {
   const isEdit = Boolean(id);
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const { can } = useAuth();
+  const { can, user } = useAuth();
+  const canWaiveQc = can(QC_WAIVER_PERMISSION);
   const toast = useToast();
   const qc = useQueryClient();
 
@@ -243,6 +299,13 @@ function GrnFormView() {
   const [lrDate, setLrDate] = useState('');
   const [remarks, setRemarks] = useState('');
   const remarksManualRef = useRef(false);
+  // Received By (Employee): whoever saves a new GRN unless another employee is chosen; an
+  // edit shows the recorded one (and keeps it: the server keeps it when none is sent).
+  const [receivedByUserId, setReceivedByUserId] = useState<number | null>(isEdit ? null : user?.id ?? null);
+  const [receivedByName, setReceivedByName] = useState<string | null>(isEdit ? null : user?.employeeName ?? null);
+  // Requested By: original requester or indenter for this material
+  const [requesterUserId, setRequesterUserId] = useState<number | null>(null);
+  const [requesterName, setRequesterName] = useState<string | null>(null);
   const [directSupplierId, setDirectSupplierId] = useState<number | null>(null);
   const [directSupplier, setDirectSupplier] = useState<SupplierOption | null>(null);
   // Only meaningful while isEdit — a POSTED GRN stays genuinely editable
@@ -250,11 +313,23 @@ function GrnFormView() {
   // transition, so the header actions and supplier field adapt accordingly.
   const [existingStatus, setExistingStatus] = useState<string | null>(null);
   const isPostedEdit = isEdit && existingStatus === 'POSTED';
+  // Owner 5-Dec-2026: every save of a posted GRN is an amendment with a reason. With grn.adjust a posted
+  // line of an ERP-made GRN can be removed (its stock is reversed) and a requisitioned item's quantity corrected.
+  const [amendReason, setAmendReason] = useState('');
+  const [removedLines, setRemovedLines] = useState<(LineDraft & { at: number })[]>([]);
+  const [removalConfirmed, setRemovalConfirmed] = useState(false);
+  const [voidedLines, setVoidedLines] = useState<VoidedLineView[]>([]);
+  const [isErpGrn, setIsErpGrn] = useState(false);
+  const mayAdjustPosted = isPostedEdit && can('grn.adjust');
+  const mayRemovePosted = mayAdjustPosted && isErpGrn;
 
   const [lines, setLines] = useState<LineDraft[]>([]);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [review, setReview] = useState<{ post: boolean } | null>(null);
+  // Owner rule 3-Dec-2026: a receipt over the PO's outstanding quantity is saved only after the user
+  // confirms it with a reason (lib/excessQty.ts). `send` resends the save with the confirmation.
+  const [excessAsk, setExcessAsk] = useState<{ lines: ExcessLine[]; send: (c: ExcessConfirmation) => void } | null>(null);
   // What the last Select All left out and why, under the list until the selection changes.
   const [pickNote, setPickNote] = useState<{ tone: 'info' | 'warning'; text: string } | null>(null);
   // A save whose answer never came: said inside the check, beside the button to press
@@ -362,11 +437,9 @@ function GrnFormView() {
     allPosExpanded ? new Set() : new Set(poSummaryGroups.map((g) => g.poId)),
   );
 
-  // PO Type options: the sheet's "PO Type" column (falls back to the Indent
-  // Type list this filter used before, until that column has been synced).
-  const poTypeList = useLookupOptions('PO_TYPE');
-  const indentTypeList = useLookupOptions('INDENT_TYPE');
-  const poTypeOptions = poTypeList.options.length > 0 ? poTypeList : indentTypeList;
+  // The PO-items "Indent type" filter: a PO's type is its indents' Indent Type (Item Master column L,
+  // plus the older types documents carry); the server also matches an older PO's legacy PO type.
+  const poTypeOptions = useItemMasterIndentTypes(true, mode === 'PO');
   const grnTypeOptions = useLookupOptions('GRN_TYPE');
   const packingTypeOptions = useLookupOptions('PACKING_TYPE');
   const locationOptions = useLookupOptions('LOCATION');
@@ -383,12 +456,15 @@ function GrnFormView() {
     [locationOptions.raw],
   );
 
-  // Auto-inherit GRN type from selected PO lines when not manually overridden
+  // A PO-based GRN's type is derived on the server from its POs and locked (owner, 2026-12-01
+  // evening): directive 2-Dec-2026, the series of the PO NUMBER (Z/RM/00318 -> RAW MATERIAL GRN),
+  // else the PO's type. The same match here only previews it before the first save.
   useEffect(() => {
     if (isEdit || mode !== 'PO' || grnTypeManualRef.current || grnTypeOptions.options.length === 0) return;
-    const firstPoTypeName = lines.find((l) => l.poTypeName)?.poTypeName;
-    if (firstPoTypeName) {
-      const token = categoryTokenFromText(firstPoTypeName);
+    const firstPoNo = lines.find((l) => seriesOfDocumentNo(l.poNo))?.poNo;
+    const firstPoTypeName = lines.find((l) => tryCategoryTokenFromText(l.poTypeName))?.poTypeName;
+    if (firstPoNo || firstPoTypeName) {
+      const token = seriesOfDocumentNo(firstPoNo) ?? tryCategoryTokenFromText(firstPoTypeName);
       if (token) {
         const match = matchLookupByToken(token, grnTypeOptions.options);
         if (match != null && grnTypeId !== match) {
@@ -404,18 +480,33 @@ function GrnFormView() {
     queryKey: ['grn-doc', id],
     queryFn: () => api.get<Record<string, unknown>>(`/grn/${id}`),
     enabled: isEdit,
+    // A copy fetched now, never a cached one (lines F5/F6).
+    refetchOnMount: 'always',
   });
 
-  useEffect(() => {
-    if (!existing.data) return;
-    const d = existing.data as {
+  // Filled once from that fresh copy: a refetch used to fill the form again and wipe what the user
+  // had typed; a change by someone else is now announced instead (lib/editForm.ts).
+  const edit = useEditLoad(existing, id, (data) => {
+    const d = data as {
       mode: Mode; status: string; grn_date: string; grn_type_id: number | null; invoice_no: string; invoice_date: string | null;
       challan_no: string; challan_date: string | null; transporter_name: string; vehicle_no: string;
       driver_name: string; lr_no: string; lr_date: string | null; remarks: string; supplier_id: number;
       supplier_name?: string; supplier_code?: string; supplier_city?: string; supplier_state?: string; supplier_gst?: string;
+      received_by_user_id?: number | null; received_by_name?: string | null;
+      requester_user_id?: number | null; requester_name?: string | null;
+      created_by?: number | null;
       lines: Array<Record<string, unknown>>;
     };
     setExistingStatus(d.status);
+    setIsErpGrn(d.created_by != null);
+    setRemovedLines([]);
+    setRemovalConfirmed(false);
+    // Lines removed earlier stay on the GRN with quantity 0: listed apart, never sent back.
+    setVoidedLines((d.lines ?? []).filter((l) => l.voided_at != null).map((l) => ({
+      id: Number(l.id), itemCode: String(l.item_code ?? ''), itemDescription: String(l.item_description ?? ''),
+      mlnNo: (l.mln_no as string | null) ?? null, when: (l.voided_at as string | null) ?? null,
+      by: (l.voided_by_name as string | null) ?? null, reason: (l.void_reason as string | null) ?? null,
+    })));
     setMode(d.mode);
     setStep('build');
     setGrnDate(String(d.grn_date).slice(0, 10));
@@ -432,6 +523,10 @@ function GrnFormView() {
     setTransportOpen(Boolean(d.transporter_name || d.vehicle_no || d.driver_name || d.lr_no || d.lr_date));
     setRemarks(d.remarks ?? '');
     remarksManualRef.current = true;
+    setReceivedByUserId(d.received_by_user_id == null ? null : Number(d.received_by_user_id));
+    setReceivedByName(d.received_by_name ?? null);
+    setRequesterUserId(d.requester_user_id == null ? null : Number(d.requester_user_id));
+    setRequesterName(d.requester_name ?? null);
     setDirectSupplierId(d.supplier_id);
     setDirectSupplier({
       id: d.supplier_id, supplier_code: d.supplier_code ?? '', supplier_name: d.supplier_name ?? '',
@@ -441,7 +536,7 @@ function GrnFormView() {
     // Is this GRN's own quantity already included in the PO line's posted
     // received/pending figures? Only once it is POSTED.
     const ownQtyCounted = d.status === 'POSTED';
-    const loaded = (d.lines ?? []).map((l): LineDraft => {
+    const loaded = (d.lines ?? []).filter((l) => l.voided_at == null).map((l): LineDraft => {
       let allocs: unknown = l.label_allocations;
       if (typeof allocs === 'string') {
         try { allocs = JSON.parse(allocs); } catch { allocs = null; }
@@ -457,6 +552,7 @@ function GrnFormView() {
         itemCode: String(l.item_code), itemDescription: String(l.item_description),
         itemSpecification: String(l.item_specification ?? ''),
         indentNo: (l.indent_no as string | null) ?? null, poNo: (l.po_no as string | null) ?? null,
+        poFinancialYear: (l.po_financial_year as string | null | undefined) ?? (l.po_date ? fyLabelOf(l.po_date as string) : null),
         poTypeName: null, supplierId: d.supplier_id, supplierName: d.supplier_name ?? null,
         orderQty: l.po_qty == null ? null : String(l.po_qty),
         previouslyReceivedQty: l.received_qty == null
@@ -467,20 +563,34 @@ function GrnFormView() {
           : String(ownQtyCounted ? Number(l.pending_grn_qty) + Number(l.grn_qty as string) : Number(l.pending_grn_qty)),
         invoiceQty: l.invoice_qty == null ? '' : String(l.invoice_qty),
         grnQty: String(l.grn_qty), rate: String(l.rate),
+        discountPct: l.discount_pct == null ? '0' : String(l.discount_pct),
+        gstPct: l.gst_pct == null ? '0' : String(l.gst_pct),
         uomId: l.uom_id as number | null, uomCode: (l.uom_code as string | null) ?? null,
+        itemUnit: String(l.item_uom_code ?? ''),
+        savedGrnQty: String(l.grn_qty),
         batchNo: String(l.batch_no ?? ''), packageCount: l.package_count == null ? '' : String(l.package_count),
         packingType: String(l.packing_type ?? ''), expiryDate: l.expiry_date ? String(l.expiry_date).slice(0, 10) : '',
         labelCount: l.label_count == null ? '' : String(l.label_count),
         labelQty: l.label_qty == null ? '' : String(l.label_qty),
         labelAllocations: labelAllocs,
         location: String(l.receipt_location ?? ''), remarks: String(l.remarks ?? ''),
-        qcRequired: Boolean(l.qc_required),
+        // A posted line shows what it was received under; a draft line takes the item's
+        // CURRENT Item Master setting unless a waiver was given (lib/grnQc qcOnLoad).
+        qcRequired: qcOnLoad({
+          saved: Boolean(l.qc_required), itemQcRequired: Boolean(l.item_qc_required),
+          savedReason: (l.qc_override_reason as string | null) ?? null, posted: ownQtyCounted,
+        }),
+        itemQcRequired: Boolean(l.item_qc_required),
+        qcOverrideReason: String(l.qc_override_reason ?? ''),
+        requestedByName: (l.requested_by_name as string | null) ?? null,
+        lotIssuedQty: l.lot_issued_qty == null ? '0' : String(l.lot_issued_qty),
+        lineStockQty: l.line_stock_qty == null ? '0' : String(l.line_stock_qty),
       };
     });
     setLines(loaded);
     // Anything already filled in must be visible, not hidden behind "More details".
     setOpenDetails(new Set(loaded.filter(hasDetails).map((l) => l.uid)));
-  }, [existing.data]);
+  });
 
   /* Arriving from a purchase order, or from the Pending Receipt list: tick those
      items and go straight to the receipt details. */
@@ -524,12 +634,14 @@ function GrnFormView() {
   const distinctPoNos = useMemo(() => [...new Set(lines.map((l) => l.poNo).filter(Boolean))] as string[], [lines]);
   const distinctPoTypeNames = useMemo(() => [...new Set(lines.map((l) => l.poTypeName).filter(Boolean))] as string[], [lines]);
 
-  const overEntry = lines.filter(
-    (l) => l.pendingGrnQty != null && Number(l.grnQty || 0) > Number(l.pendingGrnQty) + 0.0001,
-  );
+  /** Owner rule 3-Dec-2026: PO lines this GRN takes more of than they have outstanding (its lines together). */
+  const localExcess = (): ExcessLine[] => (mode === 'PO' ? grnExcessLines(lines.map((l) => ({
+    poLineId: l.poLineId, itemCode: l.itemCode, poNo: l.poNo, financialYear: l.poFinancialYear ?? null,
+    grnQty: l.grnQty, orderQty: l.orderQty, pendingGrnQty: l.pendingGrnQty,
+  }))) : []);
 
   const totals = useMemo(() => ({
-    qty: lines.reduce((s, l) => s + Number(l.grnQty || 0), 0),
+    qty: sumQty(lines.map((l) => l.grnQty)),
     invoiceQty: lines.reduce((s, l) => s + Number(l.invoiceQty || 0), 0),
     amount: lines.reduce((s, l) => s + amountOf(l), 0),
     pending: lines.reduce((s, l) => s + (l.pendingGrnQty != null ? Math.max(Number(l.pendingGrnQty) - Number(l.grnQty || 0), 0) : 0), 0),
@@ -626,11 +738,12 @@ function GrnFormView() {
         indentNo: null, poNo: null, poTypeName: null, supplierId: null, supplierName: null,
         orderQty: null, previouslyReceivedQty: null, pendingGrnQty: null,
         invoiceQty: '', grnQty: '', rate: p.standardRate ?? '0',
-        uomId: p.uomId, uomCode: p.uomCode,
+        uomId: p.uomId, uomCode: p.uomCode, itemUnit: p.uomCode ?? '',
         batchNo: '', packageCount: '', packingType: '', expiryDate: '', labelCount: '', labelQty: '',
         labelAllocations: undefined,
         location: '', remarks: '',
-        qcRequired: Boolean(p.qcRequired),
+        qcRequired: Boolean(p.qcRequired), itemQcRequired: Boolean(p.qcRequired), qcOverrideReason: '',
+        requestedByName: null,
       }]);
     } catch (err) {
       toast.fromError(err, 'Could not load item details');
@@ -640,10 +753,33 @@ function GrnFormView() {
   function updateLine(uid: string, patch: Partial<LineDraft>) {
     setLines((ls) => ls.map((l) => (l.uid === uid ? { ...l, ...patch } : l)));
   }
+  /** The line's QC state under the Item Master rule (lib/grnQc). */
+  const qcViewOf = (l: LineDraft) => lineQcView({
+    itemQcRequired: l.itemQcRequired, qcRequired: l.qcRequired, posted: isPostedEdit && l.id != null, canWaive: canWaiveQc,
+  });
+  /** Ticking or unticking QC Required; a waiver opens the line's details for its reason. */
+  function setLineQc(l: LineDraft, checked: boolean) {
+    updateLine(l.uid, { qcRequired: checked, ...(checked ? { qcOverrideReason: '' } : {}) });
+    if (!checked && l.itemQcRequired) setOpenDetails((s) => new Set(s).add(l.uid));
+  }
   function removeLine(uid: string) {
     const target = lines.find((l) => l.uid === uid);
     if (target?.id != null) {
-      toast.error('Cannot remove', 'This line has already been posted and assigned a lot number — correct its quantity instead, or cancel the GRN.');
+      if (!mayRemovePosted) {
+        toast.error('Cannot remove', mayAdjustPosted
+          ? 'This GRN was imported from the Store GRN sheet, which remains the record of its lines: correct the sheet. Quantities can still be corrected here.'
+          : 'This line has already been posted and assigned a lot number — correct its quantity instead, or cancel the GRN.');
+        return;
+      }
+      if (Number(target.lotIssuedQty ?? 0) > 0) {
+        toast.error('Cannot remove', `${qty(target.lotIssuedQty)} of lot ${target.mlnNo ?? ''} has already been issued (requisition, direct issue or job work). Reverse those issues first.`);
+        return;
+      }
+      // Marked for removal (owner 5-Dec-2026): taken off the form, listed below with Undo; the save reverses its stock.
+      const at = lines.findIndex((l) => l.uid === uid);
+      setRemovedLines((rs) => [...rs, { ...target, at }]);
+      setLines((ls) => ls.filter((l) => l.uid !== uid));
+      setRemovalConfirmed(false);
       return;
     }
     setLines((ls) => ls.filter((l) => l.uid !== uid));
@@ -651,6 +787,15 @@ function GrnFormView() {
     if (target?.poLineId != null) {
       setPicked((prev) => { const next = new Map(prev); next.delete(target.poLineId!); return next; });
     }
+  }
+  /** Puts a line marked for removal back where it was. */
+  function undoRemove(uid: string) {
+    const r = removedLines.find((l) => l.uid === uid);
+    if (!r) return;
+    const { at, ...line } = r;
+    setRemovedLines((rs) => rs.filter((l) => l.uid !== uid));
+    setLines((ls) => { const next = [...ls]; next.splice(Math.min(at, next.length), 0, line); return next; });
+    setRemovalConfirmed(false);
   }
   const toggleDetails = (uid: string) => setOpenDetails((s) => {
     const next = new Set(s);
@@ -676,19 +821,28 @@ function GrnFormView() {
   const buildPayload = (post: boolean): GrnPayload => ({
     mode: mode === 'DIRECT' ? 'DIRECT' : 'PO', // the form saves only once a mode is chosen
     supplierId: mode === 'DIRECT' ? directSupplierId : undefined,
-    grnTypeId, grnDate, invoiceNo, invoiceDate: invoiceDate || null,
+    grnTypeId: mode === 'DIRECT' ? grnTypeId : undefined, grnDate, invoiceNo, invoiceDate: invoiceDate || null,
     challanNo, challanDate: challanDate || null,
     transporterName, vehicleNo, driverName, lrNo, lrDate: lrDate || null,
-    remarks, post,
+    remarks, receivedByUserId, requesterUserId, requesterName, post,
+    // The version this form was filled from: a save over someone else's is refused (409).
+    ...(isEdit ? { expectedUpdatedAt: edit.version } : {}),
+    // A posted GRN's save is an amendment: its reason, and the posted lines removed (confirmed in the check).
+    ...(isPostedEdit ? {
+      amendReason: amendReason.trim(),
+      removeLineIds: removedLines.map((l) => l.id).filter((v): v is number => v != null),
+      ...(removedLines.length > 0 ? { confirmAmendment: removalConfirmed } : {}),
+    } : {}),
     lines: lines.map((l) => ({
       id: l.id, poLineId: l.poLineId, itemId: l.itemId,
-      grnQty: l.grnQty, invoiceQty: l.invoiceQty || null,
+      grnQty: l.grnQty.trim(), invoiceQty: l.invoiceQty.trim() || null,
       rate: mode === 'DIRECT' ? l.rate : undefined,
       batchNo: l.batchNo, packageCount: l.packageCount || null, packingType: l.packingType,
       expiryDate: l.expiryDate || null, labelCount: l.labelCount || null, labelQty: l.labelQty || null,
       labelAllocations: l.labelAllocations && l.labelAllocations.length > 0 ? l.labelAllocations : null,
       location: l.location, remarks: l.remarks,
       qcRequired: l.qcRequired,
+      qcOverrideReason: qcViewOf(l).waiver ? l.qcOverrideReason.trim() : null,
     })),
   });
 
@@ -714,7 +868,14 @@ function GrnFormView() {
       // The GRN screen opens with its number, its status and what can be done next.
       navigate(`/grn/${res.id}`, { state: { justSaved: outcome.justSaved } });
     },
-    onError: (err) => {
+    onError: (err, payload) => {
+      // Owner rule 3-Dec-2026: the server found lines over what their PO has outstanding. Nothing
+      // was saved; the same GRN goes again once the user confirms the excess with a reason.
+      const excess = excessLinesFromError(err);
+      if (excess) {
+        setExcessAsk({ lines: excess, send: (c) => save.submit(withExcess(payload, c) as GrnPayload) });
+        return;
+      }
       // No answer, or the server cannot tell yet: the check stays open with the same
       // details, so pressing its button again sends the same key and cannot save twice.
       if (isOutcomeUnknown(err)) {
@@ -722,6 +883,7 @@ function GrnFormView() {
         return;
       }
       closeReview();
+      if (isStaleEdit(err)) edit.markChanged();
       if (err instanceof ApiError) setErrors(err.fieldErrors);
       toast.fromError(err);
     },
@@ -732,13 +894,37 @@ function GrnFormView() {
     const issues: Record<string, string> = {};
     if (lines.length === 0) issues.lines = mode === 'PO' ? 'Tick at least one item that has arrived.' : 'Add at least one item.';
     if (mode === 'DIRECT' && !directSupplierId) issues.supplierId = 'Choose the supplier.';
-    const noQty = lines.find((l) => !l.grnQty || Number(l.grnQty) <= 0);
-    if (noQty) issues.lines = `Enter the received quantity for ${noQty.itemCode}. If it did not arrive, remove it from this GRN.`;
-    if (overEntry.length > 0) {
-      const o = overEntry[0]!;
-      issues.lines = `${o.itemCode}: only ${qty(o.pendingGrnQty!)} is pending on PO ${o.poNo ?? ''}. Enter ${qty(o.pendingGrnQty!)} or less.`;
+    // The one quantity rule (lib/quantity.ts): digits, at most 4 decimals, more than zero, whole
+    // numbers for an item counted in whole units — what the server refuses, named before saving.
+    const qtyCheck = checkLineQuantities(lines.map((l) => ({
+      key: l.uid, itemId: l.itemId ?? 0, itemCode: l.itemCode, qty: l.grnQty,
+      wholeUnits: isIntegerUom(l.itemUnit) && !(l.savedGrnQty != null && compareQty(l.grnQty, l.savedGrnQty) === 0),
+      unitLabel: toShortUom(l.itemUnit),
+    })));
+    if (qtyCheck.message) issues.lines = `${qtyCheck.message} If an item did not arrive, remove it from this GRN.`;
+    const badBill = lines.find((l) => l.invoiceQty.trim() !== '' && !QTY_PATTERN.test(l.invoiceQty.trim()));
+    if (badBill) issues.lines = `Bill quantity of ${badBill.itemCode}: use digits only, at most 4 decimals (or leave it blank).`;
+    // Custom label quantities must add up to the received quantity exactly (the server checks it).
+    const badLabels = lines.find((l) => l.labelAllocations?.length && compareQty(sumQty(l.labelAllocations), l.grnQty) !== 0);
+    if (badLabels) {
+      issues.lines = `${badLabels.itemCode}: the label quantities add up to ${qty(sumQty(badLabels.labelAllocations!))}, `
+        + `not the ${qty(badLabels.grnQty)} received. Allocate the labels again.`;
     }
+    // More than is pending is no longer refused (owner rule 3-Dec-2026): the line shows an amber
+    // warning and saving asks for the confirmation and its reason (localExcess).
     if (supplierMismatch) issues.supplier = 'These items are from more than one supplier. One GRN is for one supplier — remove the other supplier’s items, or make a separate GRN for them.';
+    // QC Required from the Item Master: a waiver needs the right and a reason (the server checks it too).
+    lines.forEach((l, i) => {
+      const problem = lineQcProblem({
+        itemQcRequired: l.itemQcRequired, qcRequired: l.qcRequired, posted: isPostedEdit && l.id != null,
+        canWaive: canWaiveQc, reason: l.qcOverrideReason, itemCode: l.itemCode,
+      });
+      if (problem) {
+        issues[`lines.${i}.qcRequired`] = problem;
+        issues.lines ??= problem;
+        setOpenDetails((s) => new Set(s).add(l.uid));
+      }
+    });
     setErrors(issues);
     if (Object.keys(issues).length > 0) {
       toast.error('Please complete the GRN', Object.values(issues)[0]);
@@ -748,18 +934,25 @@ function GrnFormView() {
     setReview({ post });
   }
 
-  if (isEdit && existing.isLoading) return <LoadingBlock label="Loading GRN…" />;
+  if (isEdit && existing.error && !edit.filled) return <ErrorState error={existing.error} onRetry={() => void existing.refetch()} />;
+  if (isEdit && !edit.filled) return <LoadingBlock label="Loading GRN…" />;
 
   // A GRN being edited may carry a type that is no longer offered. It must
   // still show, and survive the save.
   const existingTypeName = (existing.data as { grn_type_name?: string | null } | undefined)?.grn_type_name ?? null;
-  const grnTypeChoices = grnTypeId != null && existingTypeName && !grnTypeOptions.options.some((o) => o.value === grnTypeId)
+  const grnTypeChoicesAll = grnTypeId != null && existingTypeName && !grnTypeOptions.options.some((o) => o.value === grnTypeId)
     ? [{ value: grnTypeId, label: existingTypeName }, ...grnTypeOptions.options]
     : grnTypeOptions.options;
+  // p7: a GRN's number never changes, so an edited Direct GRN offers only GRN Types of its number's
+  // series (the server refuses others: GRN_TYPE_SERIES_CHANGE).
+  const grnNumberSeries = isEdit ? seriesOfDocumentNo((existing.data as { grn_no?: string } | undefined)?.grn_no) : null;
+  const grnTypeChoices = grnNumberSeries
+    ? grnTypeChoicesAll.filter((o) => o.value === grnTypeId || [null, grnNumberSeries].includes(tryCategoryTokenFromText(o.label)))
+    : grnTypeChoicesAll;
 
   const showForm = isEdit || mode === 'DIRECT' || (mode === 'PO' && step === 'build');
   const lessThanPending = lines.filter(
-    (l) => l.pendingGrnQty != null && Number(l.grnQty || 0) > 0 && Number(l.grnQty) < Number(l.pendingGrnQty) - 0.0001,
+    (l) => l.pendingGrnQty != null && compareQty(l.grnQty, 0) > 0 && compareQty(l.grnQty, l.pendingGrnQty) < 0,
   );
 
   /* ── The PO item list — step 1 when creating, a dialog when adding to an edit ── */
@@ -806,10 +999,10 @@ function GrnFormView() {
               onChange={(sid, s) => { setPSupplierId(sid); setPSupplierName(s?.supplier_name ?? ''); }}
             />
           </Field>
-          <Field label="PO type">
+          <Field label="Indent type">
             <SearchSelect
               value={pPoTypeId} onChange={(v) => setPPoTypeId(v === null ? null : Number(v))}
-              options={poTypeOptions.options} placeholder="Any type" emptyText="No PO types"
+              options={poTypeOptions.options} placeholder="Any type" emptyText="No Indent Types"
             />
           </Field>
           <Field label="PO date from"><Input type="date" value={pDateFrom} onChange={(e) => setPDateFrom(e.target.value)} /></Field>
@@ -876,6 +1069,8 @@ function GrnFormView() {
                     </td>
                     <td colSpan={2}>
                       <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{head.po_no}</span>
+                      {/* PO numbers restart every 1 April: the year tells two Z/RM/00275 apart (picked by PO id). */}
+                      {docFyOf(head) && <Badge tone="info" plain>FY {docFyOf(head)}</Badge>}
                       <span style={{ fontWeight: 400, color: 'var(--text-muted)', marginLeft: 10 }}>
                         {formatDate(head.po_date)} · {head.supplier_name}
                         {head.po_type_name ? ` · ${head.po_type_name}` : ''}
@@ -955,7 +1150,7 @@ function GrnFormView() {
               <Button variant="primary" size="sm" icon={<Save size={13} />}
                       disabled={save.isPending}
                       onClick={() => attemptSave(true)}>
-                Save changes
+                Save amendment
               </Button>
             ) : (
               <>
@@ -976,6 +1171,8 @@ function GrnFormView() {
           </>
         }
       />
+
+      {edit.changedElsewhere && <EditConflictNotice what="This GRN" onReload={edit.reload} />}
 
       {/* ── One entry point, two clearly explained ways ───────────────────────── */}
       {!isEdit && mode === 'choose' && (
@@ -1062,7 +1259,7 @@ function GrnFormView() {
                     ) : undefined}
                   />
                 ) : (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 'var(--sp-3)', padding: 'var(--sp-3) var(--sp-4)' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(300px, 100%), 1fr))', gap: 'var(--sp-3)', padding: 'var(--sp-3) var(--sp-4)' }}>
                     {(eligibleSuppliers.data ?? []).map((s) => (
                       <div
                         key={s.supplier_id}
@@ -1298,8 +1495,10 @@ function GrnFormView() {
                             <div style={{ flex: 1, minWidth: 0 }}>
                               <div style={{ display: 'flex', alignItems: 'baseline', gap: 8, flexWrap: 'wrap' }}>
                                 <span className="cell-code" style={{ fontSize: 'var(--text-md)' }}>{g.poNo}</span>
+                                {/* PO numbers restart every 1 April: the year tells two Z/RM/00275 apart (picked by PO id). */}
+                                {docFyOf(g.rows[0]!) && <Badge tone="info" plain>FY {docFyOf(g.rows[0]!)}</Badge>}
                                 <span style={{ fontWeight: 400, color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
-                                  {formatDate(g.poDate)}
+                                  {formatDate(g.poDate)} · {g.supplierName}
                                   {g.poTypeName ? ` · ${g.poTypeName}` : ''}
                                 </span>
                               </div>
@@ -1314,7 +1513,8 @@ function GrnFormView() {
                           {/* Expanded item rows with checkboxes */}
                           {isOpen && (
                             <div style={{ padding: '0 var(--sp-4) var(--sp-3)', paddingLeft: 'calc(var(--sp-4) + 52px)' }}>
-                              <table className="table table-compact" style={{ width: '100%' }}>
+                              <div className="table-wrap" style={{ maxHeight: '55vh' }}>
+                                <table className="table table-compact" style={{ width: '100%' }}>
                                 <thead>
                                   <tr>
                                     <th style={{ width: 36 }} />
@@ -1358,6 +1558,7 @@ function GrnFormView() {
                                   })}
                                 </tbody>
                               </table>
+                              </div>
                             </div>
                           )}
                         </div>
@@ -1428,22 +1629,31 @@ function GrnFormView() {
                      onChange={(e) => setGrnDate(e.target.value)}
                      title="Goods cannot be received in the future — backdating for late paperwork is fine" />
             </Field>
-            <Field label="GRN type">
-              <SearchSelect
-                value={grnTypeId} onChange={(v) => {
-                  grnTypeManualRef.current = true;
-                  setGrnTypeId(v === null ? null : Number(v));
-                }}
-                options={grnTypeChoices} placeholder="Select GRN type…" emptyText="No GRN types found. Ask your administrator to set up the GRN types."
-              />
-            </Field>
+            {mode === 'PO' ? (
+              <Field label="GRN type" hint="Inherited from the purchase orders' Indent Type series, set when saved">
+                <Input
+                  value={text((isEdit ? existingTypeName : grnTypeChoices.find((o) => o.value === grnTypeId)?.label) ?? null)}
+                  disabled
+                />
+              </Field>
+            ) : (
+              <Field label="GRN type">
+                <SearchSelect
+                  value={grnTypeId} onChange={(v) => {
+                    grnTypeManualRef.current = true;
+                    setGrnTypeId(v === null ? null : Number(v));
+                  }}
+                  options={grnTypeChoices} placeholder="Select GRN type…" emptyText="No GRN types found. Ask your administrator to set up the GRN types."
+                />
+              </Field>
+            )}
 
             {mode === 'PO' ? (
               <>
                 <Field label="PO No.">
                   <Input value={distinctPoNos.length === 0 ? '—' : distinctPoNos.join(', ')} disabled title={distinctPoNos.join(', ')} />
                 </Field>
-                <Field label="PO type">
+                <Field label="Indent type">
                   <Input value={distinctPoTypeNames.length === 0 ? '—' : distinctPoTypeNames.join(', ')} disabled />
                 </Field>
                 <Field label="Supplier">
@@ -1455,7 +1665,7 @@ function GrnFormView() {
                      hint={isPostedEdit ? 'Already posted for this supplier — it cannot be changed on edit.' : undefined}>
                 <SupplierSelect
                   value={directSupplierId} selectedName={directSupplier?.supplier_name}
-                  invalid={Boolean(errors.supplierId)} disabled={isPostedEdit}
+                  invalid={Boolean(errors.supplierId)} disabled={isPostedEdit} verifiedOnly
                   onChange={(sid, s) => { setDirectSupplierId(sid); setDirectSupplier(s); }}
                 />
               </Field>
@@ -1472,6 +1682,20 @@ function GrnFormView() {
             </Field>
             <Field label="Challan date">
               <Input type="date" value={challanDate} max={today()} onChange={(e) => setChallanDate(e.target.value)} />
+            </Field>
+            <Field label="Received By (Employee)" error={errors.receivedByUserId}
+                   hint={isEdit && receivedByUserId == null ? 'Not recorded on this GRN. Saving keeps it so unless you choose an employee.' : undefined}>
+              <RequesterSelect
+                value={receivedByUserId} selectedName={receivedByName}
+                invalid={Boolean(errors.receivedByUserId)}
+                onChange={(uid, u) => { setReceivedByUserId(uid); setReceivedByName(u?.employeeName ?? null); }}
+              />
+            </Field>
+            <Field label="Requested By" hint="Original requester or indenter for this material">
+              <RequesterSelect
+                value={requesterUserId} selectedName={requesterName}
+                onChange={(uid, u) => { setRequesterUserId(uid); setRequesterName(u?.employeeName ?? null); }}
+              />
             </Field>
           </div>
 
@@ -1518,7 +1742,8 @@ function GrnFormView() {
             : 'Add items below'}
           actions={
             mode === 'PO' ? (
-              isEdit && !isPostedEdit ? (
+              // A posted GRN takes new lines too (received at once on save, owner 5-Dec-2026 amendments).
+              isEdit ? (
                 <Button variant="secondary" size="sm" icon={<ListPlus size={14} />} onClick={() => { clearPicks(); setPickerOpen(true); }}>
                   Add PO items
                 </Button>
@@ -1551,7 +1776,7 @@ function GrnFormView() {
                 : undefined}
             />
           ) : (
-            <div className="table-wrap" style={{ overflowX: 'auto' }}>
+            <div className="table-wrap" style={{ maxHeight: '68vh' }}>
               <table className="table table-compact grn-lines">
                 <thead>
                   <tr>
@@ -1571,7 +1796,7 @@ function GrnFormView() {
                 </thead>
                 <tbody>
                   {lines.map((l, idx) => {
-                    const over = l.pendingGrnQty != null && Number(l.grnQty || 0) > Number(l.pendingGrnQty) + 0.0001;
+                    const over = l.pendingGrnQty != null && compareQty(l.grnQty, l.pendingGrnQty) > 0;
                     const open = openDetails.has(l.uid);
                     const colCount = mode === 'PO' ? 12 : 11;
                     return [
@@ -1580,6 +1805,7 @@ function GrnFormView() {
                         {mode === 'PO' && (
                           <td className="grn-cell-wide" data-label="PO No">
                             <div className="cell-code">{text(l.poNo)}</div>
+                            {l.poFinancialYear && <div className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }}>FY {l.poFinancialYear}</div>}
                             {l.indentNo && <div className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }}>Indent {l.indentNo}</div>}
                           </td>
                         )}
@@ -1611,30 +1837,37 @@ function GrnFormView() {
                           {l.pendingGrnQty != null ? `${qty(l.pendingGrnQty)} ${text(l.uomCode)}` : '—'}
                         </td>
                         <td data-label="Bill Qty">
-                          <Input numeric type="number" step="0.0001" min="0" className="input-sm" value={l.invoiceQty}
-                                 placeholder="0" aria-label={`Bill quantity for ${l.itemCode}`}
-                                 onChange={(e) => updateLine(l.uid, { invoiceQty: e.target.value })} />
+                          <QtyInput className="input-sm" value={l.invoiceQty}
+                                    placeholder="0" aria-label={`Bill quantity for ${l.itemCode}`}
+                                    onChange={(e) => updateLine(l.uid, { invoiceQty: e.target.value })} />
                         </td>
                         <td data-label={`Received Qty *${l.uomCode ? ` (${l.uomCode})` : ''}`}>
-                          <Input
-                            numeric type="number" step="0.0001" min="0"
-                            max={l.pendingGrnQty ?? undefined}
-                            className="input-sm" value={l.grnQty} placeholder="0" invalid={over}
-                            disabled={l.qtyLocked}
+                          <QtyInput
+                            className="input-sm" value={l.grnQty} placeholder="0"
+                            invalid={Boolean(errors[`lines.${idx}.grnQty`])}
+                            integerOnly={isIntegerUom(l.itemUnit)}
+                            disabled={l.qtyLocked && !mayAdjustPosted}
                             aria-label={`Received quantity for ${l.itemCode}`}
-                            title={l.qtyLocked
+                            title={l.qtyLocked && mayAdjustPosted
+                              ? `Issued against a Requisition: you may correct it (amendment), but not below ${qty(l.lotIssuedQty ?? '0')} already issued from its lot`
+                              : l.qtyLocked
                               ? 'Already issued against a Requisition — the received quantity can no longer be corrected'
-                              : l.pendingGrnQty != null ? `Maximum ${qty(l.pendingGrnQty)}` : undefined}
-                            onChange={(e) => updateLine(l.uid, { grnQty: e.target.value })}
+                              : l.pendingGrnQty != null ? `${qty(l.pendingGrnQty)} pending; more asks you to confirm the excess` : undefined}
+                            // Custom label quantities were split from the old quantity: they no longer add up,
+                            // and the server refused the save. They go back to an equal split (lines F13).
+                            onChange={(e) => updateLine(l.uid, {
+                              grnQty: e.target.value,
+                              ...(l.labelAllocations?.length && e.target.value !== l.grnQty ? { labelAllocations: undefined } : {}),
+                            })}
                           />
                           {l.qtyLocked && (
                             <div className="row" style={{ gap: 3, marginTop: 3, fontSize: '10px', color: 'var(--text-faint)', fontWeight: 600 }}>
-                              <Lock size={10} /> Requisitioned
+                              <Lock size={10} /> Requisitioned{mayAdjustPosted && Number(l.lotIssuedQty ?? 0) > 0 ? ` · ${qty(l.lotIssuedQty)} issued from lot` : ''}
                             </div>
                           )}
                           {over && (
-                            <div className="row" style={{ gap: 3, marginTop: 3, fontSize: '11px', color: 'var(--danger-600)', fontWeight: 600 }}>
-                              <AlertTriangle size={11} /> Only {qty(l.pendingGrnQty!)} pending
+                            <div role="status" className="row" style={{ gap: 3, marginTop: 3, fontSize: '11px', color: 'var(--warning-700)', fontWeight: 600 }}>
+                              <AlertTriangle size={11} /> {excessWarning(excessOf(l.grnQty, l.pendingGrnQty)!, l.pendingGrnQty!, 'po')}
                             </div>
                           )}
                         </td>
@@ -1644,22 +1877,46 @@ function GrnFormView() {
                                    aria-label={`Rate for ${l.itemCode}`}
                                    onChange={(e) => updateLine(l.uid, { rate: e.target.value })} />
                           ) : (
-                            <span className="cell-muted num" style={{ display: 'block', textAlign: 'right' }}>{money(l.rate, 4)}</span>
+                            <>
+                              <span className="cell-muted num" style={{ display: 'block', textAlign: 'right' }}>{money(l.rate, 4)}</span>
+                              {Number(l.discountPct ?? 0) > 0 && (
+                                <span className="cell-muted" style={{ display: 'block', textAlign: 'right', fontSize: 10 }}>
+                                  after {Number(l.discountPct)}% disc
+                                </span>
+                              )}
+                            </>
                           )}
                         </td>
-                        <td className="right num cell-strong" data-label="Amount">{money(amountOf(l))}</td>
-                        <td className="center" data-label="QC Required" style={{ textAlign: 'center' }}>
-                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer', fontSize: 'var(--text-xs)' }}>
+                        <td className="right num cell-strong" data-label="Amount">
+                          <div>{money(amountOf(l))}</div>
+                          {Number(l.gstPct ?? 0) > 0 && (
+                            <div className="cell-muted" style={{ fontSize: 10, fontWeight: 400 }}>
+                              incl. {Number(l.gstPct)}% GST
+                            </div>
+                          )}
+                        </td>
+                        <td className="center" data-label="QC Required" style={{ textAlign: 'center' }}
+                            title={qcViewOf(l).hint}>
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: qcViewOf(l).editable ? 'pointer' : 'not-allowed', fontSize: 'var(--text-xs)' }}>
                             <input
                               type="checkbox"
                               checked={l.qcRequired}
-                              onChange={(e) => updateLine(l.uid, { qcRequired: e.target.checked })}
-                              style={{ cursor: 'pointer', width: 16, height: 16 }}
+                              disabled={!qcViewOf(l).editable}
+                              aria-label={`QC Required for ${l.itemCode}`}
+                              data-item-qc={l.itemQcRequired ? 'yes' : 'no'}
+                              onChange={(e) => setLineQc(l, e.target.checked)}
+                              style={{ cursor: qcViewOf(l).editable ? 'pointer' : 'not-allowed', width: 16, height: 16 }}
                             />
-                            <span style={{ fontWeight: l.qcRequired ? 600 : 400, color: l.qcRequired ? 'var(--warning-700)' : 'var(--text-muted)' }}>
-                              {l.qcRequired ? 'QC' : 'Direct'}
+                            <span style={{ fontWeight: l.qcRequired ? 600 : 400, color: l.qcRequired || qcViewOf(l).waiver ? 'var(--warning-700)' : 'var(--text-muted)' }}>
+                              {l.qcRequired ? 'QC' : qcViewOf(l).waiver ? 'Waived' : 'Direct'}
                             </span>
                           </label>
+                          <div className="cell-muted" style={{ fontSize: 10, lineHeight: 1.2 }}>
+                            {l.itemQcRequired ? 'Item Master: QC' : 'Item Master: no QC'}
+                          </div>
+                          {errors[`lines.${idx}.qcRequired`] && (
+                            <div style={{ fontSize: 10, color: 'var(--danger-700)' }}>Reason needed</div>
+                          )}
                         </td>
                         <td className="right grn-cell-actions">
                           <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }}>
@@ -1669,11 +1926,15 @@ function GrnFormView() {
                               {open ? 'Less' : hasDetails(l) ? 'Details ✓' : 'More'}
                             </Button>
                             <Button
-                              variant="ghost" size="sm" disabled={l.id != null}
-                              title={l.id != null ? 'Already posted — it cannot be removed' : `Remove ${l.itemCode}`}
+                              variant="ghost" size="sm" disabled={l.id != null && !mayRemovePosted}
+                              title={l.id != null
+                                ? (mayRemovePosted
+                                  ? `Remove ${l.itemCode} from this posted GRN (its stock is reversed when you save)`
+                                  : 'Already posted — it cannot be removed')
+                                : `Remove ${l.itemCode}`}
                               onClick={() => removeLine(l.uid)}
                             >
-                              <X size={14} style={{ color: l.id != null ? 'var(--text-faint)' : 'var(--danger-600)' }} />
+                              <X size={14} style={{ color: l.id != null && !mayRemovePosted ? 'var(--text-faint)' : 'var(--danger-600)' }} />
                             </Button>
                           </div>
                         </td>
@@ -1683,7 +1944,7 @@ function GrnFormView() {
                           <td colSpan={colCount} style={{ background: 'var(--bg-inset)' }}>
                             <div className="form-grid" style={{ padding: 'var(--sp-2) 0' }}>
                               <Field label="Batch No"><Input className="input-sm" value={l.batchNo} onChange={(e) => updateLine(l.uid, { batchNo: e.target.value })} /></Field>
-                              <Field label="No. of packages"><Input numeric type="number" min="0" className="input-sm" value={l.packageCount} onChange={(e) => updateLine(l.uid, { packageCount: e.target.value })} /></Field>
+                              <Field label="No. of packages"><Input className="input-sm" placeholder="e.g. 10 or 10 BOXES" maxLength={120} value={l.packageCount} onChange={(e) => updateLine(l.uid, { packageCount: e.target.value })} /></Field>
                               <Field label="Packing type">
                                 <SearchSelect
                                   value={l.packingType || null}
@@ -1725,19 +1986,33 @@ function GrnFormView() {
                                 />
                               </Field>
                               <Field label="Remark"><Input className="input-sm" value={l.remarks} onChange={(e) => updateLine(l.uid, { remarks: e.target.value })} /></Field>
-                              <Field label="Quality Check">
-                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer', paddingTop: 6 }}>
+                              <Field label="Quality Check" hint={qcViewOf(l).hint}>
+                                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: qcViewOf(l).editable ? 'pointer' : 'not-allowed', paddingTop: 6 }}>
                                   <input
                                     type="checkbox"
                                     checked={l.qcRequired}
-                                    onChange={(e) => updateLine(l.uid, { qcRequired: e.target.checked })}
-                                    style={{ cursor: 'pointer', width: 16, height: 16 }}
+                                    disabled={!qcViewOf(l).editable}
+                                    onChange={(e) => setLineQc(l, e.target.checked)}
+                                    style={{ cursor: qcViewOf(l).editable ? 'pointer' : 'not-allowed', width: 16, height: 16 }}
                                   />
                                   <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>
                                     QC Required (Hold line for inspection before stock inward)
                                   </span>
                                 </label>
                               </Field>
+                              {qcViewOf(l).waiver && (
+                                <Field label="Reason for receiving without QC (optional)" error={errors[`lines.${idx}.qcRequired`]}
+                                       hint="Optional — if entered, kept on the line and in the audit trail.">
+                                  <Input className="input-sm" value={l.qcOverrideReason} maxLength={300}
+                                         aria-label={`Reason for receiving ${l.itemCode} without QC`}
+                                         onChange={(e) => updateLine(l.uid, { qcOverrideReason: e.target.value })} />
+                                </Field>
+                              )}
+                              {l.requestedByName && (
+                                <Field label="Requested By (indent)">
+                                  <Input className="input-sm" value={l.requestedByName} disabled />
+                                </Field>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1750,6 +2025,29 @@ function GrnFormView() {
           )}
         </CardBody>
       </Card>
+
+      {/* Owner 5-Dec-2026: posted lines marked for removal (Undo until saved), and lines removed earlier. */}
+      {removedLines.length > 0 && (
+        <HelpStrip tone="warning">
+          <strong>{count(removedLines.length)} posted line(s) will be removed when you save:</strong>
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            {removedLines.map((l) => (
+              <li key={l.uid} style={{ marginBottom: 2 }}>
+                <span style={{ textDecoration: 'line-through' }}><strong>{l.itemCode}</strong> {l.itemDescription} · {qty(l.grnQty)} received</span>
+                {' '}· {Number(l.lineStockQty ?? 0) > 0 ? `${qty(l.lineStockQty)} taken back out of stock` : 'nothing in stock to take back'}
+                {l.mlnNo ? ` · lot ${l.mlnNo} kept at 0` : ''}
+                {' '}<Button variant="ghost" size="sm" onClick={() => undoRemove(l.uid)}>Undo</Button>
+              </li>
+            ))}
+          </ul>
+        </HelpStrip>
+      )}
+      {voidedLines.length > 0 && (
+        <HelpStrip>
+          <strong>Removed earlier:</strong>{' '}
+          {voidedLines.map((v) => `${v.itemCode}${v.mlnNo ? ` (lot ${v.mlnNo})` : ''}${v.when ? ` on ${formatDate(v.when)}` : ''}${v.by ? ` by ${v.by}` : ''}${v.reason ? `: ${v.reason}` : ''}`).join(' · ')}
+        </HelpStrip>
+      )}
 
       {lines.length > 0 && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 'var(--sp-3)', marginTop: 'var(--sp-4)' }}>
@@ -1786,7 +2084,7 @@ function GrnFormView() {
       >
         {isPostedEdit ? (
           <Button variant="primary" size="lg" icon={<Save size={16} />} disabled={save.isPending} onClick={() => attemptSave(true)}>
-            Save changes
+            Save amendment
           </Button>
         ) : (
           <>
@@ -1821,14 +2119,46 @@ function GrnFormView() {
             <Button variant="ghost" disabled={save.isPending} onClick={closeReview}>Go back and change</Button>
             <Button variant="primary" size="lg" loading={save.isPending}
                     icon={review?.post ? <Send size={16} /> : <Save size={16} />}
-                    onClick={() => { if (review) save.submit(buildPayload(review.post)); }}>
-              {isPostedEdit ? 'Yes, save changes' : review?.post ? 'Yes, post GRN' : 'Yes, save draft'}
+                    disabled={isPostedEdit && removedLines.length > 0 && !removalConfirmed}
+                    title={isPostedEdit && removedLines.length > 0 && !removalConfirmed ? 'Confirm the removal of the marked lines' : undefined}
+                    onClick={() => {
+                      if (!review) return;
+                      const payload = buildPayload(review.post);
+                      const excess = localExcess();
+                      // Lines over their PO's outstanding quantity: confirmed with a reason first.
+                      if (excess.length > 0) setExcessAsk({ lines: excess, send: (c) => save.submit(withExcess(payload, c) as GrnPayload) });
+                      else save.submit(payload);
+                    }}>
+              {isPostedEdit ? 'Yes, save amendment' : review?.post ? 'Yes, post GRN' : 'Yes, save draft'}
             </Button>
           </>
         }
       >
         {/* The page's own step bar is behind this check: the user still sees where they are. */}
         {!isEdit && <div style={{ marginBottom: 'var(--sp-3)' }}><StepBar current={2} /></div>}
+        {isPostedEdit && (
+          <div style={{ marginBottom: 'var(--sp-3)' }}>
+            <Field
+              label="Reason for this amendment (optional)"
+              hint={`${amendReason.trim().length} characters · this GRN is posted: the reason is recorded with the old and new values when entered`}
+            >
+              <Textarea value={amendReason} onChange={(e) => setAmendReason(e.target.value)} rows={2}
+                        placeholder="Optional — why is this posted GRN being changed?" autoFocus />
+            </Field>
+            {removedLines.length > 0 && (
+              <HelpStrip tone="warning">
+                <label style={{ display: 'flex', gap: 8, alignItems: 'flex-start', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={removalConfirmed} onChange={(e) => setRemovalConfirmed(e.target.checked)}
+                         style={{ width: 16, height: 16, marginTop: 2 }} aria-label="Confirm the removal of the marked lines" />
+                  <span>
+                    I confirm the removal of {removedLines.map((l) => `${l.itemCode} (${qty(l.grnQty)} received${Number(l.lineStockQty ?? 0) > 0 ? `, ${qty(l.lineStockQty)} taken back out of stock` : ''})`).join('; ')}.
+                    {' '}Each line stays on the GRN with quantity 0 and who, when and why; its purchase order quantity becomes pending again.
+                  </span>
+                </label>
+              </HelpStrip>
+            )}
+          </div>
+        )}
         <ReviewGrid cells={[
           { label: 'Supplier', value: text(mode === 'DIRECT' ? directSupplier?.supplier_name : distinctSuppliers[0]?.[1]) },
           { label: 'GRN date', value: formatDate(grnDate) },
@@ -1873,13 +2203,15 @@ function GrnFormView() {
                   <td className="right num cell-strong">{qty(l.grnQty)} {text(l.uomCode)}</td>
                   {mode === 'PO' && (
                     <td className="right num">
-                      {l.pendingGrnQty != null ? qty(Math.max(Number(l.pendingGrnQty) - Number(l.grnQty || 0), 0)) : '—'}
+                      {l.pendingGrnQty != null ? qty(compareQty(l.grnQty, l.pendingGrnQty) >= 0 ? 0 : minusQty(l.pendingGrnQty, l.grnQty)) : '—'}
                     </td>
                   )}
                   <td className="right num">{money(amountOf(l))}</td>
                   <td className="center">
                     {l.qcRequired ? (
                       <Badge tone="warning" plain>QC Required</Badge>
+                    ) : l.itemQcRequired ? (
+                      <span style={{ fontSize: 'var(--text-xs)', color: 'var(--warning-700)' }} title={l.qcOverrideReason}>QC waived: direct to stock</span>
                     ) : (
                       <span className="cell-muted" style={{ fontSize: 'var(--text-xs)' }}>Direct to Stock</span>
                     )}
@@ -1936,7 +2268,12 @@ function GrnFormView() {
           targetQty={activeLabelLine.grnQty}
           uomCode={activeLabelLine.uomCode}
           initialAllocations={activeLabelLine.labelAllocations}
-          defaultLabelCount={activeLabelLine.labelCount || activeLabelLine.packageCount || 1}
+          defaultLabelCount={
+            activeLabelLine.labelCount
+            || (Number.isFinite(Number(activeLabelLine.packageCount)) && Number(activeLabelLine.packageCount) > 0
+              ? activeLabelLine.packageCount
+              : 1)
+          }
           onSave={(allocations) => {
             updateLine(activeLabelLine.uid, {
               labelAllocations: allocations,
@@ -1951,6 +2288,20 @@ function GrnFormView() {
           onClose={() => setLabelModalLineUid(null)}
         />
       )}
+
+      {/* Owner rule 3-Dec-2026: the excess lines and the reason, before a GRN receives more than its POs have outstanding. */}
+      <ExcessConfirmDialog
+        open={excessAsk !== null}
+        kind="GRN"
+        lines={excessAsk?.lines ?? []}
+        busy={save.isPending}
+        onClose={() => { if (!save.isPending) setExcessAsk(null); }}
+        onConfirm={(reason) => {
+          const ask = excessAsk;
+          setExcessAsk(null);
+          ask?.send({ excessConfirmed: true, excessReason: reason });
+        }}
+      />
 
       <ItemHistoryModal itemId={historyItemId} context="grn" onClose={() => setHistoryItemId(null)} />
     </>

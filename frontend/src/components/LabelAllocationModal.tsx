@@ -10,8 +10,9 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import { Plus, Trash2, Sliders, CheckCircle2, AlertTriangle, RotateCcw } from 'lucide-react';
-import { Modal, Button, Input } from './ui';
+import { Modal, Button, QtyInput } from './ui';
 import { qty, distributeQty, text } from '../lib/format';
+import { compareQty, minusQty, quantityProblem, sumQty } from '../lib/quantity';
 
 export interface LabelAllocationModalProps {
   open: boolean;
@@ -57,12 +58,12 @@ export function LabelAllocationModal({
     }
   }, [open, initialAllocations, defaultLabelCount, numericTarget]);
 
-  const totalAllocated = useMemo(() => {
-    return allocations.reduce((sum, v) => sum + (Number(v) || 0), 0);
-  }, [allocations]);
-
-  const diff = numericTarget - totalAllocated;
-  const isMatch = Math.abs(diff) < 0.0005;
+  // Exact in ten-thousandths (lib/quantity.ts): a 0.0005 float tolerance let labels of 5 and
+  // 4.9997 pass for a receipt of 10.
+  const totalAllocated = useMemo(() => sumQty(allocations), [allocations]);
+  const diff = Number(minusQty(numericTarget, totalAllocated));
+  const isMatch = compareQty(totalAllocated, numericTarget) === 0
+    && allocations.every((v) => quantityProblem(v) === null);
 
   const updateAllocation = (index: number, val: string) => {
     setAllocations((prev) => {
@@ -74,8 +75,8 @@ export function LabelAllocationModal({
 
   const addLabel = () => {
     setAllocations((prev) => {
-      const remaining = Math.max(0, numericTarget - totalAllocated);
-      return [...prev, remaining.toFixed(4)];
+      const remaining = minusQty(numericTarget, sumQty(prev));
+      return [...prev, compareQty(remaining, 0) > 0 ? remaining : '0.0000'];
     });
   };
 
@@ -97,7 +98,7 @@ export function LabelAllocationModal({
   const handleSave = () => {
     if (!isMatch) return;
     // Format to 4 decimal places
-    const clean = allocations.map((v) => (Number(v) || 0).toFixed(4));
+    const clean = allocations.map((v) => sumQty([v]));
     onSave(clean);
     onClose();
   };
@@ -175,11 +176,7 @@ export function LabelAllocationModal({
                       <span className="cell-code" style={{ fontSize: 'var(--text-xs)' }}>Label {idx + 1}</span>
                     </td>
                     <td className="right">
-                      <Input
-                        numeric
-                        type="number"
-                        step="0.0001"
-                        min="0"
+                      <QtyInput
                         className="input-sm"
                         style={{ textAlign: 'right', fontWeight: 600 }}
                         value={val}

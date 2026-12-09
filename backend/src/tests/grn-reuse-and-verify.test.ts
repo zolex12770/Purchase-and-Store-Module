@@ -153,6 +153,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
 
   // The verify reads through a configured key; the fake never opens it.
   keyFile = path.join(process.env.ZOLEX_DATA_ROOT || os.tmpdir(), `zolex-test-key-${process.pid}-grn-reuse.json`);
@@ -267,8 +269,10 @@ describe('Live Data Verify works its statuses out from the sheet, the ERP and th
     expect(t.requisition!.status).toBe('INFO');
     expect(t.requisition!.sourceRows).toBe(1);
     expect(t.requisition!.dbRows).toBe(1);
-    expect(t.requisition!.notes).toMatch(/issued in the ERP, which holds 1 requisition with 1 line/);
-    expect(t.requisition!.notes).toMatch(/not used/);
+    // p2-sec: since 02fe392 the Requisition tab IS synchronised into the ERP, and the note says so
+    // (it used to say the tab was not used). Same facts pinned: 1 requisition, 1 line, 1 sheet row.
+    expect(t.requisition!.notes).toMatch(/synchronized from Google Sheets into the ERP, which holds 1 requisition with 1 line/);
+    expect(t.requisition!.notes).toMatch(/Source sheet holds 1 row\./);
 
     expect(t.itemMaster!.status).toBe('MATCHED');
     expect(t.supplierMaster!.status).toBe('INFO');
@@ -432,5 +436,40 @@ describe('Google sync — a GRN number the ERP gave a different receipt is GRN_N
     expect(text.meaning).toMatch(/different receipt/);
     expect(text.action).toMatch(/own/);
     expect(issueText('REQUIRED_FIELD_MISSING', 'Purchase Order').meaning).toMatch(/quantity/);
+  });
+});
+
+describe('Google sync — a sheet row of a GRN line the ERP removed by an amendment (migration 147)', () => {
+  const header = ['GRN No', 'GRN Date', 'Supplier Name', 'Item Code', 'Item Description', 'Recieved Qty', 'Po No'];
+  const row = (no: string, code: string, desc: string, qty: string) => [no, '01-Nov-2026', 'Verify Supplier', code, desc, qty, '-'];
+  const open = () => query<{ row_number: number; error_code: string; error_message: string }>(
+    `SELECT row_number, error_code, error_message FROM google_sync_errors
+      WHERE sheet_name = 'GRN' AND resolved_at IS NULL AND business_key LIKE 'TRM/ZG/%' ORDER BY row_number, error_code`,
+  );
+
+  it('is reported as removed in the ERP (never as a number to give the receipt again), and nothing changes', async () => {
+    await item('TRM-ITEM-A', 'Removed test item A');
+    await item('TRM-ITEM-B', 'Removed test item B');
+    await grn('TRM/ZG/0001', [['TRM-ITEM-A', 4], ['TRM-ITEM-B', 5]], true);
+    await query(
+      `UPDATE grn_lines SET grn_qty = 0, voided_at = now(), voided_by = $1, void_reason = 'Wrong item received'
+        WHERE item_code = 'TRM-ITEM-B'`, [adminId],
+    );
+    const grid = [
+      header,
+      row('TRM/ZG/0001', 'TRM-ITEM-A', 'Removed test item A', '4'),
+      row('TRM/ZG/0001', 'TRM-ITEM-B', 'Removed test item B', '5'),
+    ];
+    for (const grnMode of ['RECONCILE', 'INGEST'] as const) {
+      await engine.runSync({ trigger: 'MANUAL', sheets: ['GRN'], grnMode, reader: async (s) => (s === 'GRN' ? grid : []) });
+      const issues = await open();
+      expect(issues.map((i) => [i.row_number, i.error_code]), grnMode).toEqual([[3, 'GRN_LINE_REMOVED_IN_ERP']]);
+      expect(issues[0]!.error_message).toMatch(/Wrong item received/);
+    }
+    expect((await query<{ item_code: string; grn_qty: string }>(
+      "SELECT item_code, grn_qty FROM grn_lines WHERE item_code LIKE 'TRM-ITEM-%' ORDER BY item_code",
+    )).map((l) => [l.item_code, Number(l.grn_qty)])).toEqual([['TRM-ITEM-A', 4], ['TRM-ITEM-B', 0]]);
+    expect(Number((await query<{ n: number }>("SELECT count(*)::int AS n FROM grn_headers WHERE grn_no LIKE 'TRM/ZG/%'"))[0]!.n)).toBe(1);
+    expect(issueText('GRN_LINE_REMOVED_IN_ERP', 'GRN').action).toMatch(/not enter the receipt again/i);
   });
 });

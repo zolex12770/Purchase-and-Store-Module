@@ -20,6 +20,13 @@ import { rowById, rateAfterItemChoice } from '../../lib/inventoryForms';
 import { useSubmitOnce } from '../../lib/submission';
 import { StockAsOf } from '../../components/health/DataStatusBadge';
 import { useIsDataAdmin } from '../../components/health/useDataStatus';
+import { AdvancedFilters, type AdvancedField, type AdvancedValues } from '../../components/AdvancedFilters';
+
+/** p3-invsync: the totals the server returns with a filtered list (meta.summary). */
+interface StockTotals { items: number; totalQty: number; totalAvailable: number; totalValue: number; negativeItems: number; zeroItems: number; uom: string | null }
+interface TxnTotals { movements: number; inQty: number; outQty: number; totalQty: number; totalWeightKg: number; totalAmount: number; uom: string | null }
+interface TxnFacets { txnTypes: { value: string; n: number }[]; movementTypes: { value: string; n: number }[]; uoms: { value: string; n: number }[]; locations: { value: string; n: number }[] }
+const facetOptions = (rows: { value: string; n: number }[] | undefined) => (rows ?? []).map((r) => ({ value: r.value, label: `${r.value} (${r.n})` }));
 
 export type InventoryCategoryKey = 'RM' | 'FG' | 'WIP' | 'TRADING' | 'GENERAL';
 
@@ -39,6 +46,10 @@ interface CategoryItemRow {
   opening_stock_qty: string;
   opening_weight_kg: string;
   live_stock_qty: string;
+  /** p7/inv: the workbook's own figure; live_stock_qty adds the ERP movements it does not show yet. */
+  sheet_live_stock_qty?: string;
+  erp_pending_qty?: string;
+  erp_pending_docs?: string | null;
   live_weight_kg: string;
   allocated_qty: string;
   available_qty: string;
@@ -338,6 +349,9 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
   const [txnPageSize, setTxnPageSize] = useState(25);
   const [txnSearch, setTxnSearch] = useState('');
   const [txnShowReversed, setTxnShowReversed] = useState(false);
+  // p3-invsync: advanced filters (sent to the server, combinable; Clear resets them)
+  const [stockAdv, setStockAdv] = useState<AdvancedValues>({});
+  const [txnAdv, setTxnAdv] = useState<AdvancedValues>({});
   const [reversingTxn, setReversingTxn] = useState<CategoryTxnRow | null>(null);
   const [txnReverseReason, setTxnReverseReason] = useState('');
 
@@ -380,6 +394,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
     source: stockSource !== 'ALL' ? stockSource : undefined,
     mainGroup: stockMainGroup || undefined,
     recon: stockRecon || undefined,
+    ...stockAdv,
   };
 
   const { data: itemsData, isLoading: itemsLoading } = useQuery({
@@ -392,7 +407,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
   // Each sheet sub-tab lists exactly that sheet tab's counted rows; "Entered in ERP" lists the
   // movements recorded in this system — together they add up to the cards above.
   const txnParams = currentSubTabDef.type === 'erp'
-    ? { page: txnPage, pageSize: txnPageSize, search: txnSearch || undefined, origin: 'ERP', status: txnShowReversed ? 'ALL' : undefined }
+    ? { page: txnPage, pageSize: txnPageSize, search: txnSearch || undefined, origin: 'ERP', status: txnShowReversed ? 'ALL' : undefined, ...txnAdv }
     : {
         page: txnPage,
         pageSize: txnPageSize,
@@ -402,6 +417,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         txnType: currentSubTabDef.type === 'prod_inward' ? 'PRODUCTION_INWARD' : undefined,
         sourceTab: currentSubTabDef.sheetTabName,
         origin: 'SHEET',
+        ...txnAdv,
       };
 
   const { data: txnsData, isLoading: txnsLoading } = useQuery({
@@ -409,6 +425,60 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
     queryFn: () => api.getWithMeta<CategoryTxnRow[], PageMeta>(`/inventory/categories/${category}/transactions${qs(txnParams)}`),
     enabled: currentSubTabDef.type !== 'stock',
   });
+
+  // p3-invsync: the choices of the movement filters, from this tab's own rows.
+  const txnBase = { direction: (txnParams as { direction?: string }).direction, sourceTab: (txnParams as { sourceTab?: string }).sourceTab, origin: txnParams.origin };
+  const { data: txnFacets } = useQuery({
+    queryKey: ['inventory-category-txn-facets', category, currentSubTabDef.key],
+    queryFn: () => api.get<TxnFacets>(`/inventory/categories/${category}/transactions/facets${qs(txnBase)}`),
+    enabled: currentSubTabDef.type !== 'stock',
+    staleTime: 5 * 60_000,
+  });
+  const exportTxnXlsx = async () => {
+    try {
+      const q = qs({ ...txnParams, page: undefined, pageSize: undefined });
+      await downloadFile(`/inventory/categories/${category}/transactions/export${q}`, `inventory_${category.toLowerCase()}_${currentSubTabDef.key}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toast.success(`${currentSubTabDef.label} exported with the active filters.`);
+    } catch (err) {
+      toast.fromError(err, 'Failed to export the movements');
+    }
+  };
+  const isInwardTab = currentSubTabDef.type === 'inward';
+  const hasSupplierNotes = isInwardTab && (category === 'RM' || category === 'GENERAL');
+  const txnFields: AdvancedField[] = [
+    { key: 'itemCode', label: 'Item code', placeholder: 'Starts with…' },
+    {
+      key: 'referenceNo',
+      label: hasSupplierNotes ? 'GRN no.' : category === 'GENERAL' && currentSubTabDef.type === 'outward' ? 'Issue no.' : 'Document / challan no.',
+      placeholder: 'Starts with…',
+    },
+    ...(hasSupplierNotes ? [
+      { key: 'poNo', label: 'PO no.', placeholder: 'e.g. Z/RM/00276' },
+      { key: 'supplier', label: 'Supplier', placeholder: 'Supplier name' },
+    ] : []),
+    ...((txnFacets?.movementTypes.length ?? 0) > 0 ? [{ key: 'movementType', label: 'Movement type', type: 'select' as const, options: facetOptions(txnFacets?.movementTypes) }] : []),
+    ...((txnFacets?.txnTypes.length ?? 0) > 1 && currentSubTabDef.type !== 'prod_inward'
+      ? [{ key: 'txnType', label: 'Transaction type', type: 'select' as const, options: facetOptions(txnFacets?.txnTypes) }] : []),
+    ...((txnFacets?.locations.length ?? 0) > 0
+      ? [{ key: 'location', label: category === 'WIP' ? 'Department / stage' : 'Location / department', type: 'select' as const, options: facetOptions(txnFacets?.locations) }] : []),
+    ...((txnFacets?.uoms.length ?? 0) > 1 ? [{ key: 'uom', label: 'UOM', type: 'select' as const, options: facetOptions(txnFacets?.uoms) }] : []),
+    ...(currentSubTabDef.type === 'erp' ? [
+      { key: 'direction', label: 'Inward / outward', type: 'select' as const, options: [{ value: 'IN', label: 'Inward' }, { value: 'OUT', label: 'Outward' }, { value: 'ADJUST', label: 'Adjustment' }] },
+      { key: 'createdBy', label: 'Entered by (employee)', placeholder: 'Name' },
+    ] : []),
+    { key: 'dateFrom', label: 'From date', type: 'date' },
+    { key: 'dateTo', label: 'To date', type: 'date' },
+  ];
+  const stockFields: AdvancedField[] = [
+    { key: 'itemCode', label: 'Item code', placeholder: 'Starts with…' },
+    { key: 'uom', label: 'UOM', placeholder: 'e.g. NOS, KG' },
+    { key: 'rack', label: 'Rack / location', placeholder: 'Rack id' },
+    { key: 'qcHold', label: 'QC status', type: 'select', placeholder: 'Any', options: [{ value: 'true', label: 'Quantity on QC hold' }, { value: 'false', label: 'Nothing on QC hold' }] },
+    { key: 'dateFrom', label: 'From date', type: 'date' },
+    { key: 'dateTo', label: 'To date', type: 'date' },
+  ];
+  const stockTotals = (itemsData?.meta as { summary?: StockTotals } | undefined)?.summary;
+  const txnTotals = (txnsData?.meta as { summary?: TxnTotals } | undefined)?.summary;
 
   // 4. Fetch Quarantined Records
   const { data: quarantineData, isLoading: quarantineLoading } = useQuery({
@@ -631,9 +701,19 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         align: 'right',
         render: (r) => {
           const q = Number(r.live_stock_qty || 0);
+          const pending = Number(r.erp_pending_qty || 0);
           return (
             <div className="num cell-strong" style={{ color: q <= 0 ? 'var(--danger-600)' : 'inherit' }}>
               {qty(q)}
+              {pending !== 0 && (
+                <div
+                  className="cell-muted"
+                  style={{ fontSize: '10px', fontWeight: 400 }}
+                  title={`Sheet ${qty(Number(r.sheet_live_stock_qty || 0))} ${pending > 0 ? '+' : '-'} ${qty(Math.abs(pending))} ERP movement(s) the sheet does not show yet: ${r.erp_pending_docs ?? ''}`}
+                >
+                  sheet {qty(Number(r.sheet_live_stock_qty || 0))}, ERP {pending > 0 ? '+' : ''}{qty(pending)}
+                </div>
+              )}
             </div>
           );
         },
@@ -682,7 +762,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
             return <span title={r.recon_note ?? undefined}><Badge tone="success" plain>Matches sheet</Badge></span>;
           }
           if (r.recon_status === 'MISMATCH') {
-            const diff = Number(r.live_stock_qty || 0) - Number(r.computed_stock_qty || 0);
+            const diff = Number(r.sheet_live_stock_qty ?? r.live_stock_qty ?? 0) - Number(r.computed_stock_qty || 0);
             return (
               <span title={r.recon_note ?? undefined}>
                 <Badge tone="warning">Check: {diff > 0 ? '+' : ''}{qty(diff)}</Badge>
@@ -773,7 +853,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                     code: r.item_code,
                     description: r.item_description,
                     category: r.category,
-                    sheetStock: Number(r.live_stock_qty || 0),
+                    sheetStock: Number(r.sheet_live_stock_qty ?? r.live_stock_qty ?? 0),
                     uom: r.primary_uom,
                   })
                 }
@@ -1191,6 +1271,7 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                 setActiveSubTab(tab.key);
                 setTxnPage(1);
                 setTxnSearch('');
+                setTxnAdv({});
               }}
               style={{
                 display: 'flex',
@@ -1243,7 +1324,9 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                   }}
                 >
                   <option value="ALL">All Statuses</option>
-                  <option value="POSITIVE_STOCK">Positive Stock (&gt; 0)</option>
+                  <option value="POSITIVE_STOCK">Available (&gt; 0)</option>
+                  <option value="ZERO_STOCK">Zero stock (= 0)</option>
+                  <option value="NEGATIVE_STOCK">Negative stock (&lt; 0)</option>
                   <option value="NORMAL">Normal / Healthy</option>
                   <option value="BELOW_REORDER">Below Reorder</option>
                   <option value="CRITICAL">Critical / Zero</option>
@@ -1325,6 +1408,21 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
               </span>
             </div>
 
+            <AdvancedFilters
+              fields={stockFields}
+              values={stockAdv}
+              onApply={(v) => { setStockAdv(v); setStockPage(1); }}
+              summary={stockTotals ? (
+                <>
+                  Filtered: <strong>{count(stockTotals.items)}</strong> items
+                  {stockTotals.uom ? <> · live <strong>{qty(stockTotals.totalQty)}</strong> {toShortUom(stockTotals.uom)} · available <strong>{qty(stockTotals.totalAvailable)}</strong></> : null}
+                  {' '}· value <strong>{money(stockTotals.totalValue)}</strong>
+                  {stockTotals.negativeItems > 0 && <> · <span style={{ color: 'var(--danger-600)' }}>{count(stockTotals.negativeItems)} negative</span></>}
+                  {stockTotals.zeroItems > 0 && <> · {count(stockTotals.zeroItems)} at zero</>}
+                </>
+              ) : null}
+            />
+
             <DataTable
               columns={stockColumns}
               rows={itemsData?.data || []}
@@ -1385,7 +1483,28 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
               <span style={{ marginLeft: 'auto', fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
                 <strong>{count(txnsData?.meta?.total ?? 0)}</strong> transactions recorded
               </span>
+              {can('inventory.export') && (
+                <Button variant="secondary" size="sm" onClick={() => void exportTxnXlsx()} title="Excel copy of the movements the filters match">
+                  Export Excel
+                </Button>
+              )}
             </div>
+
+            <AdvancedFilters
+              fields={txnFields}
+              values={txnAdv}
+              onApply={(v) => { setTxnAdv(v); setTxnPage(1); }}
+              summary={txnTotals ? (
+                <>
+                  Filtered: <strong>{count(txnTotals.movements)}</strong> movements
+                  {txnTotals.inQty > 0 && <> · inward <strong>{qty(txnTotals.inQty)}</strong></>}
+                  {txnTotals.outQty > 0 && <> · outward <strong>{qty(txnTotals.outQty)}</strong></>}
+                  {txnTotals.uom ? <> {toShortUom(txnTotals.uom)}</> : (txnTotals.inQty > 0 || txnTotals.outQty > 0) ? <> (mixed units)</> : null}
+                  {txnTotals.totalWeightKg > 0 && <> · <strong>{qty(txnTotals.totalWeightKg)}</strong> kg</>}
+                  {txnTotals.totalAmount > 0 && <> · <strong>{money(txnTotals.totalAmount)}</strong></>}
+                </>
+              ) : null}
+            />
 
             <DataTable
               columns={txnColumns}
@@ -1416,7 +1535,6 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
               </Button>
               <Button
                 variant="danger"
-                disabled={txnReverseReason.trim().length < 5}
                 loading={reverseTxn.isPending}
                 onClick={() => reverseTxn.submit({ id: reversingTxn.id, reason: txnReverseReason.trim() })}
               >
@@ -1425,9 +1543,9 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
             </div>
           }
         >
-          <Field label="Why is it being reversed?" required hint="At least 5 characters. Saved in the audit log.">
+          <Field label="Reason for reversal (optional)" hint="Optional — saved in audit log when entered.">
             <Textarea
-              placeholder="e.g. Receipt was entered twice"
+              placeholder="Optional — e.g. Receipt was entered twice"
               value={txnReverseReason}
               onChange={(e) => setTxnReverseReason(e.target.value)}
               rows={3}

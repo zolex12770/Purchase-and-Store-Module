@@ -99,3 +99,7 @@ Inventory Sheet For Sample/
 
 # Per-deploy rollback records written on the server by deploy/windows scripts.
 deploy/windows/deploy-*-last.json
+Purchase_To_Store_Backup/
+dist-p*/
+dist-r*/
+backend/dist-*/

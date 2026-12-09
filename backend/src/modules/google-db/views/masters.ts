@@ -35,6 +35,7 @@ export const ITEM_MASTER: BusinessView = {
        LEFT JOIN lookups lk_cc   ON lk_cc.id   = i.cost_centre_id`,
   where: 'i.deleted_at IS NULL',
   orderBy: 'i.id',
+  keyset: [{ expr: 'i.id', type: 'bigint' }],
   primaryKey: ['Item ID'],
   columns: [
     { header: 'Item ID', expr: 'i.id', cls: 'D' },
@@ -54,12 +55,14 @@ export const ITEM_MASTER: BusinessView = {
     { header: 'Max Stock', expr: qty('i.max_stock'), cls: 'A' },
     { header: 'Reorder Level', expr: qty('i.reorder_level'), cls: 'A' },
     { header: 'Active', expr: yesNo('i.is_active'), cls: 'B' },
+    { header: 'URS Require', expr: yesNo('i.urs_require'), cls: 'A' },
     { header: 'Current Live Stock', expr: qty('i.live_stock_qty'), cls: 'A' },
     { header: 'Created At', expr: ts('i.created_at'), cls: 'B' },
     { header: 'Updated At', expr: ts('i.updated_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'items', restrict: 'i.id::text = ANY($1)' },
+    // keyPart: a soft-deleted item leaves the tab (the view reads deleted_at IS NULL).
+    { table: 'items', restrict: 'i.id::text = ANY($1)', keyPart: 0 },
     // A lookup rename legitimately touches thousands of items. That is a bulk
     // operation, so it is handed to the paced background job rather than
     // rewritten inline — which is exactly the case that used to stall the ERP.
@@ -107,6 +110,7 @@ export const SUPPLIER_MASTER: BusinessView = {
   from: 'suppliers s',
   where: 's.deleted_at IS NULL',
   orderBy: 's.id',
+  keyset: [{ expr: 's.id', type: 'bigint' }],
   primaryKey: ['Supplier ID'],
   columns: [
     { header: 'Supplier ID', expr: 's.id', cls: 'D' },
@@ -127,7 +131,7 @@ export const SUPPLIER_MASTER: BusinessView = {
     { header: 'Created At', expr: ts('s.created_at'), cls: 'B' },
     { header: 'Updated At', expr: ts('s.updated_at'), cls: 'B' },
   ],
-  sources: [{ table: 'suppliers', restrict: 's.id::text = ANY($1)' }],
+  sources: [{ table: 'suppliers', restrict: 's.id::text = ANY($1)', keyPart: 0 }],
   importTargets: [{
     table: 'suppliers',
     pk: ['id'],
@@ -171,6 +175,7 @@ export const USER_MASTER: BusinessView = {
        ) role_names ON TRUE`,
   where: 'u.deleted_at IS NULL',
   orderBy: 'u.id',
+  keyset: [{ expr: 'u.id', type: 'bigint' }],
   primaryKey: ['User ID'],
   columns: [
     { header: 'User ID', expr: 'u.id', cls: 'D' },
@@ -186,7 +191,7 @@ export const USER_MASTER: BusinessView = {
     { header: 'Updated At', expr: ts('u.updated_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'users', restrict: 'u.id::text = ANY($1)' },
+    { table: 'users', restrict: 'u.id::text = ANY($1)', keyPart: 0 },
     { table: 'user_roles', restrict: 'u.id::text IN (SELECT split_part(k, chr(31), 1) FROM unnest($1::text[]) k)' },
     { table: 'roles', restrict: 'EXISTS (SELECT 1 FROM user_roles ur WHERE ur.user_id = u.id AND ur.role_id::text = ANY($1))', fanoutLimit: 200 },
     { table: 'lookups', restrict: 'u.department_id::text = ANY($1)', fanoutLimit: 200 },
@@ -221,6 +226,7 @@ export const LOOKUP_CONFIG: BusinessView = {
   from: 'lookups l LEFT JOIN lookups p ON p.id = l.parent_id',
   where: 'l.deleted_at IS NULL',
   orderBy: 'l.id',
+  keyset: [{ expr: 'l.id', type: 'bigint' }],
   primaryKey: ['Lookup ID'],
   columns: [
     { header: 'Lookup ID', expr: 'l.id', cls: 'D' },
@@ -239,7 +245,7 @@ export const LOOKUP_CONFIG: BusinessView = {
     { header: 'Updated At', expr: ts('l.updated_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'lookups', restrict: '(l.id::text = ANY($1) OR l.parent_id::text = ANY($1))', fanoutLimit: 500 },
+    { table: 'lookups', restrict: '(l.id::text = ANY($1) OR l.parent_id::text = ANY($1))', fanoutLimit: 500, keyPart: 0 },
   ],
   importTargets: [{
     table: 'lookups',
@@ -282,7 +288,12 @@ export const PURCHASE_TYPE_MASTER: BusinessView = {
     { header: 'PO Type', expr: 't.po_type', cls: 'A' },
   ],
   sources: [
-    { table: 'lookups', restrict: "l.category IN ('INDENT_TYPE', 'PO_TYPE', 'GRN_TYPE')" },
+    // The whole (15-row) tab is re-read on any lookup change. The predicate used to
+    // name `l.category`, an alias that exists only INSIDE the derived table `t`, so
+    // every drain touching `lookups` failed this tab with "missing FROM-clause entry
+    // for table l" and it was never updated between full exports. `$1` must still be
+    // referenced (an unused parameter has no type), hence the IS NOT NULL.
+    { table: 'lookups', restrict: '$1::text[] IS NOT NULL', keyPart: 'ALL' },
   ],
   importTargets: [
     {

@@ -6,7 +6,8 @@
  */
 import { Router } from 'express';
 import { z } from 'zod';
-import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder } from '../../db/index.js';
+import { query, queryOne, execute, withTransaction, txQuery, txQueryOne, SqlBuilder } from '../../db/index.js';
+import { env } from '../../config/env.js';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
   parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvIdArray,
@@ -16,6 +17,9 @@ import { requirePermission, invalidateAuthState } from '../../auth/middleware.js
 import { auditIn, actorFrom } from '../../core/audit.js';
 import { hashPassword, checkPasswordStrength } from '../../auth/tokens.js';
 import { assertMayChangeUsers, assertActiveSuperAdminRemains } from './super-admin-guard.js';
+import { invalidateEmployeeCache } from '../../domain/employees.js';
+import { assertMayAssignRoles, assertNotSelf } from '../../auth/privilege-guard.js'; // p2-rbac
+import { syncUserHodDepartments } from './hod-mapping.js';
 
 const router = Router();
 
@@ -60,7 +64,15 @@ const USER_SELECT = `
               FROM user_roles ur JOIN roles r ON r.id = ur.role_id
              WHERE ur.user_id = u.id),
            '[]'::json
-         ) AS roles
+         ) AS roles,
+         COALESCE(
+           (SELECT json_agg(json_build_object('id', hd.id, 'name', hd.name) ORDER BY lower(hd.name))
+              FROM lookups hd
+             WHERE hd.category = 'DEPARTMENT' AND hd.deleted_at IS NULL
+               AND (hd.extra->>'hodUserId') ~ '^[0-9]+$'
+               AND (hd.extra->>'hodUserId')::bigint = u.id),
+           '[]'::json
+         ) AS hod_departments
     FROM users u
     LEFT JOIN lookups d ON d.id = u.department_id`;
 
@@ -92,6 +104,99 @@ router.get(
         activeUsers: Number(counts?.active_count ?? 0),
         inactiveUsers: Number(counts?.inactive_count ?? 0),
       },
+    });
+  }),
+);
+
+/* ── Active Sessions across ERP (Requirement 7.3) ─────────────────────────── */
+
+router.get(
+  '/sessions/all',
+  requirePermission('system.admin'),
+  asyncHandler(async (_req, res) => {
+    const rows = await query(`
+      SELECT s.id, s.user_id, u.employee_id, u.employee_name, u.designation,
+             s.issued_at, s.expires_at, s.ip_address, s.user_agent
+        FROM user_sessions s
+        JOIN users u ON u.id = s.user_id
+       WHERE s.revoked_at IS NULL AND s.expires_at > now()
+       ORDER BY s.issued_at DESC
+       LIMIT 100
+    `);
+    sendOk(res, rows);
+  }),
+);
+
+router.post(
+  '/sessions/:id/revoke',
+  requirePermission('system.admin'),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    await execute('UPDATE user_sessions SET revoked_at = now() WHERE id = $1', [id]);
+    invalidateAuthState();
+    sendOk(res, { success: true, message: 'Session revoked successfully.' });
+  }),
+);
+
+router.get(
+  '/security/overview',
+  requirePermission('system.admin'),
+  asyncHandler(async (_req, res) => {
+    const activeSessionsCount = await queryOne<{ count: string }>(
+      'SELECT COUNT(*)::text AS count FROM user_sessions WHERE revoked_at IS NULL AND expires_at > now()',
+    );
+    const lockedUsers = await query<{
+      id: number;
+      employee_id: string;
+      employee_name: string;
+      failed_login_count: number;
+      locked_until: string;
+    }>(
+      `SELECT id, employee_id, employee_name, failed_login_count, locked_until
+         FROM users
+        WHERE locked_until > now() AND deleted_at IS NULL
+        ORDER BY locked_until DESC`,
+    );
+    const failedLogins24h = await queryOne<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM audit_logs
+        WHERE action = 'LOGIN_FAILED' AND created_at > now() - interval '24 hours'`,
+    );
+    const recentFailedLogins = await query<{
+      id: number;
+      actor_employee_id: string;
+      actor_name: string;
+      ip_address: string;
+      user_agent: string;
+      message: string;
+      created_at: string;
+    }>(
+      `SELECT id, actor_employee_id, actor_name, ip_address, user_agent, message, created_at
+         FROM audit_logs
+        WHERE action = 'LOGIN_FAILED'
+        ORDER BY created_at DESC LIMIT 10`,
+    );
+
+    sendOk(res, {
+      policy: {
+        minLength: 8,
+        maxLength: 128,
+        requireUpper: true,
+        requireLower: true,
+        requireDigit: true,
+        requireSpecial: true,
+        maxFailedLogins: env.MAX_FAILED_LOGINS,
+        lockoutMinutes: env.ACCOUNT_LOCK_MINUTES,
+        accessTokenTtl: env.ACCESS_TOKEN_TTL,
+        refreshTokenDays: env.REFRESH_TOKEN_TTL_DAYS,
+        bcryptRounds: env.BCRYPT_ROUNDS,
+      },
+      stats: {
+        activeSessions: Number(activeSessionsCount?.count ?? 0),
+        lockedAccounts: lockedUsers.length,
+        failedLogins24h: Number(failedLogins24h?.count ?? 0),
+      },
+      lockedUsers,
+      recentFailedLogins,
     });
   }),
 );
@@ -137,6 +242,7 @@ const createSchema = z.object({
   mustChangePassword: z.boolean().default(true),
   isActive: z.boolean().default(true),
   roleIds: z.array(z.coerce.number().int().positive()).min(1, 'Assign at least one role.'),
+  hodDepartmentIds: z.array(z.coerce.number().int().positive()).optional(),
 });
 
 router.post(
@@ -164,6 +270,8 @@ router.post(
       if (roles.some((r) => r.code === 'SUPER_ADMIN') && !req.user!.isSuperAdmin) {
         throw BusinessRuleError('Only a Super Admin can grant the Super Admin role.');
       }
+      // p2-rbac (UM-02): a non-Super-Admin may give a new account only roles whose permissions they hold.
+      await assertMayAssignRoles(tx, req, body.roleIds);
 
       const created = await txQueryOne<{ id: number }>(
         tx,
@@ -184,6 +292,9 @@ router.post(
           [created.id, roleId, req.user!.id],
         );
       }
+      if (body.hodDepartmentIds && body.hodDepartmentIds.length > 0) {
+        await syncUserHodDepartments(tx, created.id, body.employeeName, body.hodDepartmentIds, req.user!.id);
+      }
 
       await auditIn(tx, {
         actor: actorFrom(req), action: 'CREATE', entity: 'user', entityId: created.id,
@@ -192,6 +303,7 @@ router.post(
       });
       return created.id;
     });
+    invalidateEmployeeCache(); // the shared employee list (Requested By, filters) shows the new user at once
 
     sendCreated(res, await queryOne(`${USER_SELECT} WHERE u.id = $1`, [id]));
   }),
@@ -237,6 +349,13 @@ router.put(
       if (id === req.user!.id && req.user!.isSuperAdmin && !roles.some((r) => r.code === 'SUPER_ADMIN')) {
         throw BusinessRuleError('You cannot remove your own Super Admin role.');
       }
+      // p2-rbac (UM-02): nobody changes their own roles, and a role being ADDED must hold only
+      // permissions the actor holds themselves (auth/privilege-guard.ts).
+      const beforeRoleIds = (Array.isArray(before.roles) ? (before.roles as { id: number }[]) : []).map((r) => Number(r.id));
+      const addedRoleIds = body.roleIds.map(Number).filter((r) => !beforeRoleIds.includes(r));
+      const removedRoleIds = beforeRoleIds.filter((r) => !body.roleIds.map(Number).includes(r));
+      if (addedRoleIds.length > 0 || removedRoleIds.length > 0) assertNotSelf(req, id, 'roles');
+      await assertMayAssignRoles(tx, req, addedRoleIds);
 
       // The system must always retain at least one active Super Admin.
       const wasSuper = Array.isArray(before.roles) &&
@@ -263,6 +382,9 @@ router.put(
           [id, roleId, req.user!.id],
         );
       }
+      if (body.hodDepartmentIds !== undefined) {
+        await syncUserHodDepartments(tx, id, body.employeeName, body.hodDepartmentIds, req.user!.id);
+      }
 
       // Deactivating a user must evict their live sessions immediately.
       if (!body.isActive) {
@@ -280,6 +402,7 @@ router.put(
     });
     // Role, status and department changes apply to the user's very next request.
     invalidateAuthState(id);
+    invalidateEmployeeCache();
 
     sendOk(res, await queryOne(`${USER_SELECT} WHERE u.id = $1`, [id]));
   }),
@@ -402,6 +525,7 @@ router.delete(
       });
     });
     invalidateAuthState(id);
+    invalidateEmployeeCache();
 
     sendOk(res, {
       deleted: false,
@@ -411,5 +535,8 @@ router.delete(
     });
   }),
 );
+
+/* p2-integ 2026-11-28: the per-user permission endpoints of the in-place build were removed here;
+ * per-user grants/restrictions are served by /api/v1/admin/user-rights (one model, privilege-guarded, audited). */
 
 export default router;

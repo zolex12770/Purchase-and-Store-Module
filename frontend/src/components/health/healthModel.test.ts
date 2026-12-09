@@ -18,7 +18,9 @@ describe('the data status badge: state → words and colour', () => {
     };
     expect(shown('UP_TO_DATE')).toEqual(['Data up to date', 'success']);
     expect(shown('UPDATING')).toEqual(['Updating', 'info']);
-    expect(shown('ATTENTION')).toEqual(['Needs administrator attention', 'warning']);
+    expect(shown('DELAYED')).toEqual(['Data update delayed', 'warning']);
+    expect(shown('ERROR')).toEqual(['Data update failed', 'danger']);
+    expect(shown('ATTENTION')).toEqual(['Needs administrator attention', 'warning']); // servers before p7/live
     expect(shown('NOT_CONFIGURED')).toEqual(['Automatic updates are off', 'neutral']);
   });
 
@@ -27,6 +29,8 @@ describe('the data status badge: state → words and colour', () => {
     expect(DATA_STATE_LOOK.UPDATING.dot.background).toBe('var(--tone-info-solid)');
     expect(DATA_STATE_LOOK.ATTENTION.dot).toEqual({ background: 'var(--tone-pending-solid)', boxShadow: '0 0 0 3px var(--tone-pending-bg)' });
     expect(DATA_STATE_LOOK.NOT_CONFIGURED.dot.background).toBe('var(--tone-neutral-solid)');
+    expect(DATA_STATE_LOOK.ERROR.dot.background).toBe('var(--tone-danger-solid)');
+    expect(DATA_STATE_LOOK.DELAYED.dot.background).toBe('var(--tone-pending-solid)');
   });
 
   it('never shows the server\'s own text, nor a number', () => {
@@ -51,6 +55,15 @@ describe('the data status badge: state → words and colour', () => {
     expect(dataStatusTip(status('NOT_CONFIGURED', null), false)).toBe('No update has finished yet');
     expect(dataStatusTip(status('UP_TO_DATE'), true)).toMatch(/^Last updated 22 Nov 2026, 10:00 IST\. The latest check did not get through; .* 22 Nov 2026, 10:01 IST\.$/);
     expect(dataStatusTip(undefined, true)).toMatch(/could not be checked/);
+  });
+
+  it('tooltip (p7/live): the newest good read of the sheet, and the plain reason of a non-green state', () => {
+    const checked = { ...status('UP_TO_DATE'), lastCheckedAt: '2026-11-22T05:00:00.000Z' };
+    expect(dataStatusTip(checked, false)).toBe('Last updated 22 Nov 2026, 10:00 IST. Sheet last checked 22 Nov 2026, 10:30 IST');
+    const delayed = { ...status('DELAYED'), lastCheckedAt: null, reason: 'The sheet was last read 47 minutes ago.' };
+    expect(dataStatusTip(delayed, false)).toBe('Last updated 22 Nov 2026, 10:00 IST. The sheet was last read 47 minutes ago');
+    // A reason on a green state is not shown.
+    expect(dataStatusTip({ ...status('UP_TO_DATE'), reason: 'stray' }, false)).toBe('Last updated 22 Nov 2026, 10:00 IST');
   });
 });
 

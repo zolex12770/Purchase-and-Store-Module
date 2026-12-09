@@ -42,7 +42,7 @@ const DIMENSIONS: { key: Dimension; label: string; icon: React.ReactNode; param:
   { key: 'department', label: 'Department',  icon: <Layers size={14} />,    param: 'departmentId',  route: PO_LIST },
   { key: 'costCentre', label: 'Cost Centre', icon: <Landmark size={14} />,  param: 'costCentreId',  route: PO_LIST },
   { key: 'mainGroup',  label: 'Item Group',  icon: <Layers size={14} />,    param: 'mainGroupId',   route: PO_LIST },
-  { key: 'poType',     label: 'PO Type',     icon: <PieIcon size={14} />,   param: 'poTypeId',      route: PO_LIST },
+  { key: 'poType',     label: 'Indent Type', icon: <PieIcon size={14} />,   param: 'poTypeId',      route: PO_LIST },
   { key: 'itemType',   label: 'Item Type',   icon: <Package size={14} />,   param: 'itemTypeId',    route: PO_LIST },
   { key: 'user',       label: 'Created By / User', icon: <User size={14} />, param: 'userId',      route: PO_LIST },
   { key: 'hod',        label: 'HOD',         icon: <UserCheck size={14} />, param: 'hodId',         route: PO_LIST },
@@ -81,7 +81,7 @@ export default function Dashboard() {
     supplierId: filters.supplierId, itemId: filters.itemId,
     departmentId: filters.departmentId, costCentreId: filters.costCentreId,
     poTypeId: filters.poTypeId, indentTypeId: filters.indentTypeId,
-    mainGroupId: filters.mainGroupId, itemTypeId: filters.itemTypeId,
+    mainGroupId: filters.mainGroupId, itemTypeId: filters.itemTypeId, uomId: filters.uomId,
     userId: filters.userId, hodId: filters.hodId, qcStatus: filters.qcStatus,
   });
 
@@ -174,7 +174,7 @@ export default function Dashboard() {
         setFilters={setFilters}
         clearFilters={clearFilters}
         activeCount={activeCount}
-        show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'mainGroup', 'itemType', 'item']}
+        show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'mainGroup', 'itemType', 'item', 'uom']}
       />
 
       {/* ── Headline KPIs ─────────────────────────────────────────────────── */}
@@ -260,7 +260,7 @@ export default function Dashboard() {
 
       {/* ── Trend + ageing ────────────────────────────────────────────────── */}
       {canTrends && (
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(430px, 1fr))', gap: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(430px, 100%), 1fr))', gap: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
         <ChartFrame
           title="Purchase trend"
           subtitle="Ordered value against value actually received"
@@ -342,7 +342,7 @@ export default function Dashboard() {
             ) : (breakdown.data?.data ?? []).length === 0 ? (
               <EmptyState title="No purchase data for these filters" message="Widen the date range or clear some filters." />
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 'var(--sp-5)' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 'var(--sp-5)' }}>
                 <div>
                   <RankBarChart
                     data={breakdown.data!.data}

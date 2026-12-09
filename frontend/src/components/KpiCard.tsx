@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { Children, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { moneyCompact, numberCompact, percent, count } from '../lib/format';
+import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../lib/uomFormat';
 import { useCountUp } from '../lib/useCountUp';
 import { chooseDisplay, compactOf, FIT_RANGES, MISSING_VALUE } from '../lib/kpiFit';
 import { Skeleton, Tooltip } from './ui';
@@ -33,6 +34,7 @@ export interface MetricValue {
   drilldown: string;
   inverse?: boolean;
   value: string | number;
+  byUom?: UomTotalRow[];
   previous?: string | number | null;
   changePct?: number | null;
 }
@@ -57,9 +59,11 @@ const FAMILY: Record<MetricValue['unit'], { rail: string; icon: ReactNode }> = {
 };
 
 function MetricTooltip({ metric }: { metric: MetricValue }) {
+  const uomDetail = metric.unit === 'quantity' ? formatUomTooltip(metric.byUom, 'qty') : undefined;
   return (
     <span className="tooltip-lines">
       <span>{metric.description}</span>
+      {uomDetail && <span><span className="tl-k">By UOM · </span>{uomDetail}</span>}
       {metric.formula && <span><span className="tl-k">Formula · </span>{metric.formula}</span>}
       {metric.source && <span><span className="tl-k">Source · </span>{metric.source}</span>}
     </span>
@@ -166,11 +170,15 @@ export function KpiCard({
   const animated = useCountUp(numeric, Number.isFinite(numeric) && !loading && !error && metric.value !== null && metric.value !== undefined && metric.value !== '');
   // A figure the server did not send is "—", never a formatted 0.
   const missing = metric.value === null || metric.value === undefined || metric.value === '';
+  const hasUomBreakdown = metric.unit === 'quantity' && (metric.byUom?.length ?? 0) > 0;
+  const uomExact = hasUomBreakdown ? formatUomTooltip(metric.byUom, 'qty') : undefined;
   const shown = missing
     ? MISSING_VALUE
-    : Number.isFinite(numeric)
-      ? formatValue(animated, metric.unit)
-      : formatValue(metric.value, metric.unit);
+    : hasUomBreakdown
+      ? formatUomTotals(metric.byUom, 'qty', { maxInline: 2, compact: true })
+      : Number.isFinite(numeric)
+        ? formatValue(animated, metric.unit)
+        : formatValue(metric.value, metric.unit);
 
   const card = (
     <div
@@ -196,7 +204,7 @@ export function KpiCard({
             —<AlertTriangle size={16} style={{ color: 'var(--tone-danger-fg)' }} aria-label="Could not be computed" />
           </span>
         ) : missing ? <span title="Not available" style={{ color: 'var(--text-4)' }}>{MISSING_VALUE}</span>
-          : <FitText text={shown} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
+          : <FitText text={shown} exact={uomExact} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
       </div>
 
       <div className="kpi-foot">

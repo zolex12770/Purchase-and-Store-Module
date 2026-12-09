@@ -9,11 +9,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  Zap, ArrowRight, FileText, CheckCircle2, ShoppingCart, Truck,
+  ArrowRight, FileText, CheckCircle2, ShoppingCart, Truck,
   BarChart3, ShieldCheck, Database, Layers, GitMerge, Filter,
   RefreshCw, ScrollText, HardDriveDownload, Lock, Gauge, Boxes,
 } from 'lucide-react';
 import { useCountUp } from '../lib/useCountUp';
+import { ZolexMark } from '../components/premium/ZolexMark'; // p9
 
 const MODULES = [
   {
@@ -131,8 +132,8 @@ export default function Landing() {
       >
         <div className="row" style={{ maxWidth: 1200, margin: '0 auto', padding: '0 var(--sp-6)', height: 64, gap: 'var(--sp-4)' }}>
           <div className="row" style={{ gap: 10 }}>
-            <span style={{ width: 32, height: 32, borderRadius: 9, background: 'var(--grad-brand)', display: 'grid', placeItems: 'center', boxShadow: 'var(--shadow-sm)' }}>
-              <Zap size={18} color="#fff" strokeWidth={2.5} />
+            <span style={{ width: 32, height: 32, borderRadius: 9, background: 'var(--lux-metal)', display: 'grid', placeItems: 'center', boxShadow: '0 6px 16px -6px rgba(225,29,100,0.7), inset 0 1px 0 rgba(255,255,255,0.45)' }}>
+              <ZolexMark size={20} />
             </span>
             <span>
               <div style={{ fontWeight: 700, fontSize: 'var(--text-lg)', letterSpacing: '0.08em', color: 'var(--brand-800)', lineHeight: 1 }}>
@@ -167,9 +168,9 @@ export default function Landing() {
           style={{
             position: 'absolute', inset: '-20%',
             background:
-              'radial-gradient(40% 44% at 16% 8%, rgba(139,92,246,0.44), transparent 62%),' +
-              'radial-gradient(38% 40% at 84% 22%, rgba(31,160,224,0.36), transparent 62%),' +
-              'radial-gradient(44% 44% at 56% 96%, rgba(238,176,42,0.26), transparent 62%)',
+              'radial-gradient(40% 44% at 16% 8%, rgba(225,29,100,0.42), transparent 62%),' +
+              'radial-gradient(38% 40% at 84% 22%, rgba(220,189,173,0.32), transparent 62%),' +
+              'radial-gradient(44% 44% at 56% 96%, rgba(201,144,47,0.28), transparent 62%)',
             backgroundSize: '190% 190%',
             animation: 'zx-gradient-drift 30s var(--ease) infinite',
           }}
@@ -212,7 +213,7 @@ export default function Landing() {
             Procurement you can<br />
             <span
               style={{
-                background: 'linear-gradient(100deg, var(--gold-300) 0%, var(--violet-300) 52%, var(--sky-300) 100%)',
+                background: 'linear-gradient(100deg, #f3d9a4 0%, #f9a8c9 52%, #fde2ec 100%)',
                 WebkitBackgroundClip: 'text', WebkitTextFillColor: 'transparent', backgroundClip: 'text',
                 color: 'transparent',
               }}
@@ -260,7 +261,7 @@ export default function Landing() {
         title="Every step of purchase-to-store, in one system"
         lead="Six modules that share one data model, one permission system and one definition of the truth."
       >
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(310px, 1fr))', gap: 'var(--sp-5)' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(310px, 100%), 1fr))', gap: 'var(--sp-5)' }}>
           {MODULES.map((m) => (
             <div
               key={m.title}
@@ -391,7 +392,7 @@ export default function Landing() {
           title="Trustworthy where it matters"
           lead="A procurement system is only as good as the guarantees underneath it."
         >
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 'var(--sp-4)' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(280px, 100%), 1fr))', gap: 'var(--sp-4)' }}>
             {CONTROLS.map((c) => (
               <div key={c.title} className="card" style={{ padding: 'var(--sp-5)' }}>
                 <div className="row" style={{ gap: 10, marginBottom: 8 }}>
@@ -429,14 +430,14 @@ export default function Landing() {
       </section>
 
       {/* ── Footer ──────────────────────────────────────────────────────── */}
-      <footer style={{ background: 'var(--brand-900)', color: 'rgba(255,255,255,0.6)', padding: 'var(--sp-8) var(--sp-6)' }}>
+      <footer style={{ background: 'var(--grad-ink)', color: 'rgba(255,255,255,0.6)', padding: 'var(--sp-8) var(--sp-6)' }}>
         <div
           className="row"
           style={{ maxWidth: 1200, margin: '0 auto', gap: 'var(--sp-4)', flexWrap: 'wrap', justifyContent: 'space-between' }}
         >
           <div className="row" style={{ gap: 10 }}>
-            <span style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--grad-accent)', display: 'grid', placeItems: 'center' }}>
-              <Zap size={14} color="#fff" strokeWidth={2.5} />
+            <span style={{ width: 26, height: 26, borderRadius: 7, background: 'var(--lux-metal)', display: 'grid', placeItems: 'center' }}>
+              <ZolexMark size={16} />
             </span>
             <span style={{ fontSize: 'var(--text-sm)' }}>
               <strong style={{ color: '#fff', letterSpacing: '0.06em' }}>ZOLEX</strong>

@@ -16,6 +16,13 @@ import { startSyncScheduler, stopSyncScheduler } from './modules/google-sync/sch
 import { startReplicaScheduler, stopReplicaScheduler } from './modules/google-db/scheduler.js';
 import { startBackupScheduler, stopBackupScheduler } from './modules/admin/backup-scheduler.js';
 import { startInventoryScheduler, stopInventoryScheduler } from './modules/inventory/scheduler.js';
+import { startInventoryDbScheduler, stopInventoryDbScheduler } from './modules/inventory-db/scheduler.js';
+import { startWritebackScheduler, stopWritebackScheduler } from './modules/sheet-writeback/worker.js';
+import { startInventoryWritebackScheduler, stopInventoryWritebackScheduler } from './modules/inventory-writeback/worker.js';
+import { startFmsWritebackScheduler, stopFmsWritebackScheduler } from './modules/fms-writeback/worker.js';
+import { startPoDataScheduler, stopPoDataScheduler } from './modules/po-data-writeback/worker.js';
+import { startFmsCloseScheduler, stopFmsCloseScheduler } from './modules/fms-close/scheduler.js';
+import { startJobWorkScheduler, stopJobWorkScheduler } from './modules/job-work/scheduler.js';
 
 const BANNER = `
   ███████╗ ██████╗ ██╗     ███████╗██╗  ██╗
@@ -57,8 +64,9 @@ async function bootstrap(): Promise<void> {
   }
 
   const app = createApp();
-  const server = app.listen(env.PORT, () => {
-    logger.info(`API ready    : http://localhost:${env.PORT}/api/v1`);
+  // p2-sec: HOST binds one address (an isolated bench: 127.0.0.1); unset, every interface as before.
+  const onListening = () => {
+    logger.info(`API ready    : http://${env.HOST ?? 'localhost'}:${env.PORT}/api/v1${env.HOST ? '' : ' (all interfaces)'}`);
     logger.info(`Health       : http://localhost:${env.PORT}/api/v1/health`);
     logger.info(`Frontend     : ${env.FRONTEND_URL}`);
     // A wrong value here is otherwise silent: every user keyed on one proxy address.
@@ -68,7 +76,8 @@ async function bootstrap(): Promise<void> {
     // password on every non-production start. A newly created bootstrap account's
     // first password is BOOTSTRAP_ADMIN_PASSWORD, or the generated one in
     // <data root>/bootstrap-admin-password.txt (seed.ts bootstrapPassword).
-  });
+  };
+  const server = env.HOST ? app.listen(env.PORT, env.HOST, onListening) : app.listen(env.PORT, onListening);
 
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
@@ -83,6 +92,19 @@ async function bootstrap(): Promise<void> {
   startBackupScheduler();
   // After the business-sheet scheduler: its runs are timed from the same start.
   await startInventoryScheduler();
+  // p3-invsheet: off unless GOOGLE_INV_DB_SPREADSHEET_ID + GOOGLE_INV_DB_SYNC_ENABLED=true (config.ts).
+  startInventoryDbScheduler();
+  // p4-writeback: ERP changes -> business sheet (Requisition, Item Master, Supplier Master, Cost Center).
+  await startWritebackScheduler();
+  // Migration 080: ERP stock movements -> inventory workbooks (writes only once switched on by the owner).
+  await startInventoryWritebackScheduler();
+  // Migration 105: ERP Indent/PO/GRN -> Purchase FMS / Store GRN (writes nothing until fms_writeback.enabled).
+  startFmsWritebackScheduler();
+  startPoDataScheduler();
+  // p7/close (migration 115): Purchase FMS column BE = CLOSE -> indent line closed; only while fms_close.enabled.
+  startFmsCloseScheduler();
+  // Spreadsheets [9, 11, 12, 13]: periodic Job Work 3-sheet ingest + replica spreadsheet mirror while Live Sync is ON.
+  startJobWorkScheduler();
 
   /* ── Graceful shutdown ─────────────────────────────────────────────────── */
   let shuttingDown = false;
@@ -91,9 +113,16 @@ async function bootstrap(): Promise<void> {
     shuttingDown = true;
     logger.info(`${signal} received — shutting down.`);
     stopSyncScheduler();
+    stopWritebackScheduler();
+    stopInventoryWritebackScheduler();
+    stopFmsWritebackScheduler();
+    stopPoDataScheduler();
+    stopFmsCloseScheduler();
+    stopJobWorkScheduler();
   stopReplicaScheduler();
     stopBackupScheduler();
     stopInventoryScheduler();
+    stopInventoryDbScheduler();
     server.close(() => logger.info('HTTP server closed.'));
     // Let in-flight requests drain before the database goes away.
     setTimeout(() => {

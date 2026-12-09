@@ -8,6 +8,7 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, type ReactNode } from 'react';
 import {
   api, setAccessToken, setUnauthenticatedHandler, setPasswordChangeRequiredHandler, resetRefreshState, refreshSession, ApiError,
+  setTwoFactorEnrollmentRequiredHandler,
 } from './api';
 
 export interface CurrentUser {
@@ -23,19 +24,42 @@ export interface CurrentUser {
   roles: string[];
   permissions: string[];
   mustChangePassword: boolean;
+  /** p2-auth: the account signs in with an authenticator code as well. */
+  twoFactorEnabled?: boolean;
+  /** p2-auth: the role requires two-factor authentication and the account has not enrolled yet. */
+  twoFactorEnrollmentRequired?: boolean;
+}
+
+/** p2-auth: the password was right and the account uses two-factor authentication. */
+export interface TwoFactorChallenge {
+  twoFactorRequired: true;
+  challengeToken: string;
+  methods: string[];
+  expiresAt: string;
+}
+
+export function isTwoFactorChallenge(v: unknown): v is TwoFactorChallenge {
+  return typeof v === 'object' && v !== null && (v as { twoFactorRequired?: unknown }).twoFactorRequired === true;
 }
 
 interface AuthState {
   user: CurrentUser | null;
   loading: boolean;
-  signIn: (employeeId: string, password: string) => Promise<CurrentUser>;
+  /** Resolves to the signed-in user, or to the second step when the account uses two-factor authentication. */
+  signIn: (employeeId: string, password: string) => Promise<CurrentUser | TwoFactorChallenge>;
+  /** p2-auth: completes a two-factor sign-in with an authenticator code or a recovery code. */
+  completeTwoFactor: (challengeToken: string, input: { code?: string; recoveryCode?: string }) => Promise<{ user: CurrentUser; recoveryCodesLeft?: number }>;
   signOut: () => Promise<void>;
   refreshUser: () => Promise<void>;
   /**
    * Ends every session (the server revokes them all). With `continueAs` — the
-   * signed-in Employee ID — it then signs straight back in with the new password.
+   * signed-in Employee ID — it then signs straight back in with the new password
+   * (an account with two-factor authentication gets `onTwoFactor` with the next step).
    */
-  changePassword: (currentPassword: string, newPassword: string, options?: { continueAs?: string }) => Promise<string>;
+  changePassword: (
+    currentPassword: string, newPassword: string,
+    options?: { continueAs?: string; onTwoFactor?: (challenge: TwoFactorChallenge) => void },
+  ) => Promise<string>;
   can: (...permissions: string[]) => boolean;
   canAny: (...permissions: string[]) => boolean;
   isSuperAdmin: boolean;
@@ -93,16 +117,35 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => setPasswordChangeRequiredHandler(null);
   }, []);
 
-  const signIn = useCallback(async (employeeId: string, password: string) => {
-    const res = await api.post<{ accessToken: string; user: CurrentUser }>('/auth/login', {
+  // p2-auth: a 403 TWO_FACTOR_ENROLLMENT_REQUIRED means the role now requires two-factor
+  // authentication; the sign-in screen's enrolment step takes over (App.tsx RequireAuth).
+  useEffect(() => {
+    setTwoFactorEnrollmentRequiredHandler(() => setUser((u) => (u && !u.twoFactorEnrollmentRequired ? { ...u, twoFactorEnrollmentRequired: true } : u)));
+    return () => setTwoFactorEnrollmentRequiredHandler(null);
+  }, []);
+
+  const signIn = useCallback(async (employeeId: string, password: string): Promise<CurrentUser | TwoFactorChallenge> => {
+    const res = await api.post<{ accessToken: string; user: CurrentUser } | TwoFactorChallenge>('/auth/login', {
       employeeId,
       password,
     });
+    // p2-auth: the password alone opens no session for an account with two-factor authentication.
+    if (isTwoFactorChallenge(res)) return res;
     setAccessToken(res.accessToken);
     // A fresh sign-in re-arms token refresh after any previous failure.
     resetRefreshState();
     setUser(res.user);
     return res.user;
+  }, []);
+
+  const completeTwoFactor = useCallback(async (challengeToken: string, input: { code?: string; recoveryCode?: string }) => {
+    const res = await api.post<{ accessToken: string; user: CurrentUser; recoveryCodesLeft?: number }>('/auth/login/2fa', {
+      challengeToken, ...input,
+    });
+    setAccessToken(res.accessToken);
+    resetRefreshState();
+    setUser(res.user);
+    return { user: res.user, recoveryCodesLeft: res.recoveryCodesLeft };
   }, []);
 
   const signOut = useCallback(async () => {
@@ -116,7 +159,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const changePassword = useCallback(async (
-    currentPassword: string, newPassword: string, options: { continueAs?: string } = {},
+    currentPassword: string, newPassword: string,
+    options: { continueAs?: string; onTwoFactor?: (challenge: TwoFactorChallenge) => void } = {},
   ) => {
     const res = await api.post<{ message: string }>('/auth/change-password', {
       currentPassword,
@@ -129,7 +173,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // on a new session rather than being sent back to the sign-in form. The
       // signed-in user stays in place meanwhile, so that screen does not flash.
       try {
-        await signIn(options.continueAs, newPassword);
+        const next = await signIn(options.continueAs, newPassword);
+        if (isTwoFactorChallenge(next)) {
+          // p2-auth: the new session needs the authenticator code too.
+          setUser(null);
+          options.onTwoFactor?.(next);
+        }
         return res.message;
       } catch {
         /* the password is changed regardless — they sign in with it themselves */
@@ -155,6 +204,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       loading,
       signIn,
+      completeTwoFactor,
       signOut,
       refreshUser: loadUser,
       changePassword,
@@ -162,7 +212,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       canAny,
       isSuperAdmin: (user?.roles ?? []).includes('SUPER_ADMIN'),
     }),
-    [user, loading, signIn, signOut, loadUser, changePassword, can, canAny],
+    [user, loading, signIn, completeTwoFactor, signOut, loadUser, changePassword, can, canAny],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

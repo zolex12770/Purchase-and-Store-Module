@@ -188,20 +188,22 @@ describe('a database error in one row', () => {
   });
 
   it("keeps a failed row's earlier issues open, and closes them once the row is fixed", async () => {
-    const header = ['Item Code', 'Item Description', 'Unit', 'GST Rate'];
+    const header = ['Item Code', 'Item Description', 'Unit', 'GST Rate', 'Min'];
     const first = await sync('Item Master', [
       header,
-      ['TSH-ITEM-A', 'Row isolation item A', 'Nos', '18'],
-      ['TSH-ITEM-B', 'Row isolation item B', '12', '18'],
+      ['TSH-ITEM-A', 'Row isolation item A', 'Nos', '18', ''],
+      ['TSH-ITEM-B', 'Row isolation item B', '12', '18', ''],
     ]);
     expect(first.sheets[0]).toMatchObject({ inserted: 2, rejected: 0 });
     expect((await openIssues('Item Master')).map((i) => `${i.row_number} ${i.error_code}`)).toEqual(['3 INVALID_UNIT']);
 
-    // GST Rate 123456 does not fit its column (NUMERIC(6,2)): the update of row 3 fails.
+    // Min 123456789012345678 does not fit its column (NUMERIC(18,4)): the update of row 3 fails.
+    // (p3-items: a GST cell that is no GST rate is refused before the database now - an
+    // INVALID_GST warning - so the database error is provoked through Min instead.)
     const second = await sync('Item Master', [
       header,
-      ['TSH-ITEM-A', 'Row isolation item A', 'Nos', '18'],
-      ['TSH-ITEM-B', 'Row isolation item B changed', '12', '123456'],
+      ['TSH-ITEM-A', 'Row isolation item A', 'Nos', '18', ''],
+      ['TSH-ITEM-B', 'Row isolation item B changed', '12', '18', '123456789012345678'],
     ]);
     expect(second.sheets[0]).toMatchObject({ rowsRead: 2, inserted: 0, updated: 0, skipped: 1, rejected: 1 });
     expect((await openIssues('Item Master')).map((i) => `${i.row_number} ${i.error_code}`))
@@ -214,8 +216,8 @@ describe('a database error in one row', () => {
 
     const third = await sync('Item Master', [
       header,
-      ['TSH-ITEM-A', 'Row isolation item A', 'Nos', '18'],
-      ['TSH-ITEM-B', 'Row isolation item B changed', 'Nos', '12'],
+      ['TSH-ITEM-A', 'Row isolation item A', 'Nos', '18', ''],
+      ['TSH-ITEM-B', 'Row isolation item B changed', 'Nos', '12', ''],
     ]);
     expect(third.status).toBe('SUCCESS');
     expect(third.sheets[0]).toMatchObject({ updated: 1, skipped: 1, rejected: 0, issuesResolved: 2 });

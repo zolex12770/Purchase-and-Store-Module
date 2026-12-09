@@ -174,3 +174,38 @@ describe('the business-sheet sync refuses numbers the ERP issued', () => {
     expect(engine.normalizeDocNo('IND-20261022-0001')).toBe('IND-20261022-0001');
   });
 });
+
+describe('p12: the ERP\'s own documents mirrored back to the sheet are skipped, not refused', () => {
+  it('a row with an ERP document\'s number, FY and one of its item codes is skipped; another item is still refused', async () => {
+    const ino = `ZI/${T}M/0001`;
+    const pno = `Z/${T}M/00001`;
+    const code = `MIR-${T}`;
+    const itemId = (await query<{ id: string }>(
+      `INSERT INTO items (item_code, item_description) VALUES ($1, $2) RETURNING id`, [code, `Mirrored item ${T}`]))[0]!.id;
+    const ih = (await query<{ id: string }>(
+      `INSERT INTO purchase_indent_headers (indent_no, indent_date, status, created_by) VALUES ($1, CURRENT_DATE, 'APPROVED', $2) RETURNING id`, [ino, adminId]))[0]!.id;
+    await query(`INSERT INTO purchase_indent_lines (indent_id, line_no, item_id, item_code, item_description, indent_qty) VALUES ($1, 1, $2, $3, 'Mirrored', 5)`, [ih, itemId, code]);
+    const ph = (await query<{ id: string }>(
+      `INSERT INTO purchase_order_headers (po_no, po_date, supplier_id, status, created_by) VALUES ($1, CURRENT_DATE, $2, 'OPEN', $3) RETURNING id`, [pno, supplierId, adminId]))[0]!.id;
+    await query(`INSERT INTO purchase_order_lines (po_id, line_no, item_id, item_code, item_description, po_qty, rate) VALUES ($1, 1, $2, $3, 'Mirrored', 5, 20)`, [ph, itemId, code]);
+    const today = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date());
+    const indentTab = [
+      ['Indent No', 'Date', 'Indent Type', 'Item Code', 'Item Description', 'Indent Qty', 'UOM', 'Department'],
+      [ino, today, '', code, 'Mirrored', '5', 'NOS', ''], // the ERP indent's own line: skipped
+      [ino, today, '', `OTHER-${T}`, 'Not on the ERP indent', '5', 'NOS', ''], // not its line: refused
+    ];
+    const poTab = [
+      ['Po no', 'Date', 'Po type', 'Item Code', 'Item Description', 'Po qty', 'Rate/pc', 'Supplier', 'Indent No'],
+      [pno, today, '', code, 'Mirrored', '5', '20', `Cutover test supplier ${T}`, ino], // the ERP PO's own line: skipped
+    ];
+    const reader = async (sheet: string) => (sheet === 'Purchase Indent' ? indentTab : sheet === 'Purchase Order' ? poTab : []);
+    const res = await engine.runSync({ trigger: 'MANUAL', sheets: ['Purchase Indent', 'Purchase Order'], reader });
+    const found = await query<{ sheet_name: string; row_number: number; error_code: string }>(
+      `SELECT sheet_name, row_number, error_code FROM google_sync_errors WHERE job_id = $1 AND (business_key LIKE $2 OR business_key LIKE $3) ORDER BY 1, 2`,
+      [res.jobId, `${ino}%`, `${pno}%`]);
+    expect(found.map((e) => [e.sheet_name, e.row_number, e.error_code])).toEqual([['Purchase Indent', 3, 'INDENT_NUMBER_ISSUED_BY_ERP']]);
+    // Nothing was added to the ERP documents.
+    expect((await query(`SELECT 1 FROM purchase_indent_lines WHERE indent_id = $1`, [ih])).length).toBe(1);
+    expect((await query(`SELECT 1 FROM purchase_order_lines WHERE po_id = $1`, [ph])).length).toBe(1);
+  });
+});

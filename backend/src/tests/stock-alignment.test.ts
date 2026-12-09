@@ -106,6 +106,9 @@ beforeAll(async () => {
   await runMigrations({ silent: true });
   await seedSystem();
   query = db.query as Q;
+  // p2-sec: these tests exercise the sync itself, which runs only while Live Sync (google_sync.enabled,
+  // seeded OFF) is ON since commit f0d5d1c. The OFF refusal is pinned in its own test.
+  await query(`UPDATE app_settings SET value = 'true'::jsonb WHERE key = 'google_sync.enabled'`);
   syncCategory = engine.syncCategoryFromSheet;
   rangesFor = engine.rangesFor;
   expectedHeaders = (await import('../modules/inventory/sheet-model.js')).expectedHeaders;

@@ -24,21 +24,27 @@ describe('who may act on a requisition (the server\'s assertOwnRequisition and H
     expect(mayChangeRequisition(doc, superAdmin)).toBe(true);
   });
 
-  it('submitting is the raiser\'s (or a Super Admin\'s); deciding is the HOD\'s (or a Super Admin\'s)', () => {
+  it('submitting is the raiser\'s (or a Super Admin\'s); deciding follows the server\'s viewer_may_decide', () => {
     expect(maySubmitRequisition(doc, raiser)).toBe(true);
     expect(maySubmitRequisition(doc, hod)).toBe(false);
     expect(maySubmitRequisition(doc, superAdmin)).toBe(true);
-    expect(mayDecideRequisition(doc, hod)).toBe(true);
-    expect(mayDecideRequisition(doc, raiser)).toBe(false);
-    expect(mayDecideRequisition(doc, superAdmin)).toBe(true);
+    // Owner rule 2026-12-01: any HOD (whatever the department) decides; the server says who, per row.
+    const decidable = { ...doc, viewer_may_decide: true };
+    expect(mayDecideRequisition(decidable, hod)).toBe(true);
+    expect(mayDecideRequisition(decidable, superAdmin)).toBe(true);
+    expect(mayDecideRequisition(doc, hod)).toBe(false); // no server answer: nothing offered
   });
 
-  it('an HOD may not approve a requisition they raised; a Super Admin may', () => {
-    const own = { requester_user_id: 9, hod_user_id: 9 };
+  it('own requisitions follow the server too: an HOD / Admin / Super Admin may decide them, anyone else not', () => {
+    // Owner, second instruction of 2026-12-01: the server sends viewer_may_decide true on one's own row
+    // only for an HOD, Admin or Super Admin.
+    const own = { requester_user_id: 9, hod_user_id: 9, viewer_may_decide: true };
     expect(mayDecideRequisition(own, hod)).toBe(true);
-    expect(mayApproveRequisition(own, hod)).toBe(false);
-    expect(mayApproveRequisition({ requester_user_id: 1, hod_user_id: 9 }, superAdmin)).toBe(true);
-    expect(mayApproveRequisition(doc, hod)).toBe(true);
+    expect(mayApproveRequisition(own, hod)).toBe(true);
+    const raisedBySuperAdmin = { requester_user_id: 5, hod_user_id: 9, created_by: superAdmin.id, viewer_may_decide: true };
+    expect(mayApproveRequisition(raisedBySuperAdmin, superAdmin)).toBe(true);
+    const ownOfAGrantee = { requester_user_id: 9, hod_user_id: 3, viewer_may_decide: false };
+    expect(mayApproveRequisition(ownOfAGrantee, hod)).toBe(false);
   });
 
   it('compares ids as numbers, and matches nobody against a missing HOD or user', () => {

@@ -6,6 +6,7 @@
  */
 import { getDatabase, type Queryable, type Database } from './driver.js';
 import { noteTransactionCommitted, getCurrentClaimId } from '../core/request-scope.js';
+import { applyActorToTransaction, currentActor } from '../core/actor-context.js';
 
 export { getDatabase, closeDatabase, databaseLabel, type Queryable, type Database } from './driver.js';
 
@@ -39,7 +40,10 @@ export async function execute(sql: string, params: unknown[] = []): Promise<numb
 export async function withTransaction<T>(fn: (tx: Queryable) => Promise<T>): Promise<T> {
   const db: Database = await getDatabase();
   const claimId = getCurrentClaimId();
+  const actor = currentActor();
   const result = await db.transaction(async (tx) => {
+    // Document History (migration 069): who acts and from where, for this transaction only.
+    await applyActorToTransaction(tx, actor);
     const res = await fn(tx);
     if (claimId) {
       await tx.query(`UPDATE idempotency_keys SET state = 'UNCERTAIN' WHERE id = $1`, [claimId]);

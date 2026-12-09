@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
+import { typeLookup } from './type-lookups.js';
 
 process.env.NODE_ENV = 'test';
 process.env.SEED_DEMO_DATA = 'false';
@@ -96,8 +97,8 @@ beforeAll(async () => {
       .send({ code, name });
     return res.body.data.id as number;
   };
-  indentTypeId = await mk('INDENT_TYPE', 'TREG', 'Test Regular');
-  poTypeId = await mk('PO_TYPE', 'TSTD', 'Test Standard');
+  indentTypeId = await typeLookup('INDENT_TYPE', 'TREG', 'Test Regular');
+  poTypeId = await typeLookup('PO_TYPE', 'TSTD', 'Test Standard');
   departmentId = await mk('DEPARTMENT', 'TDEPT', 'Test Department');
   costCentreId = await mk('COST_CENTRE', 'TCC', 'Test Cost Centre');
 
@@ -249,7 +250,9 @@ describe('indent → PO quantity control (ADR-005, SRS §11.3)', () => {
       }],
     });
 
-    expect(res.status).toBe(422);
+    // Owner rule 3-Dec-2026 (migration 121): refused unless the excess is confirmed with a reason; nothing saved.
+    expect(res.status).toBe(409);
+    expect(res.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
     expect(res.body.error.message).toMatch(/only .* remains eligible/i);
   });
 
@@ -306,8 +309,9 @@ describe('indent → PO quantity control (ADR-005, SRS §11.3)', () => {
     const [first, second] = await Promise.all([attempt(), attempt()]);
     const statuses = [first.status, second.status].sort();
 
-    // Exactly one may succeed: 70 + 70 = 140 exceeds the 100 available.
-    expect(statuses).toEqual([201, 422]);
+    // Exactly one may succeed: 70 + 70 = 140 exceeds the 100 available, and neither confirmed an
+    // excess (owner rule 3-Dec-2026: 409 EXCESS_CONFIRMATION_REQUIRED, nothing saved).
+    expect(statuses).toEqual([201, 409]);
 
     const after = await request(app).get(`/api/v1/indents/${indentId}`).set(auth(adminToken));
     const l = after.body.data.lines[0];
@@ -462,7 +466,7 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
     expect(Number(detail.body.data.lines[0].po_qty)).toBe(150);
   });
 
-  it('keeps a PARTIALLY_RECEIVED PO editable, and a COMPLETED one locked', async () => {
+  it('keeps a PARTIALLY_RECEIVED PO editable (a received value change is confirmed), and a COMPLETED one amendable only with a reason', async () => {
     const poId = await createIssuedPo([{ itemId: itemAId, poQty: '20', rate: '50' }]);
     const poLine = (await poItemsFor(poId))[0]!;
     await request(app).post('/api/v1/grn').set(auth(adminToken))
@@ -475,7 +479,14 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
       supplierId, poTypeId,
       lines: [{ id: poLine.po_line_id, itemId: itemAId, poQty: '25', rate: '52', discountPct: '0', sources: [] }],
     });
-    expect(editWhilePartial.status).toBe(200);
+    // The rate change touches the value of the 10 already received: confirmation first, nothing saved.
+    expect(editWhilePartial.status).toBe(409);
+    expect(editWhilePartial.body.error.details.rule).toBe('RECEIVED_VALUE_CONFIRMATION_REQUIRED');
+    const confirmedPartial = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken)).send({ deliveryDate: '2099-12-31',
+      supplierId, poTypeId, confirmReceivedValueChange: true,
+      lines: [{ id: poLine.po_line_id, itemId: itemAId, poQty: '25', rate: '52', discountPct: '0', sources: [] }],
+    });
+    expect(confirmedPartial.status, JSON.stringify(confirmedPartial.body)).toBe(200);
 
     // Receive the rest so it completes, then editing must be refused.
     const updatedLine = (await poItemsFor(poId, 'all'))[0]!;
@@ -489,7 +500,9 @@ describe('editing an already-issued PO (OPEN / PARTIALLY_RECEIVED stay editable)
       lines: [{ id: updatedLine.po_line_id, itemId: itemAId, poQty: '99', rate: '50', discountPct: '0', sources: [] }],
     });
     expect(editWhileComplete.status).toBe(422);
-    expect(editWhileComplete.body.error.message).toMatch(/completed.*can no longer be edited/i);
+    expect(JSON.stringify(editWhileComplete.body.error)).toContain('amendReason');
+    detail = await request(app).get(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken));
+    expect(detail.body.data.status).toBe('COMPLETED');
   });
 });
 
@@ -533,7 +546,9 @@ describe('GRN receipt control (SRS §12)', () => {
     const res = await request(app).post('/api/v1/grn').set(auth(adminToken))
       .send({ mode: 'PO', post: true, lines: [{ poLineId, grnQty: '11' }] });
 
-    expect(res.status).toBe(422);
+    // Owner rule 3-Dec-2026 (migration 121): refused unless the excess is confirmed with a reason; nothing saved.
+    expect(res.status).toBe(409);
+    expect(res.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
     expect(res.body.error.message).toMatch(/only .* is outstanding/i);
   });
 
@@ -566,7 +581,8 @@ describe('GRN receipt control (SRS §12)', () => {
         .send({ mode: 'PO', post: true, lines: [{ poLineId, grnQty: '80' }] });
 
     const [a, b] = await Promise.all([attempt(), attempt()]);
-    expect([a.status, b.status].sort()).toEqual([201, 422]);
+    // The second finds 20 outstanding and asks for an excess confirmation it does not carry (owner rule 3-Dec-2026).
+    expect([a.status, b.status].sort()).toEqual([201, 409]);
 
     const po = await request(app).get(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken));
     expect(Number(po.body.data.total_received_qty)).toBe(80);
@@ -1199,13 +1215,18 @@ describe('approval workflow (SRS §10)', () => {
     expect(detail.body.data.rejection_reason).toBe('Budget not sanctioned');
   });
 
-  it('protects an approved indent from editing', async () => {
+  it('amends an approved indent only with a reason (owner 2026-12-05): refused without one; a Super Admin amendment keeps it approved', async () => {
     const { indentId } = await createApprovedIndent(itemAId, 10);
-    const res = await request(app).put(`/api/v1/indents/${indentId}`).set(auth(adminToken))
+    const byHead = await request(app).put(`/api/v1/indents/${indentId}`).set(auth(headToken))
       .send({ indentTypeId, requiredByDate, departmentId, costCentreId, lines: [{ itemId: itemAId, indentQty: '999' }] });
+    expect(byHead.status).toBe(422);
+    expect(JSON.stringify(byHead.body.error)).toContain('amendReason');
 
-    expect(res.status).toBe(422);
-    expect(res.body.error.message).toMatch(/can no longer be edited/i);
+    const res = await request(app).put(`/api/v1/indents/${indentId}`).set(auth(adminToken))
+      .send({ indentTypeId, requiredByDate, departmentId, costCentreId, amendReason: 'Quantity confirmed by the department',
+        lines: [{ itemId: itemAId, indentQty: '999' }] });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.data.status).toBe('APPROVED');
   });
 
   it('completes a full reject -> reopen -> re-edit -> resubmit -> reapprove cycle, repeatably', async () => {
@@ -1270,13 +1291,19 @@ describe('approval workflow (SRS §10)', () => {
     expect(detail.body.data.lines).toHaveLength(2);
     expect(Number(detail.body.data.lines.find((l: { item_id: number }) => l.item_id === itemAId)!.indent_qty)).toBe(7);
 
-    // An authorised approver (indent.approve, no indent.edit assumption) can
-    // ALSO adjust it while reviewing — remove the second line back out.
+    // Owner 2026-12-04: once created, only a Super Admin edits it; an approver (Purchase Head)
+    // reviewing it is refused (an HOD/Admin edits only after unapproving it).
     const editedByHead = await request(app).put(`/api/v1/indents/${id}`).set(auth(headToken)).send({
       indentTypeId, requiredByDate, departmentId, costCentreId, submit: false,
       lines: [{ itemId: itemAId, indentQty: '7' }],
     });
-    expect(editedByHead.status).toBe(200);
+    expect(editedByHead.status).toBe(403);
+    expect(editedByHead.body.error.message).toMatch(/only a Super Admin/i);
+    const editedBySuperAdmin = await request(app).put(`/api/v1/indents/${id}`).set(auth(adminToken)).send({
+      indentTypeId, requiredByDate, departmentId, costCentreId, submit: false,
+      lines: [{ itemId: itemAId, indentQty: '7' }],
+    });
+    expect(editedBySuperAdmin.status).toBe(200);
     detail = await request(app).get(`/api/v1/indents/${id}`).set(auth(adminToken));
     expect(detail.body.data.status).toBe('PENDING_APPROVAL');
     expect(detail.body.data.lines).toHaveLength(1);
@@ -1443,8 +1470,9 @@ describe('approval workflow (SRS §10)', () => {
 
     const unapprove = await request(app).post(`/api/v1/indents/${indentId}/unapprove`).set(auth(headToken)).send({});
     expect(unapprove.status).toBe(422);
-    expect(unapprove.body.error.message).toMatch(/already been converted into one or more purchase orders/i);
-    expect(unapprove.body.error.message).toMatch(/unapproved/i);
+    // Owner 2026-12-04: the purchase order is named, and unapproved first.
+    expect(unapprove.body.error.message).toContain(String(poRes.body.data.po_no));
+    expect(unapprove.body.error.message).toMatch(/Unapprove that purchase order first/i);
 
     // Status must remain APPROVED — the refused attempt must not have partially applied.
     detail = await request(app).get(`/api/v1/indents/${indentId}`).set(auth(adminToken));
@@ -1809,9 +1837,10 @@ describe('GRN edit lifecycle (pin-point: Store Manager must be able to edit a po
     expect(ok.status).toBe(200);
     expect(Number((await poLineOf(poId)).received_qty)).toBe(100);
 
-    // 71 exceeds the PO — correctly refused, with the real reason.
+    // 71 exceeds the PO — correctly refused without a confirmed excess (owner rule 3-Dec-2026), with the real reason.
     const tooMuch = await editQty(grnId, grnLineId, poLineId, '71');
-    expect(tooMuch.status).toBe(422);
+    expect(tooMuch.status).toBe(409);
+    expect(tooMuch.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
     expect(tooMuch.body.error.message).toMatch(/outstanding/i);
     // The refusal changed nothing.
     expect(Number((await poLineOf(poId)).received_qty)).toBe(100);
@@ -2053,10 +2082,12 @@ describe('PO-specific item specification (Purchase Module pin-point, Point 2)', 
     const eligible = await request(app).get(`/api/v1/indents/eligible-lines?indentId=${indentId}`).set(auth(adminToken));
     expect(Number(eligible.body.data[0].pending_qty)).toBe(15);
 
-    // 3. The quantity rule itself is untouched: more than the indent holds is still refused.
+    // 3. The quantity rule itself is untouched: more than the indent holds is still refused unless the
+    //    excess is confirmed with a reason (owner rule 3-Dec-2026: 409 EXCESS_CONFIRMATION_REQUIRED).
     const tooMuch = await request(app).put(`/api/v1/purchase-orders/${poId}`).set(auth(adminToken))
       .send({ deliveryDate: '2099-12-31', supplierId, poTypeId, lines: [lineBody('41', '41', 'Corrected after issue')] });
-    expect(tooMuch.status).toBe(422);
+    expect(tooMuch.status).toBe(409);
+    expect(tooMuch.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
     expect(await indentStatus()).toBe('APPROVED');         // the refused save changed nothing
   });
 });

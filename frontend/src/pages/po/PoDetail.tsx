@@ -5,19 +5,26 @@
  * indent lines, and "where did it go?" by listing the goods receipts against it —
  * the full drill-down chain §14 requires.
  */
-import { useState, useRef } from 'react';
-import { useParams, useNavigate, useLocation } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMemo, useState } from 'react';
+import { Link, useParams, useNavigate, useLocation } from 'react-router-dom';
+import { useQuery, useQueryClient, useMutation } from '@tanstack/react-query';
 import {
-  ArrowLeft, Pencil, Send, Ban, Eye, Download, Printer, Truck, Trash2, Lock, GitMerge, FileText, AlertTriangle, ArrowRight,
+  ArrowLeft, Pencil, Send, Ban, Truck, Trash2, Lock, GitMerge, FileText, AlertTriangle, ArrowRight,
+  LockOpen, RotateCcw,
 } from 'lucide-react';
-import { api, fetchHtml, downloadFile } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import { ItemHistoryModal, ItemHistoryButton } from '../../components/ItemHistoryModal';
+import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal'; // p2-docs
+import { DocumentActionBar, EmbeddedDocumentPreview } from '../../components/DocumentActionBar';
+import { UrsDialog } from '../../components/UrsDialog';
+import {
+  createUrs, emptyUrs, emptyUrsLabels, lineNeedsUrs, useNewItemsCheck, type UrsInput, type UrsView,
+} from '../../lib/urs';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import {
-  Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog, DetailItem, DetailGrid, LoadingBlock, ErrorState, ProgressBar, Modal,
+  Banner, Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog, DetailItem, DetailGrid, LoadingBlock, ErrorState, ProgressBar, Segmented,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
 import { HelpStrip, StepBar } from '../../components/simple';
@@ -25,8 +32,16 @@ import { useSubmitOnce } from '../../lib/submission';
 import { sourceModeLabel, type SavedPoState } from '../../lib/poFromIndent';
 import { countWords } from '../../lib/pickSelection';
 import { StoreReceiptBanners } from '../../components/ReceiptEvidence';
+import { PoTermsCard } from '../../components/terms/PoTermsCard';
 import { money, qty, formatDate, formatDateTime, count, text, percent } from '../../lib/format';
+import { withFy } from '../../lib/financialYear';
+import { FyBadge } from '../../components/FyBadge';
+import { WorkflowTracker } from '../../components/WorkflowTracker';
+import { poReceiptPoIds, poStages } from '../../lib/workflowStages';
+import { useWorkflowReceipts } from '../../lib/useWorkflowReceipts';
 import type { StoreReceiptAwaitingLink, StoreSheetReceipt } from '../../lib/receiptEvidence';
+import { BASE_CURRENCY, foreignRateFromInr, foreignText, rateLabel, rateValue } from '../../lib/currencies';
+import { vendorsFromServer, vendorsSummary } from '../../lib/poVendors';
 
 interface PoSource {
   source_id: number;
@@ -45,6 +60,7 @@ interface PoLine {
   line_no: number;
   item_id: number;
   item_code: string;
+  item_name?: string;
   item_description: string;
   item_specification: string;
   po_qty: string;
@@ -65,11 +81,35 @@ interface PoLine {
   delivery_date: string | null;
   remarks: string;
   sources: PoSource[];
+  /* p3-flow: line short-close (v_po_line_balance.is_closed; reason on the line). */
+  is_closed?: boolean;
+  closed_reason?: string | null;
+  /* Migration 148: the line's machine (a line from indent lines: the one machine they all are for), the
+     machines of those indent lines, whether its item is new and its URS (a Direct line's own). */
+  machine_id?: number | string | null;
+  machine_no?: string | null;
+  machine_department_id?: number | null;
+  machine_department_name?: string | null;
+  source_machine_nos?: string | null;
+  is_new_item?: boolean;
+  urs?: UrsView | null;
+  urs_applies?: boolean;
+  vendor1_supplier_id?: number | string | null;
+  vendor1_supplier_name?: string | null;
+  vendor2_supplier_id?: number | string | null;
+  vendor2_supplier_name?: string | null;
+  final_vendor_supplier_id?: number | string | null;
+  final_vendor_supplier_name?: string | null;
 }
 
 interface PoDoc {
   id: number;
+  /* p3-flow: Requested By (RequesterSelect on the PO form). */
+  requester_user_id?: number | null;
+  requester_name?: string | null;
   po_no: string;
+  /** p8: the PO's financial year ('2026-27'): numbers restart every 1 April. */
+  financial_year?: string | null;
   po_date: string;
   po_time: string;
   status: string;
@@ -86,11 +126,17 @@ interface PoDoc {
   supplier_mobile: string;
   supplier_contact: string;
   currency_code: string;
+  currencyCode?: string;
+  exchange_rate?: string | null;
+  exchangeRate?: string | null;
+  exchange_rate_at?: string | null;
+  exchangeRateAt?: string | null;
   payment_terms: string;
   delivery_date: string | null;
   delivery_address: string;
   remarks: string;
   issued_at: string | null;
+  updated_at?: string | null;
   close_reason: string | null;
   created_by_name: string | null;
   issued_by_name: string | null;
@@ -110,7 +156,7 @@ interface PoDoc {
   grand_total: string;
   lines: PoLine[];
   grns: { id: number; grn_no: string; grn_date: string; status: string; challan_no: string; received_by_name: string | null; total_qty: string; total_amount: string }[];
-  sourceIndents: { indentId: number; indentNo: string; indentDate: string }[];
+  sourceIndents: { indentId: number; indentNo: string; indentDate: string; financialYear?: string | null }[];
   /** Store receipts the link repair held back that name this PO (backend receipt-evidence.ts). */
   storeReceiptsAwaitingLink?: StoreReceiptAwaitingLink[];
   /** Receipts on the store's GRN sheet that no ERP GRN holds, naming this PO. */
@@ -119,7 +165,7 @@ interface PoDoc {
   storeSheetReceiptsPostedInErp?: StoreSheetReceipt[];
 }
 
-type ActionKind = 'issue' | 'cancel' | 'short-close' | 'delete';
+type ActionKind = 'issue' | 'cancel' | 'short-close' | 'delete' | 'reopen' | 'unapprove';
 
 /** One press of Issue / Cancel / Short close / Delete: the PO is part of it, so each PO's press is its own. */
 interface ActionPayload {
@@ -136,50 +182,16 @@ export default function PoDetail() {
   const saved = useLocation().state as SavedPoState | null;
   const justSaved = Boolean(saved?.justSaved);
   const othersWaiting = saved?.otherSupplierWaiting;
-  const { can } = useAuth();
+  const { can, canAny, isSuperAdmin } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
 
   const [action, setAction] = useState<ActionKind | null>(null);
   const [historyItemId, setHistoryItemId] = useState<number | null>(null);
   const [reason, setReason] = useState('');
+  // p2-docs: preview, print, PDF and Excel of the soft copy (components/DocumentSoftCopyModal).
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewHtml, setPreviewHtml] = useState<string | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const previewFrameRef = useRef<HTMLIFrameElement>(null);
-
-  const openPreview = async () => {
-    setPreviewOpen(true);
-    setPreviewLoading(true);
-    try {
-      const html = await fetchHtml(`/purchase-orders/${id}/print-view`);
-      setPreviewHtml(html);
-    } catch (err) {
-      toast.fromError(err, 'Could not load the PO preview');
-      setPreviewOpen(false);
-    } finally {
-      setPreviewLoading(false);
-    }
-  };
-
-  const printFromPreview = () => {
-    const win = previewFrameRef.current?.contentWindow;
-    if (!win) return;
-    win.focus();
-    win.print();
-  };
-
-  const downloadPdf = async () => {
-    setDownloading(true);
-    try {
-      await downloadFile(`/purchase-orders/${id}/pdf`, `${data?.po_no ?? 'purchase-order'}.pdf`);
-    } catch (err) {
-      toast.fromError(err, 'Could not download the PDF');
-    } finally {
-      setDownloading(false);
-    }
-  };
+  const [docView, setDocView] = useState<'details' | 'print'>('details');
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['purchase-order', id],
@@ -208,6 +220,54 @@ export default function PoDetail() {
     onError: (err) => toast.fromError(err),
   });
 
+  /* p3-flow: short-close or reopen ONE line, with the reason the server requires. */
+  const [lineAction, setLineAction] = useState<{ line: PoLine; kind: 'short-close' | 'reopen' } | null>(null);
+  const [lineReason, setLineReason] = useState('');
+  const runLine = useMutation({
+    mutationFn: ({ line, kind }: { line: PoLine; kind: 'short-close' | 'reopen' }) =>
+      api.post<{ message: string }>(`/purchase-orders/${id}/lines/${line.po_line_id}/${kind}`, { reason: lineReason.trim() }),
+    onSuccess: (res) => {
+      toast.success('Purchase order line updated', res.message);
+      setLineAction(null); setLineReason('');
+      void qc.invalidateQueries({ queryKey: ['purchase-orders'] });
+      void qc.invalidateQueries({ queryKey: ['purchase-order', id] });
+      void qc.invalidateQueries({ queryKey: ['indents'] });
+      void qc.invalidateQueries({ queryKey: ['indent-pending-lines'] });
+    },
+    onError: (err) => toast.fromError(err),
+  });
+
+  /* URS (migration 148): which items of the Direct lines are new while the URS is switched on (asked as the
+     form asks), and a URS filled here for a Direct line that has none. A line drawn from an indent has its
+     URS on the indent line. */
+  const newItems = useNewItemsCheck(
+    data?.lines.filter((l) => l.sources.length === 0).map((l) => Number(l.item_id)) ?? [],
+    { poId: Number(id) },
+    data != null,
+  );
+  const [ursFor, setUrsFor] = useState<PoLine | null>(null);
+  const [ursError, setUrsError] = useState<Error | null>(null);
+  const openUrs = (line: PoLine) => { setUrsError(null); setUrsFor(line); };
+  const fillUrs = useMutation({
+    mutationFn: ({ line, input }: { line: PoLine; input: UrsInput }) => createUrs({ poLineId: Number(line.po_line_id) }, input),
+    onSuccess: (view) => {
+      toast.success('URS saved', `${view.ursNo} · ${view.itemCode}`);
+      setUrsFor(null);
+      setUrsError(null);
+      void qc.invalidateQueries({ queryKey: ['purchase-order', id] });
+    },
+    onError: (err) => {
+      setUrsError(err instanceof Error ? err : new Error('The URS could not be saved.'));
+      // Someone filled it meanwhile: show theirs.
+      if (err instanceof ApiError && err.status === 409) void qc.invalidateQueries({ queryKey: ['purchase-order', id] });
+    },
+  });
+
+  // p9: where the order stands in the purchase process (display only). Its QC and stock steps
+  // need its posted GRNs' QC status: one GRN-list request, sent once a receipt is posted.
+  const workflowReceipts = useWorkflowReceipts(data ? poReceiptPoIds(data) : []);
+  const workflowStages = useMemo(() => (data ? poStages(data, workflowReceipts) : []), [data, workflowReceipts]);
+
   if (isLoading) return <LoadingBlock label="Loading purchase order…" />;
   if (error) return <ErrorState error={error} onRetry={() => void refetch()} />;
   if (!data) return null;
@@ -220,13 +280,26 @@ export default function PoDetail() {
   const overdue = Boolean(
     data.delivery_date && new Date(data.delivery_date) < new Date() && Number(data.total_pending_qty) > 0,
   );
+  // URS rights, as the server decides them (urs/service.ts mayEditPoUrs): the purchase-order roles, on a
+  // Direct line of an order not cancelled.
+  const mayFillUrs = data.status !== 'CANCELLED' && (isSuperAdmin || canAny('po.create', 'po.edit', 'po.adjust'));
+  const isDirectLine = (l: PoLine) => l.sources.length === 0;
+  // A Direct Maintenance line whose item is new and has no URS (nothing is asked of a cancelled order).
+  const lineUrsApplies = (l: PoLine) =>
+    isDirectLine(l) && (l.urs_applies ?? lineNeedsUrs(l, newItems.data));
+  const ursMissing = data.status === 'CANCELLED' ? []
+    : data.lines.filter((l) => lineUrsApplies(l) && lineNeedsUrs(l, newItems.data));
+  const orderCurrency = data.currencyCode ?? data.currency_code ?? BASE_CURRENCY;
+  const exRate = data.exchangeRate ?? data.exchange_rate ?? null;
+  const hasForeign = orderCurrency !== BASE_CURRENCY && rateValue(exRate) != null;
+  const fx = (inr: unknown) => (hasForeign ? foreignText(inr, orderCurrency, exRate) : '');
 
   return (
     <>
       <PageHeader
         title={
           <span className="row" style={{ gap: 'var(--sp-3)', flexWrap: 'wrap' }}>
-            {data.po_no}
+            {withFy(data.po_no, data.financial_year)}
             <StatusBadge status={data.status} />
             <Badge tone={data.source_mode === 'INDENT' ? 'info' : 'neutral'}>
               {sourceModeLabel(data.source_mode)}
@@ -245,11 +318,17 @@ export default function PoDetail() {
         actions={
           <>
             <Button variant="ghost" size="sm" icon={<ArrowLeft size={13} />} onClick={() => navigate('/purchase-orders')}>Back</Button>
-            <Button variant="secondary" size="sm" icon={<Eye size={13} />} onClick={() => void openPreview()}>Print / View</Button>
-            <Button variant="secondary" size="sm" icon={<Download size={13} />} loading={downloading} onClick={() => void downloadPdf()}>Download PDF</Button>
+            <DocumentActionBar kind="po" id={Number(id)} docNo={data.po_no} onOpenPreview={() => setPreviewOpen(true)} />
 
-            {(isDraft || isReceivable) && can('po.edit') && (
+            {isDraft && can('po.edit') && (
               <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => navigate(`/purchase-orders/${id}/edit`)}>Edit</Button>
+            )}
+            {/* Owner 5-Dec-2026: an issued order is AMENDED with a reason: open / part-received with po.edit or po.adjust (as the server allows), completed with po.adjust. */}
+            {((isReceivable && (can('po.edit') || can('po.adjust'))) || (data.status === 'COMPLETED' && can('po.adjust'))) && (
+              <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => navigate(`/purchase-orders/${id}/edit`)}
+                      title="Amend this issued order: add, remove or change lines, quantities and rates, with a reason (recorded with the old and new values)">
+                Amend
+              </Button>
             )}
             {isDraft && can('po.approve') && (
               <Button variant="primary" size="sm" icon={<Send size={13} />} onClick={() => setAction('issue')}>Issue PO</Button>
@@ -268,8 +347,21 @@ export default function PoDetail() {
                 Short close
               </Button>
             )}
+            {/* Owner 2026-12-04: an HOD/Admin unapproves an issued order nothing was received against,
+                so the indent it draws on can be unapproved and corrected (the server checks the right). */}
+            {data.status === 'OPEN' && can('po.approve') && Number(data.total_received_qty) === 0 && (
+              <Button variant="ghost" size="sm" icon={<RotateCcw size={13} />} onClick={() => { setReason(''); setAction('unapprove'); }}
+                      title="Back to draft, so the indent it draws on can be unapproved and corrected">
+                Unapprove
+              </Button>
+            )}
             {(isDraft || data.status === 'OPEN') && can('po.approve') && (
               <Button variant="ghost" size="sm" icon={<Ban size={13} />} onClick={() => { setReason(''); setAction('cancel'); }}>Cancel</Button>
+            )}
+            {data.status === 'SHORT_CLOSED' && can('po.approve') && (
+              <Button variant="secondary" size="sm" icon={<LockOpen size={13} />} onClick={() => { setReason(''); setAction('reopen'); }}>
+                Reopen
+              </Button>
             )}
           </>
         }
@@ -299,7 +391,7 @@ export default function PoDetail() {
               </div>
             )}
             <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap', marginTop: 'var(--sp-2)' }}>
-              <Button variant="primary" icon={<Printer size={16} />} onClick={() => void openPreview()}>Print / View PO</Button>
+              <DocumentActionBar kind="po" id={Number(id)} docNo={data.po_no} onOpenPreview={() => setPreviewOpen(true)} primaryPrint />
               {othersWaiting && othersWaiting.items > 0 && can('po.create') && (
                 <Button variant="secondary" iconRight={<ArrowRight size={16} />} onClick={() => navigate('/purchase-orders/new?from=indent')}>
                   Make the next purchase order
@@ -309,6 +401,8 @@ export default function PoDetail() {
           </HelpStrip>
         </>
       )}
+
+      <WorkflowTracker title="Purchase process" stages={workflowStages} status={<StatusBadge status={data.status} />} />
 
       {data.close_reason && (
         <div
@@ -358,14 +452,53 @@ export default function PoDetail() {
         ) : undefined}
       />
 
+      {/* URS (migration 148): a draft whose Direct lines hold new items is issued only with their URS. */}
+      {isDraft && ursMissing.length > 0 && (
+        <div style={{ marginBottom: 'var(--sp-4)' }}>
+          <Banner
+            tone="warning"
+            action={mayFillUrs
+              ? <Button variant="danger" size="sm" onClick={() => openUrs(ursMissing[0]!)}>Fill URS</Button>
+              : undefined}
+          >
+            <strong>
+              {ursMissing.length === 1 ? '1 new item needs its URS' : `${count(ursMissing.length)} new items need their URS`} before
+              this order is issued:
+            </strong>{' '}
+            {ursMissing.map((l) => `line ${l.line_no} (${l.item_code})`).join(', ')}.
+          </Banner>
+        </div>
+      )}
+
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 'var(--sp-3)', gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
+        <Segmented
+          ariaLabel="Purchase order view mode"
+          size="sm"
+          value={docView}
+          onChange={(v) => setDocView(v as 'details' | 'print')}
+          options={[
+            { value: 'details', label: 'ERP Details' },
+            { value: 'print', label: 'Official Print Format' },
+          ]}
+        />
+      </div>
+
+      {docView === 'print' ? (
+        <EmbeddedDocumentPreview
+          kind="po" id={Number(id)} docNo={data.po_no}
+          // A URS filled here does not touch the order's updated_at: its machines and URS are in the key too.
+          refreshKey={`${data.status}|${data.updated_at ?? ''}|${data.lines.map((l) => `${l.machine_no ?? ''}:${l.urs?.id ?? ''}:${String(l.urs?.updatedAt ?? '')}`).join(',')}`}
+        />
+      ) : (
+        <>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
         <StatTile label="PO quantity" value={qty(data.total_po_qty)} />
         <StatTile label="Received" value={qty(data.total_received_qty)} tone="success" />
         <StatTile label="Pending GRN" value={qty(data.total_pending_qty)} tone={Number(data.total_pending_qty) > 0 ? 'warning' : 'success'} />
-        <StatTile label="Order value" value={money(data.total_amount)} />
-        <StatTile label="Received value" value={money(data.received_amount)} tone="success" />
-        <StatTile label="Pending value" value={money(data.pending_amount)} tone={Number(data.pending_amount) > 0 ? 'warning' : 'default'} />
-        <StatTile label="Grand total" value={money(data.grand_total)} tone="info" />
+        <StatTile label="Order value" value={money(data.total_amount)} sub={fx(data.total_amount) || undefined} />
+        <StatTile label="Received value" value={money(data.received_amount)} sub={fx(data.received_amount) || undefined} tone="success" />
+        <StatTile label="Pending value" value={money(data.pending_amount)} sub={fx(data.pending_amount) || undefined} tone={Number(data.pending_amount) > 0 ? 'warning' : 'default'} />
+        <StatTile label="Grand total" value={money(data.grand_total)} sub={fx(data.grand_total) || undefined} tone="info" />
       </div>
 
       <Card style={{ marginBottom: 'var(--sp-4)' }}>
@@ -382,7 +515,7 @@ export default function PoDetail() {
       </Card>
 
       {/* ── Header + supplier ─────────────────────────────────────────────── */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 'var(--sp-4)', marginBottom: 'var(--sp-4)' }}>
         <Card>
           <CardHeader title="Purchase order header" />
           <CardBody>
@@ -390,9 +523,14 @@ export default function PoDetail() {
               <DetailItem label="PO no." mono>{data.po_no}</DetailItem>
               <DetailItem label="Date">{formatDate(data.po_date)}</DetailItem>
               <DetailItem label="Time" mono>{text(data.po_time)}</DetailItem>
-              <DetailItem label="PO type">{text(data.po_type_name)}</DetailItem>
+              <DetailItem label="Indent type">{text(data.po_type_name)}</DetailItem>
+              <DetailItem label="Currency">
+                {orderCurrency}
+                {hasForeign ? ` (${rateLabel(orderCurrency, exRate)} · fixed)` : ''}
+              </DetailItem>
               <DetailItem label="Payment terms">{text(data.payment_terms)}</DetailItem>
               <DetailItem label="Created by">{text(data.created_by_name)}</DetailItem>
+              <DetailItem label="Requested by">{text(data.requester_name)}</DetailItem>
               <DetailItem label="Issued">{data.issued_at ? formatDateTime(data.issued_at) : 'Not issued'}</DetailItem>
               {data.remarks && <DetailItem label="Remark">{data.remarks}</DetailItem>}
             </DetailGrid>
@@ -440,6 +578,8 @@ export default function PoDetail() {
                 <tr>
                   <th style={{ width: 40 }}>#</th>
                   <th>Item</th>
+                  <th>Machine No.</th>
+                  <th>URS</th>
                   <th className="right">PO Qty</th>
                   <th className="right">Rate/pc</th>
                   <th className="right">Disc %</th>
@@ -450,6 +590,7 @@ export default function PoDetail() {
                   <th className="right">Received</th>
                   <th className="right">Pending GRN</th>
                   <th className="center">Line Status</th>
+                  {can('po.approve') && <th className="right" style={{ width: 60 }} />}
                 </tr>
               </thead>
               <tbody>
@@ -465,6 +606,9 @@ export default function PoDetail() {
                         {l.item_code}
                       </div>
                       <ItemHistoryButton onOpen={() => setHistoryItemId(l.item_id)} />
+                      {l.item_name && l.item_name.trim() && l.item_name.trim().toLowerCase() !== l.item_description.trim().toLowerCase() && (
+                        <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 500 }}>{l.item_name}</div>
+                      )}
                       <div className="cell-wrap cell-strong">{l.item_description}</div>
                       {l.item_specification && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
@@ -476,6 +620,14 @@ export default function PoDetail() {
                           <strong>Note:</strong> {l.remarks}
                         </div>
                       )}
+                      {(() => {
+                        const vs = vendorsSummary(vendorsFromServer(l as unknown as Record<string, unknown>));
+                        return vs ? (
+                          <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', marginTop: 2 }}>
+                            <strong>Vendors:</strong> {vs}
+                          </div>
+                        ) : null;
+                      })()}
                       {/* SRS §11.3 — where did this quantity come from? */}
                       {l.sources.length > 0 && (
                         <div className="row" style={{ gap: 5, marginTop: 5, flexWrap: 'wrap' }}>
@@ -494,34 +646,101 @@ export default function PoDetail() {
                         </div>
                       )}
                     </td>
+                    {/* A line from indent lines has the machine they all are for, else it names theirs. */}
+                    <td className="cell-muted" title={l.machine_department_name ?? undefined}>
+                      {l.machine_no || l.source_machine_nos || '—'}
+                    </td>
+                    {/* The URS: its number opens it; a Direct line's new item without one says so. */}
+                    <td>
+                      {l.urs ? (
+                        <Link className="chip" to={`/urs/${l.urs.id}`} title="Open the URS">{l.urs.ursNo}</Link>
+                      ) : !isDirectLine(l) ? (
+                        <span className="cell-muted" title="A line from an indent: its URS is on the indent line">—</span>
+                      ) : ursMissing.includes(l) ? (
+                        <div>
+                          <Badge tone="danger">URS required</Badge>
+                          {mayFillUrs && (
+                            <div style={{ marginTop: 4 }}>
+                              <Button variant="danger" size="xs" onClick={() => openUrs(l)}>Fill URS</Button>
+                            </div>
+                          )}
+                        </div>
+                      ) : mayFillUrs && lineUrsApplies(l) ? (
+                        <Button variant="ghost" size="xs" onClick={() => openUrs(l)} title="Add a URS for this item (optional)">Add URS</Button>
+                      ) : (
+                        <span className="cell-muted" title={!lineUrsApplies(l) ? 'URS not required (Item Master Col V: URS Require is No)' : undefined}>—</span>
+                      )}
+                    </td>
                     <td className="right num cell-strong">{qty(l.po_qty)}</td>
-                    <td className="right num cell-muted">{money(l.rate, 4)}</td>
+                    <td className="right num cell-muted">
+                      <div>{money(l.rate, 4)}</div>
+                      {hasForeign && <div style={{ fontSize: 'var(--text-2xs)' }}>{orderCurrency} {foreignRateFromInr(String(l.rate), exRate)}</div>}
+                    </td>
                     <td className="right num">{Number(l.discount_pct) > 0 ? percent(l.discount_pct, 2) : '—'}</td>
-                    <td className="right num">{money(l.final_rate, 4)}</td>
-                    <td className="right num cell-strong">{money(l.amount)}</td>
+                    <td className="right num">
+                      <div>{money(l.final_rate, 4)}</div>
+                      {hasForeign && <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>{orderCurrency} {foreignRateFromInr(String(l.final_rate), exRate)}</div>}
+                    </td>
+                    <td className="right num cell-strong">
+                      <div>{money(l.amount)}</div>
+                      {hasForeign && <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 400 }}>{fx(l.amount)}</div>}
+                    </td>
                     <td className="right num">{Number(l.gst_pct) > 0 ? percent(l.gst_pct, 2) : '—'}</td>
-                    <td className="right num cell-muted">{money(l.gst_amount)}</td>
+                    <td className="right num cell-muted">
+                      <div>{money(l.gst_amount)}</div>
+                      {hasForeign && <div style={{ fontSize: 'var(--text-2xs)' }}>{fx(l.gst_amount)}</div>}
+                    </td>
                     <td className="right num" style={{ color: 'var(--success-600)' }}>{qty(l.received_qty)}</td>
                     {/* What the order still expects, as the tiles and the total below count it:
                         a short-closed order's lines said 6 pending under a total of 0. */}
                     <td className="right num" style={{ color: Number(l.open_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
                       {qty(l.open_pending_qty)}
                     </td>
-                    <td className="center"><StatusBadge status={l.line_status} /></td>
+                    <td className="center">
+                      <StatusBadge status={l.line_status} />
+                      {l.is_closed && l.closed_reason && (
+                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', maxWidth: 160 }} title={l.closed_reason}>
+                          {l.closed_reason}
+                        </div>
+                      )}
+                    </td>
+                    {can('po.approve') && (
+                      <td className="right">
+                        {!l.is_closed && isReceivable && Number(l.pending_grn_qty) > 0 && (
+                          <Button variant="ghost" size="sm" title="Short-close this line (its balance will not be received)"
+                                  onClick={() => { setLineReason(''); setLineAction({ line: l, kind: 'short-close' }); }}>
+                            <Lock size={13} />
+                          </Button>
+                        )}
+                        {l.is_closed && data.status !== 'CANCELLED' && (
+                          <Button variant="ghost" size="sm" title="Reopen this line"
+                                  onClick={() => { setLineReason(''); setLineAction({ line: l, kind: 'reopen' }); }}>
+                            <LockOpen size={13} />
+                          </Button>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
               <tfoot>
                 <tr>
-                  <td colSpan={2}>Total</td>
+                  <td colSpan={4}>Total</td>
                   <td className="right num">{qty(data.total_po_qty)}</td>
                   <td colSpan={3} />
-                  <td className="right num" style={{ fontSize: 'var(--text-md)' }}>{money(data.total_amount)}</td>
+                  <td className="right num" style={{ fontSize: 'var(--text-md)' }}>
+                    <div>{money(data.total_amount)}</div>
+                    {hasForeign && <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 400 }}>{fx(data.total_amount)}</div>}
+                  </td>
                   <td />
-                  <td className="right num cell-strong">{money(data.total_gst_amount)}</td>
+                  <td className="right num cell-strong">
+                    <div>{money(data.total_gst_amount)}</div>
+                    {hasForeign && <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 400 }}>{fx(data.total_gst_amount)}</div>}
+                  </td>
                   <td className="right num">{qty(data.total_received_qty)}</td>
                   <td className="right num">{qty(data.total_pending_qty)}</td>
                   <td />
+                  {can('po.approve') && <td />}
                 </tr>
               </tfoot>
             </table>
@@ -554,12 +773,22 @@ export default function PoDetail() {
           </div>
           <div className="row" style={{ justifyContent: 'space-between', borderTop: '1px solid var(--border)', paddingTop: 'var(--sp-3)' }}>
             <strong style={{ fontSize: 'var(--text-md)' }}>Grand Total</strong>
-            <strong className="num" style={{ fontSize: 'var(--text-lg)' }}>{money(data.grand_total)}</strong>
+            <div className="right">
+              <strong className="num" style={{ fontSize: 'var(--text-lg)' }}>{money(data.grand_total)}</strong>
+              {hasForeign && (
+                <div className="num cell-muted" style={{ fontSize: 'var(--text-xs)' }}>
+                  {fx(data.grand_total)} · {rateLabel(orderCurrency, exRate)}
+                </div>
+              )}
+            </div>
           </div>
         </CardBody>
       </Card>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 'var(--sp-4)' }}>
+      {/* Its Terms & Conditions as printed, the revisions, and "Amend terms" (078). */}
+      <PoTermsCard poId={data.id} poNo={data.po_no} status={data.status} />
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 'var(--sp-4)' }}>
         <Card>
           <CardHeader icon={<Truck size={15} />} title="Goods receipts"
                       subtitle={data.grns.length === 0 ? 'Nothing received yet' : `${data.grns.length} receipt(s)`} />
@@ -612,7 +841,10 @@ export default function PoDetail() {
                       const consumed = rows.reduce((sum, s) => sum + Number(s.consumed_qty), 0);
                       return (
                         <tr key={si.indentId} className="clickable" onClick={() => navigate(`/indents/${si.indentId}`)}>
-                          <td className="cell-code">{si.indentNo}</td>
+                          <td className="cell-code">
+                            {si.indentNo}{' '}
+                            {si.financialYear && si.financialYear !== data.financial_year && <FyBadge fy={si.financialYear} />}
+                          </td>
                           <td>{formatDate(si.indentDate)}</td>
                           <td className="right num">{count(rows.length)}</td>
                           <td className="right num cell-strong">{qty(consumed)}</td>
@@ -626,6 +858,8 @@ export default function PoDetail() {
           </CardBody>
         </Card>
       </div>
+        </>
+      )}
 
       <ConfirmDialog
         open={action !== null}
@@ -636,53 +870,70 @@ export default function PoDetail() {
           action === 'issue' ? 'Issue this purchase order?'
             : action === 'cancel' ? 'Cancel this purchase order?'
             : action === 'short-close' ? 'Short close this purchase order?'
+            : action === 'reopen' ? 'Reopen this short-closed purchase order?'
+            : action === 'unapprove' ? 'Unapprove this purchase order?'
             : 'Delete this draft?'
         }
         confirmLabel={
           action === 'issue' ? 'Issue PO'
             : action === 'cancel' ? 'Cancel PO'
             : action === 'short-close' ? 'Short close'
+            : action === 'reopen' ? 'Reopen'
+            : action === 'unapprove' ? 'Unapprove'
             : 'Delete'
         }
-        variant={action === 'issue' ? 'primary' : action === 'short-close' ? 'accent' : 'danger'}
-        requireReason={action === 'cancel' || action === 'short-close'}
-        reasonLabel={action === 'cancel' ? 'Cancellation reason' : 'Reason for closing short'}
+        variant={action === 'issue' || action === 'reopen' || action === 'unapprove' ? 'primary' : action === 'short-close' ? 'accent' : 'danger'}
+        requireReason={action === 'cancel' || action === 'short-close' || action === 'reopen' || action === 'unapprove'}
+        reasonLabel={action === 'cancel' ? 'Cancellation reason' : action === 'reopen' ? 'Reopen reason' : action === 'unapprove' ? 'Unapprove reason' : 'Reason for closing short'}
         reasonValue={reason}
         onReasonChange={setReason}
         message={
-          action === 'issue' ? <>PO <strong>{data.po_no}</strong> becomes open for goods receipt and its lines can no longer be edited.</>
+          action === 'issue' ? <>PO <strong>{data.po_no}</strong> becomes open for goods receipt. After that its lines are changed only by an amendment, with a reason.</>
             : action === 'cancel' ? <>The order is cancelled and any indent quantity it reserved becomes available again. An order with goods already received cannot be cancelled — short close it instead.</>
             : action === 'short-close' ? <>The outstanding <strong>{qty(data.total_pending_qty)}</strong> will no longer be expected or counted as pending exposure. No further receipts will be accepted.</>
+            : action === 'reopen' ? <>The order is open again for its remaining quantity and its status is worked out again from its receipts. Lines closed one by one stay closed until reopened.</>
+            : action === 'unapprove' ? <>PO <strong>{data.po_no}</strong> goes back to <strong>Draft</strong>. Its indent can then be unapproved and corrected; issue this order again after the indent is approved again. Only an HOD/Admin can do this.</>
             : <>Draft <strong>{data.po_no}</strong> will be permanently deleted.</>
         }
       />
 
-      <Modal
-        open={previewOpen}
-        onClose={() => { setPreviewOpen(false); setPreviewHtml(null); }}
-        title={`Purchase Order — ${data.po_no}`}
-        subtitle="This is the same document generated as a PDF"
-        size="xl"
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => { setPreviewOpen(false); setPreviewHtml(null); }}>Close</Button>
-            <Button variant="secondary" icon={<Printer size={14} />} onClick={printFromPreview} disabled={!previewHtml}>Print</Button>
-            <Button variant="primary" icon={<Download size={14} />} loading={downloading} onClick={() => void downloadPdf()}>Download PDF</Button>
-          </>
-        }
-      >
-        {previewLoading ? (
-          <LoadingBlock height={500} />
-        ) : (
-          <iframe
-            ref={previewFrameRef}
-            title={`PO ${data.po_no} preview`}
-            srcDoc={previewHtml ?? ''}
-            style={{ width: '100%', height: '72vh', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', background: '#fff' }}
-          />
-        )}
-      </Modal>
+      {/* p3-flow: one line's short-close / reopen. */}
+      <ConfirmDialog
+        open={lineAction !== null}
+        onClose={() => { setLineAction(null); setLineReason(''); }}
+        onConfirm={() => { if (lineAction) runLine.mutate(lineAction); }}
+        loading={runLine.isPending}
+        title={lineAction?.kind === 'reopen' ? 'Reopen this line?' : 'Short-close this line?'}
+        confirmLabel={lineAction?.kind === 'reopen' ? 'Reopen line' : 'Short-close line'}
+        variant={lineAction?.kind === 'reopen' ? 'primary' : 'accent'}
+        requireReason
+        reasonLabel={lineAction?.kind === 'reopen' ? 'Reopen reason' : 'Reason for closing short'}
+        reasonValue={lineReason}
+        onReasonChange={setLineReason}
+        message={lineAction ? (
+          lineAction.kind === 'reopen'
+            ? <>Line {lineAction.line.line_no} ({lineAction.line.item_code}) accepts receipts again for its remaining quantity.</>
+            : <>Line {lineAction.line.line_no} ({lineAction.line.item_code}): the outstanding <strong>{qty(lineAction.line.pending_grn_qty)}</strong> will not be received. The other lines stay open; the order completes when every line is received or closed.</>
+        ) : null}
+      />
+
+      <DocumentSoftCopyModal kind="po" id={Number(id)} docNo={data.po_no} open={previewOpen} onClose={() => setPreviewOpen(false)} />
       <ItemHistoryModal itemId={historyItemId} context="po" onClose={() => setHistoryItemId(null)} />
+
+      {/* A URS for a Direct line that has none, saved at once (POST /urs). It takes the line's machine. */}
+      <UrsDialog
+        key={ursFor?.po_line_id ?? 'closed'}
+        open={ursFor != null}
+        onClose={() => { if (!fillUrs.isPending) { setUrsFor(null); setUrsError(null); } }}
+        value={ursFor ? { ...emptyUrs(), machineId: ursFor.machine_id != null ? Number(ursFor.machine_id) : null } : null}
+        labels={ursFor ? { ...emptyUrsLabels(), machineNo: ursFor.machine_no ?? null } : null}
+        machineLocked={ursFor?.machine_id != null ? 'The machine of this order line. To change it, edit or amend the order.' : null}
+        itemLabel={ursFor ? `${data.po_no}, line ${ursFor.line_no}: ${ursFor.item_code} · ${ursFor.item_description}` : undefined}
+        saving={fillUrs.isPending}
+        error={ursError?.message ?? null}
+        fieldErrors={ursError instanceof ApiError ? ursError.fieldErrors : null}
+        onSave={(input) => { if (ursFor) fillUrs.mutate({ line: ursFor, input }); }}
+      />
     </>
   );
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   consolidateEligibleLines, reallocateSources, indentQtyOfSources, type ConsolidatedSource, type EligibleIndentLine,
 } from './consolidateIndentLines';
+import { sumQty } from './quantity';
 
 let seq = 0;
 const row = (overrides: Partial<EligibleIndentLine> & { item_id: number }): EligibleIndentLine => {
@@ -202,5 +203,35 @@ describe('indentQtyOfSources', () => {
     expect(indentQtyOfSources([{ indent_line_id: 5, indent_qty: '3' }, { indent_line_id: 5, indent_qty: '3' }])).toBe('3');
     expect(indentQtyOfSources([{ indent_line_id: 1, indent_qty: '0.1' }, { indent_line_id: 2, indent_qty: '0.2' }])).toBe('0.3');
     expect(indentQtyOfSources([])).toBeNull();
+  });
+});
+
+// Owner P0 (2026-12-01, lines F7): a part order split in floating point left 1.700000000000001 on
+// the second indent, and the server refused the PO ("total 12.4000 but the PO quantity is 12.4000").
+describe('quantities are added and split exactly', () => {
+  const src = (consumedQty: string, n: number): ConsolidatedSource => ({ indentLineId: n, indentId: n, indentNo: `IND-${n}`, indentLineNo: 1, consumedQty });
+  const total = (sources: ConsolidatedSource[]) => sumQty(sources.map((s) => s.consumedQty));
+
+  it.each([
+    [['10.7', '5.35'], '12.4', ['10.7', '1.7']],
+    [['0.1', '0.2'], '0.3', ['0.1', '0.2']],
+    [['0.7', '0.6'], '1.1', ['0.7', '0.4']],
+    [['3.3', '3.3', '3.3'], '9.9', ['3.3', '3.3', '3.3']],
+  ])('%j to order %s is drawn as %j, adding up to exactly that', (pending, ordered, drawn) => {
+    const result = reallocateSources(pending.map((q, i) => src(q, i + 1)), ordered);
+    expect(result.map((s) => s.consumedQty)).toEqual(drawn);
+    expect(total(result)).toBe(sumQty([ordered]));
+  });
+
+  it('takes the PO quantity as typed, half-typed included ("8." is 8)', () => {
+    expect(reallocateSources([src('5', 1), src('5', 2)], '8.').map((s) => s.consumedQty)).toEqual(['5', '3']);
+  });
+
+  it('the default PO quantity of an item on two indents is their exact sum', () => {
+    const [line] = consolidateEligibleLines([
+      row({ item_id: 42, indent_qty: '10.7', pending_qty: '10.7' }),
+      row({ item_id: 42, indent_qty: '1.7', pending_qty: '1.7' }),
+    ]);
+    expect([line!.poQty, line!.indentQty]).toEqual(['12.4', '12.4']);
   });
 });

@@ -7,6 +7,7 @@
  */
 
 import { KNOWN_STATUSES, statusMeta, type Tone } from './status';
+import { distributeEvenly } from './quantity';
 
 export type Numeric = string | number | null | undefined;
 
@@ -127,6 +128,11 @@ export function today(): string {
   return toDateInput(new Date());
 }
 
+/** Today in India (Asia/Kolkata), YYYY-MM-DD, whatever the PC's own time zone: the server's rule date (istToday). */
+export function todayIst(): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+}
+
 export function daysAgo(n: number): string {
   const d = new Date();
   d.setDate(d.getDate() - n);
@@ -137,6 +143,63 @@ export function startOfMonth(monthsBack = 0): string {
   const d = new Date();
   d.setMonth(d.getMonth() - monthsBack, 1);
   return toDateInput(d);
+}
+
+export function endOfMonth(monthsBack = 0): string {
+  const d = new Date();
+  d.setMonth(d.getMonth() - monthsBack + 1, 0);
+  return toDateInput(d);
+}
+
+export function startOfYear(): string {
+  return `${new Date().getFullYear()}-01-01`;
+}
+
+/** Monday of the current week: the business week runs Monday to Sunday (owner's "This Week" preset). */
+export function startOfWeek(): string {
+  const d = new Date();
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return toDateInput(d);
+}
+
+export type DatePresetKey =
+  | 'ALL'
+  | 'TODAY'
+  | 'YESTERDAY'
+  | 'THIS_WEEK'
+  | 'LAST_7_DAYS'
+  | 'LAST_30_DAYS'
+  | 'THIS_MONTH'
+  | 'PREVIOUS_MONTH'
+  | 'THIS_YEAR'
+  | 'CUSTOM';
+
+export interface DatePresetOption {
+  key: DatePresetKey;
+  label: string;
+  getRange: () => { dateFrom: string; dateTo: string };
+}
+
+/** The owner's presets (2-Dec) first: Today, Yesterday, This Week, This Month, then the rest and Custom. */
+export const DATE_PRESETS: DatePresetOption[] = [
+  { key: 'ALL', label: 'All Dates / Clear', getRange: () => ({ dateFrom: '', dateTo: '' }) },
+  { key: 'TODAY', label: 'Today', getRange: () => ({ dateFrom: today(), dateTo: today() }) },
+  { key: 'YESTERDAY', label: 'Yesterday', getRange: () => ({ dateFrom: daysAgo(1), dateTo: daysAgo(1) }) },
+  { key: 'THIS_WEEK', label: 'This Week', getRange: () => ({ dateFrom: startOfWeek(), dateTo: today() }) },
+  { key: 'THIS_MONTH', label: 'This Month', getRange: () => ({ dateFrom: startOfMonth(0), dateTo: today() }) },
+  { key: 'LAST_7_DAYS', label: 'Last 7 Days', getRange: () => ({ dateFrom: daysAgo(7), dateTo: today() }) },
+  { key: 'LAST_30_DAYS', label: 'Last 30 Days', getRange: () => ({ dateFrom: daysAgo(30), dateTo: today() }) },
+  { key: 'PREVIOUS_MONTH', label: 'Previous Month', getRange: () => ({ dateFrom: startOfMonth(1), dateTo: endOfMonth(1) }) },
+  { key: 'THIS_YEAR', label: 'This Year', getRange: () => ({ dateFrom: startOfYear(), dateTo: today() }) },
+  { key: 'CUSTOM', label: 'Custom Date Range', getRange: () => ({ dateFrom: '', dateTo: '' }) },
+];
+
+/** The preset a from/to pair already is ('ALL' when both are empty, 'CUSTOM' when no preset matches). */
+export function datePresetKeyFor(dateFrom?: string, dateTo?: string): DatePresetKey {
+  if (!dateFrom && !dateTo) return 'ALL';
+  const hit = DATE_PRESETS.find((p) => p.key !== 'ALL' && p.key !== 'CUSTOM'
+    && p.getRange().dateFrom === dateFrom && p.getRange().dateTo === dateTo);
+  return hit?.key ?? 'CUSTOM';
 }
 
 /**
@@ -283,21 +346,8 @@ export function isIntegerUom(raw?: string | null): boolean {
 /**
  * Splits `total` across `count` portions as equally as possible,
  * with any remainder placed on earlier portions. Matches backend distributeQty.
+ * Exact in ten-thousandths (lib/quantity.ts): the portions always add up to `total`.
  */
 export function distributeQty(total: number | string, count: number): string[] {
-  const t = Number(total) || 0;
-  const n = Math.max(1, Math.trunc(count) || 1);
-  if (n <= 1) return [t.toFixed(4)];
-  const wholeUnits = Math.floor(t);
-  const fraction = t - wholeUnits;
-  const base = Math.floor(wholeUnits / n);
-  const remainder = wholeUnits - (base * n);
-  const out: number[] = [];
-  for (let i = 0; i < n; i++) {
-    out.push(i < remainder ? base + 1 : base);
-  }
-  if (fraction > 0) {
-    out[out.length - 1] = out[out.length - 1]! + fraction;
-  }
-  return out.map((v) => v.toFixed(4));
+  return distributeEvenly(total, count);
 }

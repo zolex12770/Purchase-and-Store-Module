@@ -26,6 +26,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
+import { typeLookup } from './type-lookups.js';
 import type { z } from 'zod';
 
 process.env.NODE_ENV = 'test';
@@ -112,6 +113,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   app = createApp();
   adminToken = await signInAndRotate('10221', 'Admin@12345', 'Zolex@Test2026');
 
@@ -122,8 +125,8 @@ beforeAll(async () => {
     expect(res.status).toBe(201);
     return res.body.data.id as number;
   };
-  ids.indentType = await mk('INDENT_TYPE', 'KPI-IT', 'KPI Regular');
-  ids.poType = await mk('PO_TYPE', 'KPI-PT', 'KPI Standard');
+  ids.indentType = await typeLookup('INDENT_TYPE', 'KPI-IT', 'KPI Regular');
+  ids.poType = await typeLookup('PO_TYPE', 'KPI-PT', 'KPI Standard');
   ids.dept = await mk('DEPARTMENT', 'KPI-D', 'KPI Department');
   ids.dept2 = await mk('DEPARTMENT', 'KPI-D2', 'KPI Second Department');
   ids.cc = await mk('COST_CENTRE', 'KPI-CC', 'KPI Cost Centre');
@@ -377,10 +380,11 @@ describe('The figures themselves (no filter)', () => {
     expect(v('grn_pending_qty')).toBe(24);
     expect(v('po_overdue_count')).toBe(2);
     expect(v('po_completed_count')).toBe(1);
-    // 4 + 2 + 5 received against orders, 5 + 5 received directly; the unposted GRN does not count.
+    // 4 + 2 + 5 received against orders (incl. 18% default PO GST: 236 + 236 + 59 = 531),
+    // plus 5 + 5 received directly (200 + 20 + 60 = 280); the unposted GRN does not count.
     expect(v('grn_count')).toBe(5);
     expect(v('grn_qty_total')).toBe(21);
-    expect(v('grn_value_total')).toBe(730);
+    expect(v('grn_value_total')).toBe(811);
     expect(v('indent_count')).toBe(5);
     expect(v('indent_approved_open_qty')).toBe(24);
     expect(v('requisition_count')).toBe(3);
@@ -426,10 +430,11 @@ describe('Item-level filters count lines (2026-10-17 review)', () => {
     const ctx = { departmentId: String(ids.dept) };
     const k = await kpis(ctx);
     const posted = await drill('/grn?status=POSTED', ctx);
-    // The part receipt (2 cable), the mixed order's receipt (5 cable) and the mixed direct one (2 of 5).
+    // The part receipt (2 cable @100 +18% GST = 236), the mixed order's receipt (5 cable @10 +18% GST = 59)
+    // and the mixed direct one (2 @10 = 20).
     expect(posted.meta.total).toBe(3);
     expect(Number(posted.meta.totals.totalQty)).toBe(9);
-    expect(Number(posted.meta.totals.totalAmount)).toBe(270);
+    expect(Number(posted.meta.totals.totalAmount)).toBe(315);
     expect(Number(posted.meta.totals.lineCount)).toBe(3);
     expect(posted.meta.totals.lineScoped).toBe(true);
     expect(Number(k.get('grn_qty_total')!.value)).toBe(9);

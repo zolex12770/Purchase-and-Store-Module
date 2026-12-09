@@ -11,29 +11,33 @@
  * A Store user can reverse an issue slip (with a reason): its material goes
  * back to stock and the slip stays in the history, marked Reversed.
  */
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowLeft, Pencil, Send, CheckCircle2, XCircle, RotateCcw, Ban, Printer, Eye,
-  Trash2, History, PackageCheck, TriangleAlert, FileText, Download, Undo2, Layers,
+  ArrowLeft, Pencil, Send, CheckCircle2, XCircle, RotateCcw, Ban, Eye,
+  Trash2, History, PackageCheck, TriangleAlert, Undo2, Layers,
 } from 'lucide-react';
-import { api, ApiError, downloadFile, fetchHtml } from '../../lib/api';
+import { api, ApiError } from '../../lib/api';
 import { ItemHistoryModal, ItemHistoryButton } from '../../components/ItemHistoryModal';
-import { useDownload } from '../../lib/useDownload';
+import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal'; // p2-docs
+import { DocumentActionBar, EmbeddedDocumentPreview } from '../../components/DocumentActionBar';
 import { useAuth } from '../../lib/auth';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
 import { mayChangeRequisition, maySubmitRequisition } from '../../lib/requisitionAccess';
 import { defaultIssueQuantities, issueFiguresKey, issueRows, summariseIssue } from '../../lib/storeIssue';
-import { latestOnly } from '../../lib/latestOnly';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import {
   Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog, Modal, DetailItem, DetailGrid,
-  LoadingBlock, ErrorState, Input, Checkbox, Field, Textarea, Banner,
+  LoadingBlock, ErrorState, Input, Checkbox, Field, Textarea, Banner, Segmented,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
 import { qty, money, formatDate, formatDateTime, count, text, statusLabel, isIntegerUom, toShortUom } from '../../lib/format';
 import { MlnAllocationModal, type MlnAllocationSelection } from '../../components/MlnAllocationModal';
+import { RequesterSelect } from '../../components/MasterSelect';
+import { WorkflowTracker } from '../../components/WorkflowTracker';
+import { requisitionStages } from '../../lib/workflowStages';
 
 interface RequisitionLine {
   requisition_line_id: number;
@@ -53,6 +57,10 @@ interface RequisitionLine {
   remarks: string;
   estimated_rate?: string | null;
   estimated_value?: string | null;
+  // p3-invsync: line short-close (migration 069)
+  short_closed_qty?: string | null;
+  short_closed_at?: string | null;
+  short_close_reason?: string | null;
 }
 
 interface RequisitionDoc {
@@ -69,6 +77,10 @@ interface RequisitionDoc {
   department_name: string | null;
   hod_name: string | null;
   hod_user_id: number | null;
+  created_by?: number | null;
+  /** Server: the signed-in viewer may approve / reject / return it, and why not (owner rule 2026-12-01). */
+  viewerMayDecide?: boolean;
+  viewerDecisionBlockedReason?: string | null;
   machine_name: string | null;
   cost_centre_name: string | null;
   remarks: string;
@@ -100,7 +112,6 @@ export default function RequisitionDetail() {
   const navigate = useNavigate();
   const { can, user, isSuperAdmin } = useAuth();
   const toast = useToast();
-  const download = useDownload();
   const qc = useQueryClient();
 
   const [action, setAction] = useState<ActionKind | null>(null);
@@ -108,100 +119,18 @@ export default function RequisitionDetail() {
   const [reason, setReason] = useState('');
   const [issueOpen, setIssueOpen] = useState(searchParams.get('issue') === '1');
 
+  // p2-docs: preview, print, PDF and Excel of the requisition slip and of each issue slip
+  // (components/DocumentSoftCopyModal).
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewHtml, setPreviewHtml] = useState<string | null>(null);
-  const [previewLoading, setPreviewLoading] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const previewFrameRef = useRef<HTMLIFrameElement>(null);
-  // Each preview shows only the answer to its latest load (lib/latestOnly.ts): a
-  // late answer for a slip already closed replaced the one open now.
-  const [previewLoads] = useState(latestOnly);
-  const [issuePreviewLoads] = useState(latestOnly);
+  const [docView, setDocView] = useState<'details' | 'print'>('details');
+  const [issuePreview, setIssuePreview] = useState<{ id: number; slipNo: string } | null>(null);
 
   const { data, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: ['requisition', id],
     queryFn: () => api.get<RequisitionDoc>(`/requisitions/${id}`),
   });
 
-  const openPreview = async () => {
-    setPreviewOpen(true);
-    setPreviewLoading(true);
-    await previewLoads.run(() => fetchHtml(`/requisitions/${id}/print-view`), {
-      done: setPreviewHtml,
-      failed: (err) => {
-        toast.fromError(err, 'Could not load the requisition preview');
-        setPreviewOpen(false);
-      },
-      settled: () => setPreviewLoading(false),
-    });
-  };
-
-  const closePreview = () => {
-    previewLoads.cancel();
-    setPreviewOpen(false); setPreviewHtml(null); setPreviewLoading(false);
-  };
-
-  const printFromPreview = () => {
-    const win = previewFrameRef.current?.contentWindow;
-    if (!win) return;
-    win.focus();
-    win.print();
-  };
-
-  const downloadPdf = async () => {
-    setDownloading(true);
-    try {
-      await downloadFile(`/requisitions/${id}/pdf`, `${data?.requisition_no ?? 'requisition'}.pdf`);
-    } catch (err) {
-      toast.fromError(err, 'Could not download the PDF');
-    } finally {
-      setDownloading(false);
-    }
-  };
-
-  const [issuePreview, setIssuePreview] = useState<{ id: number; slipNo: string } | null>(null);
-  const [issuePreviewHtml, setIssuePreviewHtml] = useState<string | null>(null);
-  const [issuePreviewLoading, setIssuePreviewLoading] = useState(false);
-  const [issueDownloading, setIssueDownloading] = useState(false);
-  const issuePreviewFrameRef = useRef<HTMLIFrameElement>(null);
-
-  const openIssuePreview = async (issueId: number, slipNo: string) => {
-    setIssuePreview({ id: issueId, slipNo });
-    setIssuePreviewHtml(null);
-    setIssuePreviewLoading(true);
-    await issuePreviewLoads.run(() => fetchHtml(`/requisitions/issues/${issueId}/print-view`), {
-      done: setIssuePreviewHtml,
-      failed: (err) => {
-        toast.fromError(err, 'Could not load the issue slip preview');
-        setIssuePreview(null);
-      },
-      settled: () => setIssuePreviewLoading(false),
-    });
-  };
-
-  const closeIssuePreview = () => {
-    issuePreviewLoads.cancel();
-    setIssuePreview(null); setIssuePreviewHtml(null); setIssuePreviewLoading(false);
-  };
-
-  const printIssueFromPreview = () => {
-    const win = issuePreviewFrameRef.current?.contentWindow;
-    if (!win) return;
-    win.focus();
-    win.print();
-  };
-
-  const downloadIssuePdf = async () => {
-    if (!issuePreview) return;
-    setIssueDownloading(true);
-    try {
-      await downloadFile(`/requisitions/issues/${issuePreview.id}/pdf`, `${issuePreview.slipNo}.pdf`);
-    } catch (err) {
-      toast.fromError(err, 'Could not download the PDF');
-    } finally {
-      setIssueDownloading(false);
-    }
-  };
+  const openIssuePreview = (issueId: number, slipNo: string) => setIssuePreview({ id: issueId, slipNo });
 
   const run = useMutation({
     mutationFn: (kind: ActionKind) =>
@@ -234,6 +163,24 @@ export default function RequisitionDetail() {
     onError: (err) => toast.fromError(err, 'Could not reverse the issue'),
   });
 
+  // p3-invsync: short-close / reopen one line, with its reason (docs/CLOSE_LOGIC_REQUISITION.md).
+  const [lineAction, setLineAction] = useState<{ kind: 'short-close' | 'reopen'; line: RequisitionLine } | null>(null);
+  const [lineReason, setLineReason] = useState('');
+  const closeLine = useMutation({
+    mutationFn: (p: { kind: 'short-close' | 'reopen'; lineId: number; reason: string }) =>
+      api.post<{ message: string }>(`/requisitions/${id}/lines/${p.lineId}/${p.kind}`, { reason: p.reason }),
+    onSuccess: (res) => {
+      toast.success('Requisition updated', res.message);
+      setLineAction(null); setLineReason('');
+      void qc.invalidateQueries({ queryKey: ['requisitions'] });
+      void qc.invalidateQueries({ queryKey: ['requisition', id] });
+    },
+    onError: (err) => toast.fromError(err),
+  });
+
+  // p9: where the requisition stands in the material issue process (display only).
+  const workflowStages = useMemo(() => (data ? requisitionStages(data) : []), [data]);
+
   if (isLoading) return <LoadingBlock label="Loading requisition…" />;
   if (error) return <ErrorState error={error} onRetry={() => void refetch()} />;
   if (!data) return null;
@@ -252,13 +199,14 @@ export default function RequisitionDetail() {
   const mayChange = mayChangeRequisition(data, viewer);
   const maySubmit = maySubmitRequisition(data, viewer);
 
-  const ownRequisition = data.requester_user_id === user?.id;
-  const blockedBySelfApproval = ownRequisition && !isSuperAdmin;
-  const wrongHod = data.hod_user_id !== null && data.hod_user_id !== user?.id && !isSuperAdmin;
-  const approveDisabled = blockedBySelfApproval || wrongHod;
-  const approveDisabledReason = blockedBySelfApproval
-    ? 'You cannot approve a requisition you raised yourself.'
-    : wrongHod ? 'Only this requisition\'s HOD can approve it.' : undefined;
+  // Approve / Return / Reject: any approver on a requisition someone else raised; their own only an HOD,
+  // Admin or Super Admin (the server decides and says why not: viewerDecisionBlockedReason).
+  const mayDecide = data.viewerMayDecide === true;
+  const decisionBlockedReason = mayDecide ? undefined
+    : data.viewerDecisionBlockedReason
+      ?? 'Only an HOD, Admin or Super Admin (or a user explicitly authorised to approve requisitions) can approve, reject or return a Requisition.';
+  const approveDisabled = !mayDecide;
+  const approveDisabledReason = decisionBlockedReason;
 
   // Only slips still standing block a cancel; a reversed one returned its stock.
   const postedIssueCount = data.issues.filter((i) => i.status !== 'REVERSED').length;
@@ -271,6 +219,9 @@ export default function RequisitionDetail() {
   const totalExcess = data.lines.reduce((s, l) => s + Number(l.excess_qty), 0);
   const totalEstimatedValue = data.lines.reduce((s, l) => s + (l.estimated_value != null ? Number(l.estimated_value) : 0), 0);
   const unpricedLinesCount = data.lines.filter((l) => l.estimated_rate == null || Number(l.estimated_rate) <= 0).length;
+  // p3-invsync: short-close / reopen a line: the Store, or this requisition's HOD (server checks the same).
+  const mayCloseLines = (can('requisition.issue') || isSuperAdmin || (data.hod_user_id != null && data.hod_user_id === user?.id))
+    && ['APPROVED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CLOSED'].includes(data.status);
 
   return (
     <>
@@ -294,8 +245,7 @@ export default function RequisitionDetail() {
         actions={
           <>
             <Button variant="ghost" size="sm" icon={<ArrowLeft size={13} />} onClick={() => navigate('/requisitions')}>Back</Button>
-            <Button variant="secondary" size="sm" icon={<Eye size={13} />} onClick={() => void openPreview()}>Preview</Button>
-            <Button variant="secondary" size="sm" icon={<Download size={13} />} loading={downloading} onClick={() => void downloadPdf()}>Download PDF</Button>
+            <DocumentActionBar kind="requisition" id={Number(id)} docNo={data.requisition_no} onOpenPreview={() => setPreviewOpen(true)} />
 
             {editable && (can('requisition.edit') || can('requisition.approve')) && mayChange && (
               <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => navigate(`/requisitions/${id}/edit`)}>Edit</Button>
@@ -325,8 +275,8 @@ export default function RequisitionDetail() {
               <Button
                 variant="secondary" size="sm" icon={<RotateCcw size={13} />}
                 onClick={() => { setReason(''); setAction('return'); }}
-                disabled={wrongHod && !isSuperAdmin}
-                title={wrongHod ? 'Only this requisition\'s HOD can return it.' : undefined}
+                disabled={!mayDecide}
+                title={decisionBlockedReason}
               >
                 Return
               </Button>
@@ -335,8 +285,8 @@ export default function RequisitionDetail() {
               <Button
                 variant="danger" size="sm" icon={<XCircle size={13} />}
                 onClick={() => { setReason(''); setAction('reject'); }}
-                disabled={wrongHod && !isSuperAdmin}
-                title={wrongHod ? 'Only this requisition\'s HOD can reject it.' : undefined}
+                disabled={!mayDecide}
+                title={decisionBlockedReason}
               >
                 Reject
               </Button>
@@ -354,6 +304,11 @@ export default function RequisitionDetail() {
               </Button>
             )}
 
+            {/* p3-invsync: this requisition's Document History (document and line level). */}
+            <Button variant="ghost" size="sm" icon={<History size={13} />} onClick={() => navigate(`/history?documentNo=${encodeURIComponent(data.requisition_no)}`)}>
+              History
+            </Button>
+
             {(isDraft || (data.status === 'APPROVED' && !hasAnyIssue)) && can('requisition.edit') && mayChange && (
               <Button variant="ghost" size="sm" icon={<Ban size={13} />} onClick={() => { setReason(''); setAction('cancel'); }}>
                 Cancel
@@ -362,6 +317,8 @@ export default function RequisitionDetail() {
           </>
         }
       />
+
+      <WorkflowTracker title="Material issue process" stages={workflowStages} status={<StatusBadge status={data.status} />} />
 
       {(isRejected || isReturned) && data.hod_decision_reason && (
         <div
@@ -381,6 +338,23 @@ export default function RequisitionDetail() {
         </div>
       )}
 
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 'var(--sp-3)', gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
+        <Segmented
+          ariaLabel="Requisition view mode"
+          size="sm"
+          value={docView}
+          onChange={(v) => setDocView(v as 'details' | 'print')}
+          options={[
+            { value: 'details', label: 'ERP Details' },
+            { value: 'print', label: 'Official Slip Preview' },
+          ]}
+        />
+      </div>
+
+      {docView === 'print' ? (
+        <EmbeddedDocumentPreview kind="requisition" id={Number(id)} docNo={data.requisition_no} refreshKey={`${data.status}|${data.hod_status}|${data.store_status}`} />
+      ) : (
+        <>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
         <StatTile label="Requested quantity" value={qty(totalRequested)} />
         <StatTile label="Issued" value={qty(totalIssued)} tone="info" />
@@ -436,6 +410,7 @@ export default function RequisitionDetail() {
                   {canSeeFinancials && <th className="right" style={{ minWidth: 105 }}>Rate</th>}
                   {canSeeFinancials && <th className="right" style={{ minWidth: 110 }}>Value</th>}
                   <th className="center">Status</th>
+                  {mayCloseLines && <th className="center">Close</th>}
                 </tr>
               </thead>
               <tbody>
@@ -475,7 +450,24 @@ export default function RequisitionDetail() {
                         )}
                       </td>
                     )}
-                    <td className="center"><StatusBadge status={l.line_status} /></td>
+                    <td className="center">
+                      <StatusBadge status={l.line_status} />
+                      {l.short_closed_at && (
+                        <div className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }} title={l.short_close_reason ?? ''}>
+                          Short-closed {qty(l.short_closed_qty ?? 0)}
+                        </div>
+                      )}
+                    </td>
+                    {mayCloseLines && (
+                      <td className="center">
+                        {!l.short_closed_at && Number(l.pending_qty) > 0 && (data.status === 'APPROVED' || data.status === 'PARTIALLY_ISSUED') && (
+                          <Button variant="ghost" size="sm" onClick={() => { setLineReason(''); setLineAction({ kind: 'short-close', line: l }); }}>Short-close</Button>
+                        )}
+                        {l.short_closed_at && ['APPROVED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CLOSED'].includes(data.status) && (
+                          <Button variant="ghost" size="sm" onClick={() => { setLineReason(''); setLineAction({ kind: 'reopen', line: l }); }}>Reopen</Button>
+                        )}
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -494,6 +486,7 @@ export default function RequisitionDetail() {
                     </td>
                   )}
                   <td />
+                  {mayCloseLines && <td />}
                 </tr>
               </tfoot>
             </table>
@@ -506,7 +499,7 @@ export default function RequisitionDetail() {
         </CardBody>
       </Card>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(400px, 1fr))', gap: 'var(--sp-4)' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(400px, 100%), 1fr))', gap: 'var(--sp-4)' }}>
         <Card>
           <CardHeader
             icon={<PackageCheck size={15} />}
@@ -557,12 +550,8 @@ export default function RequisitionDetail() {
                           </td>
                           <td className="right">
                             <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }}>
-                              <Button variant="ghost" size="sm" icon={<Eye size={13} />} title="Preview" onClick={() => void openIssuePreview(iss.id, iss.issue_slip_no)} />
-                              <Button
-                                variant="ghost" size="sm" icon={<FileText size={13} />} title="Download PDF"
-                                onClick={() => void download(`/requisitions/issues/${iss.id}/pdf`, `${iss.issue_slip_no}.pdf`)}
-                              >
-                                PDF
+                              <Button variant="ghost" size="sm" icon={<Eye size={13} />} title="Preview, print, PDF or Excel" onClick={() => openIssuePreview(iss.id, iss.issue_slip_no)}>
+                                Slip
                               </Button>
                               {!reversed && can('requisition.issue') && (
                                 <Button
@@ -573,6 +562,9 @@ export default function RequisitionDetail() {
                                   Reverse
                                 </Button>
                               )}
+                              {/* p7-del: Admin only; the server allows it once the slip is reversed. */}
+                              <PermanentDeleteButton type="requisition-issue" id={iss.id} docNo={iss.issue_slip_no}
+                                                     invalidate={[['requisition', id], ['requisitions']]} size="sm" />
                             </div>
                           </td>
                         </tr>
@@ -676,6 +668,36 @@ export default function RequisitionDetail() {
         }
       />
 
+      {lineAction && (
+        <Modal
+          open
+          onClose={() => setLineAction(null)}
+          busy={closeLine.isPending}
+          title={lineAction.kind === 'short-close'
+            ? `Short-close line ${lineAction.line.line_no} (${lineAction.line.item_code})?`
+            : `Reopen line ${lineAction.line.line_no} (${lineAction.line.item_code})?`}
+          subtitle={lineAction.kind === 'short-close'
+            ? `Its pending ${qty(lineAction.line.pending_qty)} will no longer be issued; what is issued stays issued. The requisition completes (Closed) once every line is issued or short-closed.`
+            : `Its short-closed ${qty(lineAction.line.short_closed_qty ?? 0)} becomes pending again and the requisition reopens for issue.`}
+          footer={(
+            <>
+              <Button variant="ghost" onClick={() => setLineAction(null)}>Keep as is</Button>
+              <Button
+                variant="primary"
+                loading={closeLine.isPending}
+                onClick={() => closeLine.mutate({ kind: lineAction.kind, lineId: lineAction.line.requisition_line_id, reason: lineReason.trim() })}
+              >
+                {lineAction.kind === 'short-close' ? 'Short-close line' : 'Reopen line'}
+              </Button>
+            </>
+          )}
+        >
+          <Field label="Reason (optional)" hint="Optional — saved in Document History and audit log when entered.">
+            <Textarea value={lineReason} onChange={(e) => setLineReason(e.target.value)} rows={3} placeholder={lineAction.kind === 'short-close' ? 'e.g. Balance not required by production' : 'e.g. Required again'} />
+          </Field>
+        </Modal>
+      )}
+
       {reversingSlip && (
         <Modal
           title={`Reverse ${reversingSlip.issue_slip_no}?`}
@@ -686,7 +708,7 @@ export default function RequisitionDetail() {
           open={Boolean(reversingSlip)}
           onClose={() => setReversingSlip(null)}
         >
-          <Field label="Why is this issue being reversed?" required hint="At least 5 characters. Shown on the slip and saved in the audit log.">
+          <Field label="Reason for reversal (optional)" hint="Optional — shown on the slip and saved in audit log when entered.">
             <Textarea
               rows={3}
               value={reverseReason}
@@ -701,13 +723,14 @@ export default function RequisitionDetail() {
               variant="danger"
               icon={<Undo2 size={14} />}
               loading={reverseIssue.isPending}
-              disabled={reverseReason.trim().length < 5}
               onClick={() => reverseIssue.mutate({ issueId: reversingSlip.id, reason: reverseReason.trim() })}
             >
               Reverse issue
             </Button>
           </div>
         </Modal>
+      )}
+        </>
       )}
 
       <StoreIssueModal
@@ -722,67 +745,20 @@ export default function RequisitionDetail() {
           void qc.invalidateQueries({ queryKey: ['inventory-requisition-queue'] });
           void qc.invalidateQueries({ queryKey: ['inventory-stock'] });
           if (info?.issueId) {
-            void openIssuePreview(info.issueId, info.issueSlipNo || 'Issue Slip');
+            openIssuePreview(info.issueId, info.issueSlipNo || 'Issue Slip');
           }
         }}
         onStale={() => void qc.invalidateQueries({ queryKey: ['requisition', id] })}
       />
 
-      <Modal
-        open={previewOpen}
-        onClose={closePreview}
-        title={`Requisition Slip — ${data.requisition_no}`}
-        subtitle="This is the same document generated as a PDF"
-        size="xl"
-        footer={
-          <>
-            <Button variant="ghost" onClick={closePreview}>Close</Button>
-            <Button variant="secondary" icon={<Printer size={14} />} onClick={printFromPreview} disabled={!previewHtml}>Print</Button>
-            <Button variant="primary" icon={<Download size={14} />} loading={downloading} onClick={() => void downloadPdf()}>Download PDF</Button>
-          </>
-        }
-      >
-        {previewLoading ? (
-          <LoadingBlock height={500} />
-        ) : (
-          <iframe
-            ref={previewFrameRef}
-            title={`Requisition ${data.requisition_no} preview`}
-            // No allow-scripts: the document never runs anything, whatever it holds.
-            // Same origin so Print can reach it; modals so it may open the print dialog.
-            sandbox="allow-same-origin allow-modals"
-            srcDoc={previewHtml ?? ''}
-            style={{ width: '100%', height: '72vh', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', background: '#fff' }}
-          />
-        )}
-      </Modal>
-
-      <Modal
+      <DocumentSoftCopyModal kind="requisition" id={Number(id)} docNo={data.requisition_no} open={previewOpen} onClose={() => setPreviewOpen(false)} />
+      <DocumentSoftCopyModal
+        kind="issue-slip"
+        id={issuePreview?.id ?? null}
+        docNo={issuePreview?.slipNo ?? ''}
         open={issuePreview !== null}
-        onClose={closeIssuePreview}
-        title={`Issue Slip — ${issuePreview?.slipNo ?? ''}`}
-        subtitle="This is the same document generated as a PDF"
-        size="xl"
-        footer={
-          <>
-            <Button variant="ghost" onClick={closeIssuePreview}>Close</Button>
-            <Button variant="secondary" icon={<Printer size={14} />} onClick={printIssueFromPreview} disabled={!issuePreviewHtml}>Print</Button>
-            <Button variant="primary" icon={<Download size={14} />} loading={issueDownloading} onClick={() => void downloadIssuePdf()}>Download PDF</Button>
-          </>
-        }
-      >
-        {issuePreviewLoading ? (
-          <LoadingBlock height={500} />
-        ) : (
-          <iframe
-            ref={issuePreviewFrameRef}
-            title={`Issue slip ${issuePreview?.slipNo ?? ''} preview`}
-            sandbox="allow-same-origin allow-modals"
-            srcDoc={issuePreviewHtml ?? ''}
-            style={{ width: '100%', height: '72vh', border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', background: '#fff' }}
-          />
-        )}
-      </Modal>
+        onClose={() => setIssuePreview(null)}
+      />
       <ItemHistoryModal itemId={historyItemId} context="requisition" onClose={() => setHistoryItemId(null)} />
     </>
   );
@@ -803,6 +779,9 @@ function StoreIssueModal({
   const [mlnAllocationsByLine, setMlnAllocationsByLine] = useState<Record<number, MlnAllocationSelection[]>>({});
   const [activeMlnLine, setActiveMlnLine] = useState<RequisitionLine | null>(null);
   const [remarks, setRemarks] = useState('');
+  // p3-invsync: Employee / Requested By — who receives the material (by default the requester).
+  // Left empty, the slip records the requisition's own requester (as every slip before 069 did).
+  const [receivedBy, setReceivedBy] = useState<number | null>(null);
   const [confirmedExcess, setConfirmedExcess] = useState(false);
   const [figuresMoved, setFiguresMoved] = useState(false);
   // A double click posted two slips and deducted the stock twice (E2E S4-12):
@@ -823,7 +802,7 @@ function StoreIssueModal({
           mlnAllocations: mlnAllocationsByLine[l.requisition_line_id],
         }))
         .filter((l) => Number(l.issueQty) > 0);
-      return api.post<{ issueSlipNo: string; issueId?: number; status: string; message: string }>(`/requisitions/${requisition.id}/issue`, { lines, remarks });
+      return api.post<{ issueSlipNo: string; issueId?: number; status: string; message: string }>(`/requisitions/${requisition.id}/issue`, { lines, remarks, receivedByUserId: receivedBy ?? undefined });
     },
     onSuccess: (res) => {
       toast.success('Material issued', res.message);
@@ -982,8 +961,13 @@ function StoreIssueModal({
           </table>
         </div>
 
-        <div style={{ marginTop: 'var(--sp-3)' }}>
-          <Input value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Remarks (optional)" />
+        <div className="form-grid" style={{ marginTop: 'var(--sp-3)', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))' }}>
+          <Field label="Employee (received by)" hint={'Requested by ' + requisition.employee_name + (requisition.employee_code ? ' (' + requisition.employee_code + ')' : '')}>
+            <RequesterSelect value={receivedBy} placeholder={'Same as requester: ' + requisition.employee_name} onChange={(uid) => setReceivedBy(uid)} />
+          </Field>
+          <Field label="Remarks">
+            <Input value={remarks} onChange={(e) => setRemarks(e.target.value)} placeholder="Remarks (optional)" />
+          </Field>
         </div>
 
         {anyExcess && (

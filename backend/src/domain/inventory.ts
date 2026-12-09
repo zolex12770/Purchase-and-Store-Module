@@ -6,7 +6,7 @@
  */
 import { type Queryable, txQuery, txQueryOne } from '../db/index.js';
 import { nextDocumentNumber } from './numbering.js';
-import { ValidationError, ConflictError } from '../core/errors.js';
+import { ValidationError, ConflictError, BusinessRuleError } from '../core/errors.js';
 
 export const INVENTORY_CATEGORIES = ['RM', 'FG', 'TRADING', 'WIP', 'GENERAL'] as const;
 export type InventoryCategory = (typeof INVENTORY_CATEGORIES)[number];
@@ -121,6 +121,155 @@ export function classifyItemCategory(itemCode: string, mainGroup = '', descripti
   return 'GENERAL';
 }
 
+const TRADING_DOC_PREFIX = /^Z[GI]?\/TM\//i;
+const looksTrading = (v: string | null | undefined): boolean => Boolean(v && /\bTRADING\b/i.test(v));
+
+/**
+ * Resolves whether an item belongs in TRADING inventory from its lookups/attributes.
+ * Never downgrades an existing 'TRADING' classification back to 'WIP'.
+ */
+export async function resolveItemInventoryCategory(
+  tx: Queryable,
+  opts: {
+    itemTypeId?: number | null;
+    indentTypeId?: number | null;
+    currentCategory?: string | null;
+  },
+): Promise<string | null> {
+  const ids = [opts.itemTypeId, opts.indentTypeId].filter((v): v is number => Number.isFinite(v) && Number(v) > 0);
+  if (ids.length > 0) {
+    const rows = await txQuery<{ name: string | null; code: string | null }>(
+      tx,
+      `SELECT name, code FROM lookups WHERE id = ANY($1::bigint[])`,
+      [ids],
+    );
+    if (rows.some((r) => looksTrading(r.name) || looksTrading(r.code))) {
+      return 'TRADING';
+    }
+  }
+  return opts.currentCategory === 'TRADING' ? 'TRADING' : (opts.currentCategory ?? null);
+}
+
+/**
+ * Authoritative Trading Material classification check across GRN/PO/Indent series,
+ * GRN type, PO/Indent type, Item Master type/category, and code prefix.
+ * Trading Material must never be posted into WIP inventory.
+ */
+export async function resolveMovementCategoryHint(
+  tx: Queryable,
+  input: {
+    docType?: string | null;
+    docId?: number | null;
+    docNo?: string | null;
+    itemId?: number | null;
+    itemCode?: string | null;
+  },
+): Promise<{ isTrading: boolean; reason: string | null }> {
+  const docNo = (input.docNo ?? '').trim();
+  if (TRADING_DOC_PREFIX.test(docNo)) {
+    return { isTrading: true, reason: `Document series ${docNo} is Trading Material` };
+  }
+
+  if (input.docType === 'GRN' && input.docId) {
+    const grnInfo = await txQueryOne<{
+      grn_no: string;
+      grn_type_name: string | null;
+      grn_type_code: string | null;
+      has_trading_po: boolean;
+    }>(
+      tx,
+      `SELECT gh.grn_no,
+              gt.name AS grn_type_name,
+              gt.code AS grn_type_code,
+              EXISTS (
+                SELECT 1 FROM grn_lines gl
+                  JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+                  JOIN purchase_order_headers poh ON poh.id = pol.po_id
+                  LEFT JOIN lookups pt ON pt.id = poh.po_type_id
+                  LEFT JOIN lookups it ON it.id = poh.indent_type_id
+                 WHERE gl.grn_id = gh.id
+                   AND (upper(poh.po_no) LIKE 'Z/TM/%' OR pt.name ILIKE '%TRADING%' OR it.name ILIKE '%TRADING%')
+              ) AS has_trading_po
+         FROM grn_headers gh
+         LEFT JOIN lookups gt ON gt.id = gh.grn_type_id
+        WHERE gh.id = $1`,
+      [input.docId],
+    );
+    if (grnInfo) {
+      if (
+        TRADING_DOC_PREFIX.test(grnInfo.grn_no)
+        || looksTrading(grnInfo.grn_type_name)
+        || looksTrading(grnInfo.grn_type_code)
+        || grnInfo.has_trading_po
+      ) {
+        return { isTrading: true, reason: `GRN ${grnInfo.grn_no} is classified as Trading Material` };
+      }
+    }
+  }
+
+  const itemRow = input.itemId
+    ? await txQueryOne<{
+        item_code: string;
+        item_description: string;
+        inventory_category: string | null;
+        item_type_name: string | null;
+        item_type_code: string | null;
+        indent_type_name: string | null;
+        main_group_name: string | null;
+      }>(
+        tx,
+        `SELECT i.item_code, i.item_description, i.inventory_category,
+                it.name AS item_type_name, it.code AS item_type_code,
+                indt.name AS indent_type_name, mg.name AS main_group_name
+           FROM items i
+           LEFT JOIN lookups it ON it.id = i.item_type_id
+           LEFT JOIN lookups indt ON indt.id = i.indent_type_id
+           LEFT JOIN lookups mg ON mg.id = i.main_group_id
+          WHERE i.id = $1`,
+        [input.itemId],
+      )
+    : input.itemCode
+      ? await txQueryOne<{
+          item_code: string;
+          item_description: string;
+          inventory_category: string | null;
+          item_type_name: string | null;
+          item_type_code: string | null;
+          indent_type_name: string | null;
+          main_group_name: string | null;
+        }>(
+          tx,
+          `SELECT i.item_code, i.item_description, i.inventory_category,
+                  it.name AS item_type_name, it.code AS item_type_code,
+                  indt.name AS indent_type_name, mg.name AS main_group_name
+             FROM items i
+             LEFT JOIN lookups it ON it.id = i.item_type_id
+             LEFT JOIN lookups indt ON indt.id = i.indent_type_id
+             LEFT JOIN lookups mg ON mg.id = i.main_group_id
+            WHERE i.deleted_at IS NULL AND upper(i.item_code) = upper($1)
+            ORDER BY i.is_active DESC, i.id DESC
+            LIMIT 1`,
+          [input.itemCode],
+        )
+      : null;
+
+  if (itemRow) {
+    if (
+      itemRow.inventory_category === 'TRADING'
+      || looksTrading(itemRow.item_type_name)
+      || looksTrading(itemRow.item_type_code)
+      || looksTrading(itemRow.indent_type_name)
+      || classifyItemCategory(itemRow.item_code, itemRow.main_group_name ?? '', itemRow.item_description) === 'TRADING'
+    ) {
+      return { isTrading: true, reason: `Item ${itemRow.item_code} is classified as Trading Material` };
+    }
+  } else if (input.itemCode && classifyItemCategory(input.itemCode) === 'TRADING') {
+    return { isTrading: true, reason: `Item ${input.itemCode} is classified as Trading Material` };
+  }
+
+  return { isTrading: false, reason: null };
+}
+
 /**
  * Reverses a movement that was entered in the ERP (never a Google Sheet row — those
  * follow the sheet). The original row is kept and marked REVERSED with who/when/why;
@@ -180,6 +329,8 @@ export async function reverseInventoryMovement(
          VALUES ($1, 'INVENTORY_REVERSAL', 'INVENTORY', $2, $3, $4, $5, $6, $7, CURRENT_DATE, $8)`,
         [t.item_id, t.txn_no, Math.max(-applied, 0), Math.max(applied, 0), after, item.uom_id, `${t.category} (reversal)`, ctx.userId],
       );
+      // Not queued for the inventory sheet writer: the workspace dialog's movements reach the sheet through the
+      // store's own register entry, and the sync follows the sheet for them (review of 2-Dec, erp-pending.ts).
       itemStockAfter = after;
     }
   }
@@ -262,6 +413,19 @@ export async function recordInventoryMovement(
     throw ValidationError(
       'This item is not in the Purchase item master, so a movement cannot be recorded in the ERP. Record it in the Google Sheet.',
     );
+  }
+  if (input.category === 'WIP') {
+    const hint = await resolveMovementCategoryHint(tx, {
+      docType: input.referenceDocType ?? null,
+      docNo: input.referenceDocNo ?? null,
+      itemId: input.itemId,
+      itemCode: baseItem.item_code,
+    });
+    if (hint.isTrading) {
+      throw BusinessRuleError(
+        `${hint.reason ?? baseItem.item_code}: Trading Material cannot be posted into WIP inventory. Use TRADING instead.`,
+      );
+    }
   }
 
   let invItem = await txQueryOne<{
@@ -442,6 +606,9 @@ export async function recordInventoryMovement(
         input.userId ?? null,
       ],
     );
+    // Not queued for the inventory sheet writer (review of 2-Dec): the workspace dialog tells the user to enter the
+    // movement in the sheet register as well, so the sheet is its one channel and the sync follows the sheet
+    // for it (erp-pending.ts); a written ERP row next to the store's own row would count it twice.
   }
 
   return {

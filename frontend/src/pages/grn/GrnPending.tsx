@@ -25,6 +25,20 @@ import { StatTile } from '../../components/KpiCard';
 import { HelpStrip, ReceiptBadge } from '../../components/simple';
 import { groupRows } from '../../lib/pickSelection';
 import { qty, money, formatDate, text, count } from '../../lib/format';
+import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+
+/** GET /grn/po-items/totals: the list's figures over every matching line. */
+interface PendingTotals {
+  po_count: number;
+  line_count: number;
+  pending_qty: string;
+  pending_value: string;
+  pending_gst_value?: string;
+  pending_total_value?: string;
+  supplier_count: number;
+  overdue_line_count?: number;
+  by_uom?: UomTotalRow[];
+}
 
 interface PendingLine {
   po_line_id: number;
@@ -41,6 +55,12 @@ interface PendingLine {
   po_qty: string;
   received_qty: string;
   pending_grn_qty: string;
+  open_pending_qty?: string;
+  open_pending_amount?: string;
+  open_pending_gst_amount?: string;
+  open_pending_total_amount?: string;
+  final_rate?: string;
+  gst_pct?: string;
   amount: string;
   line_status: string;
   indent_no: string | null;
@@ -59,12 +79,19 @@ export default function GrnPending() {
     departmentId: filters.departmentId,
     costCentreId: filters.costCentreId,
     itemId: filters.itemId,
+    uomId: filters.uomId,
+    overdue: filters.overdue,
     userId: filters.userId,
     hodId: filters.hodId,
     dateFrom: filters.dateFrom,
     dateTo: filters.dateTo,
+    // Owner, 2-Dec (common filters): PO number, item code / description.
+    docNo: filters.docNo,
+    itemText: filters.itemText,
+    sortBy: filters.sortBy,
+    sortDir: filters.sortDir,
     view: 'pending',
-    limit: 500,
+    limit: 5000,
   });
 
   const list = useQuery({
@@ -73,11 +100,17 @@ export default function GrnPending() {
     staleTime: 0,
   });
 
+  // p12 (owner: correct Pending GRN everywhere): the tiles count EVERY matching line (the list shows at most 500).
+  const totals = useQuery({
+    queryKey: ['grn-po-items-pending', 'totals', query],
+    queryFn: () => api.get<PendingTotals>(`/grn/po-items/totals${query}`),
+    staleTime: 0,
+  });
+
   const rows = list.data ?? [];
   const groups = useMemo(() => groupRows(rows, (r) => r.po_id), [rows]);
-  const totalPendingQty = rows.reduce((s, r) => s + Number(r.pending_grn_qty), 0);
-  const totalPendingValue = rows.reduce((s, r) => s + (Number(r.pending_grn_qty) * (Number(r.amount) / Number(r.po_qty || 1))), 0);
-  const distinctSuppliers = new Set(rows.map((r) => r.supplier_id)).size;
+  const t = totals.data;
+  const tile = (v: string | undefined) => (v ?? (totals.isError ? '—' : '…'));
 
   // Collapsible state: expanded PO groups
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
@@ -115,16 +148,46 @@ export default function GrnPending() {
       </HelpStrip>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
-        <StatTile label="Purchase orders pending" value={String(groups.length)} tone={groups.length > 0 ? 'warning' : undefined} />
-        <StatTile label="Items pending" value={String(rows.length)} />
-        <StatTile label="Pending quantity" value={qty(totalPendingQty)} />
-        <StatTile label="Pending value (est.)" value={money(totalPendingValue)} />
-        <StatTile label="Suppliers" value={String(distinctSuppliers)} />
+        <StatTile label="Purchase orders pending" value={tile(t && String(t.po_count))} tone={t && t.po_count > 0 ? 'warning' : undefined} />
+        <StatTile label="Items pending" value={tile(t && String(t.line_count))} />
+        <StatTile
+          label="Pending quantity"
+          value={t ? (t.by_uom?.length && Number(t.pending_qty) > 0 ? formatUomTotals(t.by_uom, 'pendingQty') : qty(Number(t.pending_qty))) : tile(undefined)}
+          sub={t ? formatUomTooltip(t.by_uom, 'pendingQty') : undefined}
+        />
+        <StatTile
+          label="Pending value"
+          value={tile(t && money(Number(t.pending_value)))}
+          sub={t?.pending_total_value ? `Incl. GST: ${money(Number(t.pending_total_value))}` : undefined}
+        />
+        <StatTile label="Suppliers" value={tile(t && String(t.supplier_count))} />
       </div>
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
-        show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'item']}
+        show={['dateRange', 'docNo', 'itemText', 'user', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'item', 'uom']}
+        labels={{ docNo: 'PO no' }}
+        primary={['docNo', 'supplier']}
+        toggles={[{ param: 'overdue', label: 'Overdue only', title: 'Pending PO lines whose due date has passed' }]}
+        search={{
+          value: filters.search as string | undefined,
+          onChange: (v) => setFilters({ search: v }),
+          placeholder: 'Search PO no, supplier, item…',
+          width: 240,
+        }}
+        sort={{
+          options: [
+            { value: 'poDate', label: 'PO Date' },
+            { value: 'poNo', label: 'PO No' },
+            { value: 'supplierName', label: 'Supplier' },
+            { value: 'itemCode', label: 'Item Code' },
+            { value: 'pendingQty', label: 'Pending Qty' },
+            { value: 'ageDays', label: 'Age (days)' },
+          ],
+          sortBy: filters.sortBy as string | undefined,
+          sortDir: filters.sortDir as 'asc' | 'desc' | undefined,
+          onChange: (sortBy, sortDir) => setFilters({ sortBy, sortDir }),
+        }}
       />
 
       <Card>
@@ -201,13 +264,15 @@ export default function GrnPending() {
                     {/* Expanded item details */}
                     {isOpen && (
                       <div style={{ padding: '0 var(--sp-4) var(--sp-3)', paddingLeft: 'calc(var(--sp-4) + 28px)' }}>
-                        <table className="table table-compact" style={{ width: '100%' }}>
+                        <div className="table-wrap" style={{ maxHeight: '55vh' }}>
+                          <table className="table table-compact" style={{ width: '100%' }}>
                           <thead>
                             <tr>
                               <th>Item</th>
                               <th className="right">Ordered</th>
                               <th className="right">Already received</th>
                               <th className="right">Pending to receive</th>
+                              <th className="right">Pending value</th>
                               <th>Status</th>
                             </tr>
                           </thead>
@@ -229,11 +294,20 @@ export default function GrnPending() {
                                 <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
                                   {qty(r.pending_grn_qty)} {text(r.uom_code)}
                                 </td>
+                                <td className="right num">
+                                  <div>{money(Number(r.open_pending_amount ?? 0))}</div>
+                                  {Number(r.open_pending_gst_amount ?? 0) > 0 && (
+                                    <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
+                                      Incl. GST: {money(Number(r.open_pending_total_amount ?? 0))}
+                                    </div>
+                                  )}
+                                </td>
                                 <td><ReceiptBadge status={r.line_status} /></td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -242,9 +316,9 @@ export default function GrnPending() {
             </div>
           </>
         )}
-        {rows.length >= 500 && (
+        {rows.length >= 5000 && (
           <div style={{ padding: 'var(--sp-3) var(--sp-4)', fontSize: 'var(--text-sm)', color: 'var(--text-muted)', borderTop: '1px solid var(--border-subtle)' }}>
-            Showing the first {count(500)} pending items. Use the search box to find others.
+            Showing the first {count(5000)} pending items. Narrow the filters (PO no, item, supplier) to find others.
           </div>
         )}
       </Card>

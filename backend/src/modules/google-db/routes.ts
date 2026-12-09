@@ -21,13 +21,19 @@ import { z } from 'zod';
 import { query } from '../../db/index.js';
 import { asyncHandler, sendOk, validateBody } from '../../core/http.js';
 import { requirePermission } from '../../auth/middleware.js';
-import { actorFrom } from '../../core/audit.js';
+import { actorFrom, audit } from '../../core/audit.js';
+import { isSyncEnabled } from '../google-sync/engine.js';
 import {
   replicaStatus, requestFullExport, jobHistory, writeControlSheets, writeErrorSheet,
+  assertLiveSyncOn, failedItems, resetFailed,
 } from './replica.js';
 import { drainOutbox } from './drain.js';
 import { queueJob, cancelActiveJob } from './jobs.js';
 import { planImport, commitImport } from './import.js';
+import { runExclusive } from './scheduler.js';
+import { googleDbConfig } from './client.js';
+import { ConflictError, NotConfiguredError } from '../../core/errors.js';
+import { BUSINESS_VIEWS } from './views/index.js';
 
 const router = Router();
 
@@ -87,14 +93,20 @@ router.post(
   })),
   asyncHandler(async (req, res) => {
     const { sheets, pruneLegacy } = req.body as { sheets?: string[]; pruneLegacy: boolean };
+    // Pruning deletes tabs in Google right now, so it obeys the Live Sync switch;
+    // queueing alone does not talk to Google (the worker waits for Live Sync).
+    if (pruneLegacy) await assertLiveSyncOn('removing the retired tabs');
     const result = await requestFullExport({
       actorUserId: actorFrom(req).userId ?? undefined, sheets, pruneLegacy,
     });
+    if (!result.queued && result.job) throw ConflictError(result.reason ?? 'Another background job is running.');
+    const liveSyncOn = await isSyncEnabled().catch(() => false);
     sendOk(res, {
       ...result,
       message: result.queued
-        ? 'Full export queued. It runs in the background in slices; the ERP is unaffected. '
-          + 'Watch progress on GET /google-db/status.'
+        ? `Export of ${sheets?.length ? sheets.join(', ') : 'every tab'} queued (job #${result.job?.id}). `
+          + 'It runs in the background in slices; the ERP is unaffected. Each tab is cleared and rewritten from SQL.'
+          + (liveSyncOn ? '' : ' Live Sync is OFF: the export starts when Live Sync is switched ON.')
         : (result.reason ?? 'The Google replica is not configured.'),
     });
   }),
@@ -131,6 +143,50 @@ router.post(
   }),
 );
 
+/* ── GET /google-db/failed — rows Google refused + dead-lettered changes ───── */
+
+router.get(
+  '/failed',
+  requirePermission('sync.view'),
+  asyncHandler(async (req, res) => {
+    const sheet = typeof req.query.sheet === 'string' && req.query.sheet ? req.query.sheet : undefined;
+    if (sheet && !BUSINESS_VIEWS.some((v) => v.sheet === sheet)) throw ConflictError(`No such replica tab: ${sheet}.`);
+    sendOk(res, await failedItems({ sheet, limit: Number(req.query.limit ?? 100) || 100 }));
+  }),
+);
+
+/* ── POST /google-db/retry — retry failed rows/changes now ─────────────────── */
+
+router.post(
+  '/retry',
+  requirePermission('sync.admin'),
+  validateBody(z.object({ sheet: z.string().trim().min(1).optional() })),
+  asyncHandler(async (req, res) => {
+    const { sheet } = req.body as { sheet?: string };
+    if (sheet && !BUSINESS_VIEWS.some((v) => v.sheet === sheet)) throw ConflictError(`No such replica tab: ${sheet}.`);
+    const cfg = googleDbConfig();
+    if (!cfg.configured || !cfg.enabled) throw NotConfiguredError(cfg.reason ?? 'The Google replica is not configured.');
+    await assertLiveSyncOn('the retry');
+    const { reset, drain, still } = await runExclusive(async () => {
+      const r = await resetFailed(sheet);
+      const d = await drainOutbox(500);
+      const s = await failedItems({ sheet, limit: 500 });
+      return { reset: r, drain: d, still: s };
+    });
+    void audit({
+      actor: actorFrom(req), action: 'SYNC', entity: 'google_db', entityLabel: `Replica retry${sheet ? ` (${sheet})` : ''}`,
+      after: { reset, rowsWritten: drain.rowsWritten, rowsFailed: drain.rowsFailed, status: drain.status },
+      message: `Replica retry: ${reset.rows} failed row(s) and ${reset.changes} change(s) re-queued; ${drain.message}`,
+    });
+    sendOk(res, {
+      reset, drain,
+      stillFailedRows: still.rows.length,
+      stillFailedChanges: still.changes.length,
+      message: `${drain.message} Still failed: ${still.rows.length} row(s), ${still.changes.length} change(s).`,
+    });
+  }),
+);
+
 router.post(
   '/cancel-job',
   requirePermission('sync.admin'),
@@ -151,7 +207,10 @@ router.post(
   })),
   asyncHandler(async (req, res) => {
     const { limit } = req.body as { limit: number };
-    sendOk(res, await drainOutbox(limit));
+    await assertLiveSyncOn('the drain');
+    // Under the worker's guard: a manual drain overlapping a tick could place one
+    // record on two sheet rows.
+    sendOk(res, await runExclusive(() => drainOutbox(limit)));
   }),
 );
 
@@ -161,6 +220,7 @@ router.post(
   '/control-sheets',
   requirePermission('sync.admin'),
   asyncHandler(async (_req, res) => {
+    await assertLiveSyncOn('refreshing the control tabs');
     await writeControlSheets();
     await writeErrorSheet();
     sendOk(res, { message: 'Control tabs refreshed.' });
@@ -206,6 +266,8 @@ router.post(
   })),
   asyncHandler(async (req, res) => {
     const { sheets } = req.body as { sheets?: string[] };
+    // Writing sheet data into the ERP is a sync: it obeys the Live Sync switch like the others.
+    await assertLiveSyncOn('the import');
     const plan = await planImport(sheets);
     const result = await commitImport(plan, actorFrom(req));
     sendOk(res, { ...result, totals: plan.totals });

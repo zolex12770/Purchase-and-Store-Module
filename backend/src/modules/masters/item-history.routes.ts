@@ -164,6 +164,7 @@ async function grnSection(itemId: number, limit: number): Promise<Omit<Section, 
        LEFT JOIN suppliers s ON s.id = gh.supplier_id
        LEFT JOIN grn_line_mlns m ON m.grn_line_id = gl.id
       WHERE gl.item_id = $1 AND gh.status <> 'CANCELLED'
+        AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not a receipt
       ORDER BY gh.grn_date DESC, gl.id DESC
       LIMIT $2`,
     [itemId, limit],
@@ -187,6 +188,7 @@ async function qcSection(itemId: number, limit: number): Promise<Omit<Section, '
           ORDER BY qi.id DESC LIMIT 1
        ) q ON TRUE
       WHERE gl.item_id = $1 AND gh.status <> 'CANCELLED'
+        AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not a receipt
         AND (gl.qc_required IS TRUE OR gh.qc_status <> 'NOT_APPLICABLE'
              OR COALESCE(gl.rejected_qty, 0) > 0 OR q.id IS NOT NULL)
       ORDER BY gh.grn_date DESC, gl.id DESC
@@ -297,7 +299,8 @@ async function receiptSection(itemId: number, limit: number): Promise<Omit<Secti
             COUNT(*) OVER ()::int AS total_count
        FROM grn_line_mlns m
        JOIN grn_headers gh ON gh.id = m.grn_id
-       JOIN grn_lines gl ON gl.id = m.grn_line_id
+       -- the lot of a line removed from its GRN (migration 147) holds nothing and is not a receipt
+       JOIN grn_lines gl ON gl.id = m.grn_line_id AND gl.voided_at IS NULL
       WHERE m.item_id = $1 AND gh.status <> 'CANCELLED'
       ORDER BY gh.grn_date DESC, m.id DESC
       LIMIT $2`,
@@ -331,7 +334,8 @@ async function buildSummary(
               COALESCE((SELECT SUM(gl.grn_qty) FROM grn_lines gl JOIN grn_headers gh ON gh.id = gl.grn_id
                          WHERE gl.item_id = $1 AND gh.status = 'POSTED'), 0) AS grn_qty,
               (SELECT MAX(gh.grn_date)::text FROM grn_lines gl JOIN grn_headers gh ON gh.id = gl.grn_id
-                WHERE gl.item_id = $1 AND gh.status = 'POSTED') AS last_receipt,
+                WHERE gl.item_id = $1 AND gh.status = 'POSTED'
+                  AND gl.voided_at IS NULL) AS last_receipt, -- a removed line (migration 147) is not a receipt
               (SELECT final_rate FROM v_po_line_balance WHERE item_id = $1 AND po_status <> 'CANCELLED'
                 ORDER BY po_date DESC, po_line_id DESC LIMIT 1) AS last_rate`,
       [itemId],

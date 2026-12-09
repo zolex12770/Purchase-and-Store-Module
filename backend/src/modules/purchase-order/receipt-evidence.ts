@@ -51,11 +51,11 @@ export type HoldRowReason = HoldReason | 'UNDONE';
  * THE definition of a store receipt awaiting link, written once (aliases k, gl, gh):
  * the hold rows that still stand. A row stands while its GRN line has no PO line and
  * its GRN is POSTED; `k.po_id` is the ERP PO the row names. A receipt linked since (by
- * a later run or from the GRN screen), cancelled or deleted no longer counts, without
- * anyone editing the record.
+ * a later run or from the GRN screen), cancelled, removed from its GRN (a voided line,
+ * migration 147) or deleted no longer counts, without anyone editing the record.
  */
 export const AWAITING_LINK_FROM = `store_grn_link_holds k
-  JOIN grn_lines gl ON gl.id = k.grn_line_id AND gl.po_line_id IS NULL
+  JOIN grn_lines gl ON gl.id = k.grn_line_id AND gl.po_line_id IS NULL AND gl.voided_at IS NULL
   JOIN grn_headers gh ON gh.id = gl.grn_id AND gh.status = 'POSTED'`;
 
 /**
@@ -92,12 +92,15 @@ export const LATEST_GRN_READ_JOB_ID = `(SELECT max(j.id) FROM google_sync_jobs j
  * posted meanwhile clears no line it does not cover.
  *
  * Columns: issue_id, po_key (the PO number named, upper case, trimmed; never NULL),
+ * po_fy (p8: the FY the row's 'P.o Date' names, rule R2; NULL = not known, any FY),
  * grn_no, item_code, grn_qty, sheet_row, reported_at, posted_since, posted_grn_nos.
+ * p8: PO numbers restart every 1 April, so a line names the PO of (po_fy, po_key) when po_fy is known.
  */
 export const SHEET_LINES = `
   WITH sheet_open AS (
     SELECT e.id AS issue_id, e.row_number AS sheet_row, e.created_at AS reported_at,
            NULLIF(upper(trim(e.incoming_value->>'poNo')), '') AS po_key,
+           NULLIF(trim(e.incoming_value->>'poFy'), '') AS po_fy,
            NULLIF(trim(e.incoming_value->>'grnNo'), '') AS grn_no,
            trim(COALESCE(e.incoming_value->>'itemCode', '')) AS item_code,
            CASE WHEN (e.incoming_value->>'grnQty') ~ '^-?[0-9]+([.][0-9]+)?([eE][-+]?[0-9]+)?$'
@@ -108,39 +111,45 @@ export const SHEET_LINES = `
      WHERE e.sheet_name = '${STORE_GRN_TAB}' AND e.error_code IN ('MISSING_IN_ERP', 'GRN_NUMBER_REUSED') AND e.resolved_at IS NULL
        AND e.job_id <= ${LATEST_GRN_READ_JOB_ID}
   ), sheet_posted AS (
-    SELECT g.po_key, g.item_key, SUM(pgl.grn_qty) AS qty, string_agg(DISTINCT pgh.grn_no, ', ' ORDER BY pgh.grn_no) AS grn_nos
-      FROM (SELECT po_key, upper(item_code) AS item_key, min(reported_at) AS first_reported
-              FROM sheet_open WHERE po_key IS NOT NULL GROUP BY po_key, upper(item_code)) g
-      JOIN purchase_order_headers pph ON upper(trim(pph.po_no)) = g.po_key
+    SELECT g.po_key, g.po_fy, g.item_key, SUM(pgl.grn_qty) AS qty, string_agg(DISTINCT pgh.grn_no, ', ' ORDER BY pgh.grn_no) AS grn_nos
+      FROM (SELECT po_key, po_fy, upper(item_code) AS item_key, min(reported_at) AS first_reported
+              FROM sheet_open WHERE po_key IS NOT NULL GROUP BY po_key, po_fy, upper(item_code)) g
+      JOIN purchase_order_headers pph ON upper(trim(pph.po_no)) = g.po_key AND (g.po_fy IS NULL OR pph.financial_year = g.po_fy)
       JOIN purchase_order_lines ppl ON ppl.po_id = pph.id
-      JOIN grn_lines pgl ON pgl.po_line_id = ppl.id
+      JOIN grn_lines pgl ON pgl.po_line_id = ppl.id AND pgl.voided_at IS NULL -- a line removed from its GRN (migration 147) covers no sheet line
       JOIN grn_headers pgh ON pgh.id = pgl.grn_id AND pgh.status = 'POSTED'
      WHERE g.item_key IN (upper(pgl.item_code), upper(ppl.item_code), upper(ppl.item_description))
        AND COALESCE(pgh.posted_at, pgh.created_at) > g.first_reported
-     GROUP BY g.po_key, g.item_key
+     GROUP BY g.po_key, g.po_fy, g.item_key
   )
-  SELECT o.issue_id, o.po_key, o.grn_no, o.item_code, o.grn_qty, o.sheet_row, o.reported_at,
-         COALESCE(SUM(o.grn_qty) OVER (PARTITION BY o.po_key, upper(o.item_code) ORDER BY o.sheet_row NULLS LAST, o.issue_id
+  SELECT o.issue_id, o.po_key, o.po_fy, o.grn_no, o.item_code, o.grn_qty, o.sheet_row, o.reported_at,
+         COALESCE(SUM(o.grn_qty) OVER (PARTITION BY o.po_key, o.po_fy, upper(o.item_code) ORDER BY o.sheet_row NULLS LAST, o.issue_id
                                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) <= p.qty, FALSE) AS posted_since,
          p.grn_nos AS posted_grn_nos
     FROM sheet_open o
-    LEFT JOIN sheet_posted p ON p.po_key = o.po_key AND p.item_key = upper(o.item_code)
+    LEFT JOIN sheet_posted p ON p.po_key = o.po_key AND p.po_fy IS NOT DISTINCT FROM o.po_fy AND p.item_key = upper(o.item_code)
    WHERE o.po_key IS NOT NULL`;
 
 /** SQL: the ERP POs a standing hold row names. */
 const AWAITING_PO_IDS = `SELECT DISTINCT k.po_id FROM ${AWAITING_LINK_FROM} WHERE k.po_id IS NOT NULL`;
-/** SQL: the PO numbers (upper case, trimmed) the receipts still on the store sheet only name. */
-const SHEET_ONLY_PO_KEYS = `SELECT DISTINCT s.po_key FROM (${SHEET_LINES}) s WHERE NOT s.posted_since`;
+/**
+ * SQL: the POs the receipts still on the store sheet only name, as '<FY>|<NUMBER>' ('*|<NUMBER>'
+ * when the row's FY is not known: any FY's PO of that number).
+ */
+const SHEET_ONLY_PO_KEYS = `SELECT DISTINCT COALESCE(s.po_fy, '*') || '|' || s.po_key FROM (${SHEET_LINES}) s WHERE NOT s.posted_since`;
+/** SQL: whether a sheet line `s` (po_key, po_fy) names the PO header aliased `po`. */
+const namesPo = (s: string, po: string) => `(${s}.po_key = upper(trim(${po}.po_no)) AND (${s}.po_fy IS NULL OR ${s}.po_fy = ${po}.financial_year))`;
 
 /**
- * SQL condition: the PO header aliased `po` (any row with its id and po_no) falls in the
+ * SQL condition: the PO header aliased `po` (any row with its id, po_no and financial_year) falls in the
  * evidence class `evidence`. Each set of POs is read once per query, as an array (an
  * InitPlan), and every PO is looked up in it. Neither array holds a NULL, so
  * NOT ... = ANY is plainly true or false.
  */
 export function receiptEvidenceCondition(evidence: ReceiptEvidence, po: string): string {
   const awaiting = `${po}.id = ANY (ARRAY(${AWAITING_PO_IDS}))`;
-  const onSheet = `upper(trim(${po}.po_no)) = ANY (ARRAY(${SHEET_ONLY_PO_KEYS}))`;
+  const onSheet = `(${po}.financial_year || '|' || upper(trim(${po}.po_no)) = ANY (ARRAY(${SHEET_ONLY_PO_KEYS}))
+    OR '*|' || upper(trim(${po}.po_no)) = ANY (ARRAY(${SHEET_ONLY_PO_KEYS})))`;
   if (evidence === 'awaiting_link') return awaiting;
   if (evidence === 'sheet_only') return `(NOT ${awaiting} AND ${onSheet})`;
   return `(NOT ${awaiting} AND NOT ${onSheet})`;
@@ -157,11 +166,11 @@ export function receiptEvidenceCondition(evidence: ReceiptEvidence, po: string):
 export const EVIDENCE_COUNTS_WITH = `ev_awaiting AS MATERIALIZED (
     SELECT k.po_id, COUNT(*)::int AS n FROM ${AWAITING_LINK_FROM} WHERE k.po_id IS NOT NULL GROUP BY k.po_id
   ), ev_sheet AS MATERIALIZED (
-    SELECT s.po_key, COUNT(*)::int AS n FROM (${SHEET_LINES}) s WHERE NOT s.posted_since GROUP BY s.po_key
+    SELECT s.po_key, s.po_fy, COUNT(*)::int AS n FROM (${SHEET_LINES}) s WHERE NOT s.posted_since GROUP BY s.po_key, s.po_fy
   )`;
 export const evidenceCountColumns = (po: string): string =>
   `COALESCE((SELECT a.n FROM ev_awaiting a WHERE a.po_id = ${po}.id), 0) AS store_receipts_awaiting_link,
-   COALESCE((SELECT x.n FROM ev_sheet x WHERE x.po_key = upper(trim(${po}.po_no))), 0) AS store_sheet_receipts`;
+   COALESCE((SELECT SUM(x.n)::int FROM ev_sheet x WHERE ${namesPo('x', po)}), 0) AS store_sheet_receipts`;
 
 /** Each reason in plain words for a purchase user; the row's `detail` carries the figures. */
 export const REASON_TEXT: Record<HoldRowReason, string> = {
@@ -247,6 +256,7 @@ export interface StoreSheetReceipt {
  * it is resolved or the sheet's GRN number is corrected).
  */
 export async function storeSheetReceipts(poId: number, poNo: string): Promise<{ onSheetOnly: StoreSheetReceipt[]; postedInErp: StoreSheetReceipt[] }> {
+  // p8: the lines naming THIS PO: its number, and its FY when the row's 'P.o Date' tells one.
   const rows = await query<{
     issue_id: number; grn_no: string | null; item_code: string; grn_qty: string; sheet_row: number | null;
     reported_at: Date | string; posted_since: boolean; posted_grn_nos: string | null; received_qty: string;
@@ -258,6 +268,7 @@ export async function storeSheetReceipts(poId: number, poNo: string): Promise<{ 
             (SELECT COALESCE(SUM(b.received_qty), 0) FROM bal b WHERE upper(s.item_code) IN (b.code, b.text))::text AS received_qty
        FROM (${SHEET_LINES}) s
       WHERE s.po_key = upper(trim($2))
+        AND (s.po_fy IS NULL OR s.po_fy = (SELECT financial_year FROM purchase_order_headers WHERE id = $1))
       ORDER BY s.sheet_row NULLS LAST, s.issue_id`,
     [poId, poNo],
   );
@@ -311,7 +322,8 @@ export async function storeSheetLines(db: Queryable, listed: string, params: unk
     `WITH listed AS MATERIALIZED (${listed})
      SELECT COUNT(*)::int AS lines FROM (${SHEET_LINES}) s
       WHERE NOT s.posted_since
-        AND s.po_key IN (SELECT upper(trim(l.po_no)) FROM listed l WHERE ${receiptEvidenceCondition('sheet_only', 'l')})`,
+        AND EXISTS (SELECT 1 FROM listed l0 JOIN purchase_order_headers l ON l.id = l0.id
+                     WHERE ${namesPo('s', 'l')} AND ${receiptEvidenceCondition('sheet_only', 'l')})`,
     params,
   );
   return Number(r?.lines ?? 0);

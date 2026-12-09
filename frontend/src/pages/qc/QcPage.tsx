@@ -12,10 +12,11 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import {
-  ShieldCheck, CheckCircle2, XCircle, AlertTriangle, Clock,
+  ShieldCheck, CheckCircle2, XCircle, AlertTriangle, Clock, RotateCcw,
 } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
 import { useFilters } from '../../lib/useFilters';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
@@ -24,9 +25,10 @@ import { DataTable, type Column } from '../../components/DataTable';
 import { StatTile } from '../../components/KpiCard';
 import {
   Button, Card, CardBody, CardHeader, Badge, Tabs,
-  Modal, Field, Input, Textarea, Select,
+  Modal, Field, Input, Textarea, Select, ConfirmDialog,
 } from '../../components/ui';
 import { qty, formatDate, count, toShortUom } from '../../lib/format';
+import { fyLabel } from '../../lib/financialYear';
 import {
   qcDecisionToast, qcDecisionSplit, qcDecisionProblem, qcSplitOnDecisionChange, qcRemainder, QC_FAILED_SPLIT_HINT,
   type QcDecisionResult,
@@ -38,6 +40,8 @@ interface InspectionRow {
   grn_id: number;
   grn_line_id: number;
   grn_no: string;
+  /** p8: the GRN's financial year (GRN numbers restart every 1 April). */
+  grn_financial_year?: string | null;
   item_id: number;
   item_code: string;
   item_name: string;
@@ -58,6 +62,11 @@ interface InspectionRow {
   next_action: string | null;
   created_at: string;
   grn_status: 'DRAFT' | 'POSTED' | 'CANCELLED';
+  /** Addendum 2026-12-04: the last change of a recorded decision (qc.adjust). */
+  decision_changed_at?: string | null;
+  decision_changed_by_name?: string | null;
+  decision_change_reason?: string | null;
+  decision_change_count?: number | null;
 }
 
 interface QcStats {
@@ -76,6 +85,26 @@ interface QcStats {
  */
 const canDecide = (r: InspectionRow) =>
   r.grn_status === 'POSTED' && !['QC_PASSED', 'ACCEPTED_WITH_DEVIATION', 'CANCELLED'].includes(r.status);
+
+/**
+ * Owner addendum 2026-12-04: a recorded decision (a pass included) may be changed by a holder of
+ * qc.adjust (Super Admin and system admins by default; assignable on the Roles screen), with a
+ * reason and a confirmation. The server re-posts the line's stock and refuses to take out stock
+ * that has already been issued.
+ */
+const canChangeDecision = (r: InspectionRow) =>
+  r.grn_status === 'POSTED' && !['PENDING_QC', 'CANCELLED'].includes(r.status);
+
+const QC_STATUS_LABEL: Record<string, string> = {
+  PENDING_QC: 'Pending QC',
+  QC_IN_PROGRESS: 'In Progress',
+  QC_PASSED: 'Passed',
+  ACCEPTED_WITH_DEVIATION: 'Deviation Pass',
+  QC_FAILED: 'Rejected',
+  ON_HOLD: 'On Hold',
+  CANCELLED: 'Closed',
+};
+const isPassStatus = (s: string) => s === 'QC_PASSED' || s === 'ACCEPTED_WITH_DEVIATION';
 
 export default function QcPage() {
   const { can } = useAuth();
@@ -96,6 +125,10 @@ export default function QcPage() {
   const [rejectionReason, setRejectionReason] = useState('');
   const [nextAction, setNextAction] = useState('RELEASE_TO_STORE');
   const [remarks, setRemarks] = useState('');
+  /* Change of a recorded decision (qc.adjust): the same form, then a confirmation with a reason. */
+  const [changeMode, setChangeMode] = useState(false);
+  const [confirmChange, setConfirmChange] = useState(false);
+  const [changeReason, setChangeReason] = useState('');
 
   // What the form shows and sends: a failed inspection is fixed at nothing accepted and
   // everything received rejected ('Full Rejection / RTV'), the only split the server takes.
@@ -107,6 +140,9 @@ export default function QcPage() {
     pageSize: filters.pageSize ?? pageSize,
     search: (filters.search as string) || search || undefined,
     status: activeTab || undefined,
+    // Owner, 2-Dec (common filters): the GRN number (the server's grnNo, "contains").
+    grnNo: filters.docNo,
+    itemText: filters.itemText,
     dateFrom: filters.dateFrom,
     dateTo: filters.dateTo,
     supplierId: filters.supplierId,
@@ -116,6 +152,8 @@ export default function QcPage() {
     departmentId: filters.departmentId,
     costCentreId: filters.costCentreId,
     hodId: filters.hodId,
+    sortBy: filters.sortBy,
+    sortDir: filters.sortDir,
   };
 
   const statsParams = {
@@ -164,7 +202,24 @@ export default function QcPage() {
     onError: (err) => toast.fromError(err, 'Failed to record inspection decision'),
   });
 
-  const openInspection = (row: InspectionRow) => {
+  const changeMutation = useMutation({
+    mutationFn: ({ id, payload }: { id: number; payload: Record<string, unknown> }) =>
+      api.post<QcDecisionResult>(`/qc/inspections/${id}/change-decision`, payload),
+    onSuccess: (res) => {
+      const t = qcDecisionToast(res);
+      toast.success(t.title, t.detail);
+      setConfirmChange(false);
+      setChangeReason('');
+      setInspectingItem(null);
+      void refreshAfterGrnChange(qc);
+    },
+    onError: (err) => toast.fromError(err, 'Failed to change the QC decision'),
+  });
+
+  const openInspection = (row: InspectionRow, change = false) => {
+    setChangeMode(change);
+    setConfirmChange(false);
+    setChangeReason('');
     setInspectingItem(row);
     setDecisionStatus(row.status === 'PENDING_QC' ? 'QC_PASSED' : row.status);
     // Updating a failed inspection opened with everything accepted and everything
@@ -196,6 +251,17 @@ export default function QcPage() {
       return;
     }
 
+    if (changeMode) {
+      const same = decisionStatus === inspectingItem.status
+        && acc === Number(inspectingItem.accepted_qty || 0) && rej === Number(inspectingItem.rejected_qty || 0);
+      if (same) {
+        toast.error('This is the decision already recorded. Choose a different decision or split.');
+        return;
+      }
+      setConfirmChange(true);
+      return;
+    }
+
     decideMutation.mutate({
       id: inspectingItem.id,
       payload: {
@@ -209,21 +275,47 @@ export default function QcPage() {
     });
   };
 
+  const submitChange = () => {
+    if (!inspectingItem) return;
+    changeMutation.mutate({
+      id: inspectingItem.id,
+      payload: {
+        status: decisionStatus,
+        acceptedQty: Number(split.accepted || 0),
+        rejectedQty: Number(split.rejected || 0),
+        rejectionReason: rejectionReason.trim(),
+        nextAction: nextAction.trim(),
+        remarks: remarks.trim(),
+        reason: changeReason.trim(),
+        confirm: true,
+      },
+    });
+  };
+
+  // What the line puts in usable stock now and after the change (the server re-posts the difference).
+  const usableNow = inspectingItem && isPassStatus(inspectingItem.status) ? Number(inspectingItem.accepted_qty || 0) : 0;
+  const usableAfter = isPassStatus(decisionStatus) ? Number(split.accepted || 0) : 0;
+
   /* ── Columns ───────────────────────────────────────────────────────────── */
   const columns: Column<InspectionRow>[] = [
     {
       key: 'grn_no',
       header: 'GRN No',
+      sortKey: 'grnNo',
       width: '120px',
       render: (r) => (
-        <Link to={`/grn/${r.grn_id}`} className="cell-code font-medium" style={{ textDecoration: 'none' }}>
-          {r.grn_no}
-        </Link>
+        <div>
+          <Link to={`/grn/${r.grn_id}`} className="cell-code font-medium" style={{ textDecoration: 'none' }}>
+            {r.grn_no}
+          </Link>
+          {r.grn_financial_year && <div className="cell-muted">{fyLabel(r.grn_financial_year)}</div>}
+        </div>
       ),
     },
     {
       key: 'item',
       header: 'Item & Supplier',
+      sortKey: 'itemCode',
       render: (r) => (
         <div>
           <span className="cell-code" style={{ fontSize: 'var(--text-xs)' }}>{r.item_code}</span>
@@ -237,6 +329,7 @@ export default function QcPage() {
     {
       key: 'received_qty',
       header: 'Received Qty',
+      sortKey: 'receivedQty',
       align: 'right',
       render: (r) => (
         <span className="num cell-strong">
@@ -247,6 +340,7 @@ export default function QcPage() {
     {
       key: 'inspection_results',
       header: 'Accepted / Rejected',
+      sortKey: 'acceptedQty',
       align: 'right',
       render: (r) => {
         if (r.status === 'PENDING_QC') {
@@ -268,6 +362,7 @@ export default function QcPage() {
     {
       key: 'status',
       header: 'QC Status',
+      sortKey: 'status',
       align: 'center',
       render: (r) => {
         switch (r.status) {
@@ -304,6 +399,14 @@ export default function QcPage() {
           {r.rejection_reason && (
             <div style={{ color: 'var(--danger-600)', marginTop: 2 }}>{r.rejection_reason}</div>
           )}
+          {Number(r.decision_change_count ?? 0) > 0 && (
+            <div className="cell-muted" style={{ marginTop: 2 }} title={r.decision_change_reason ?? undefined}>
+              Decision changed{Number(r.decision_change_count) > 1 ? ` ${r.decision_change_count}×` : ''}
+              {r.decision_changed_by_name ? ` by ${r.decision_changed_by_name}` : ''}
+              {r.decision_changed_at ? ` on ${formatDate(r.decision_changed_at)}` : ''}
+              {r.decision_change_reason ? `: ${r.decision_change_reason}` : ''}
+            </div>
+          )}
         </div>
       ),
     },
@@ -314,6 +417,9 @@ export default function QcPage() {
       locked: true,
       render: (r) => {
         const canInspect = (can('qc.inspect') || can('qc.approve')) && canDecide(r);
+        // An undecided-or-reopenable row keeps the inspector's Update; a pass (or a row this user
+        // cannot Update) offers the admin change, which needs a reason and re-posts the stock.
+        const canChange = !canInspect && can('qc.adjust') && canChangeDecision(r);
         return (
           <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
             {canInspect && (
@@ -326,6 +432,18 @@ export default function QcPage() {
                 {r.status === 'PENDING_QC' ? 'Inspect' : 'Update'}
               </Button>
             )}
+            {canChange && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<RotateCcw size={13} />}
+                onClick={() => openInspection(r, true)}
+              >
+                Change decision
+              </Button>
+            )}
+            {/* p7-del: Admin only; the server allows it once the GRN is a draft or cancelled. */}
+            <PermanentDeleteButton type="qc" id={r.id} docNo={`QC-${r.id}`} invalidate={[['qc-inspections'], ['qc-stats']]} size="sm" />
           </div>
         );
       },
@@ -386,7 +504,22 @@ export default function QcPage() {
           setFilters={setFilters}
           clearFilters={clearFilters}
           activeCount={activeCount}
-          show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'item']}
+          show={['dateRange', 'docNo', 'itemText', 'user', 'hod', 'department', 'costCentre', 'supplier', 'item']}
+          labels={{ docNo: 'GRN no', user: 'Inspector' }}
+          sort={{
+            options: [
+              { value: 'createdAt', label: 'Inspection Date' },
+              { value: 'grnNo', label: 'GRN No' },
+              { value: 'itemCode', label: 'Item Code' },
+              { value: 'supplierName', label: 'Supplier' },
+              { value: 'status', label: 'QC Status' },
+              { value: 'receivedQty', label: 'Received Qty' },
+              { value: 'acceptedQty', label: 'Accepted Qty' },
+            ],
+            sortBy: filters.sortBy as string | undefined,
+            sortDir: filters.sortDir as 'asc' | 'desc' | undefined,
+            onChange: (sortBy, sortDir) => setFilters({ sortBy, sortDir }),
+          }}
         />
       </div>
 
@@ -401,12 +534,16 @@ export default function QcPage() {
             rows={data?.data ?? []}
             rowKey={(r) => r.id}
             loading={isLoading}
-            search={search}
+            search={(filters.search as string) ?? search}
             onSearchChange={(s) => {
               setSearch(s);
+              setFilters({ search: s || undefined });
               setPage(1);
             }}
             searchPlaceholder="Search GRN no, item code, supplier name…"
+            sortBy={filters.sortBy as string}
+            sortDir={filters.sortDir as 'asc' | 'desc'}
+            onSortChange={(sortBy, sortDir) => setFilters({ sortBy, sortDir })}
             meta={data?.meta}
             onPageChange={setPage}
             onPageSizeChange={setPageSize}
@@ -420,7 +557,7 @@ export default function QcPage() {
       <Modal
         open={Boolean(inspectingItem)}
         onClose={() => setInspectingItem(null)}
-        title="Record Quality Inspection Findings"
+        title={changeMode ? 'Change Recorded QC Decision' : 'Record Quality Inspection Findings'}
         subtitle={`GRN: ${inspectingItem?.grn_no} • Item: ${inspectingItem?.item_code} (${qty(inspectingItem?.received_qty ?? 0)} ${toShortUom(inspectingItem?.uom_code)})`}
         size="md"
         footer={
@@ -430,15 +567,33 @@ export default function QcPage() {
             </Button>
             <Button
               variant="primary"
-              loading={decideMutation.isPending}
+              loading={decideMutation.isPending || changeMutation.isPending}
               onClick={submitDecision}
             >
-              Submit QC Decision
+              {changeMode ? 'Review Change…' : 'Submit QC Decision'}
             </Button>
           </div>
         }
       >
         <div style={{ display: 'grid', gap: 'var(--sp-4)' }}>
+          {changeMode && inspectingItem && (
+            <div
+              role="note"
+              style={{
+                fontSize: 'var(--text-xs)', padding: 'var(--sp-3)', borderRadius: 8,
+                background: 'var(--warning-50, rgba(245,158,11,0.08))', border: '1px solid var(--warning-200, rgba(245,158,11,0.35))',
+              }}
+            >
+              <div>
+                <strong>Recorded decision:</strong> {QC_STATUS_LABEL[inspectingItem.status] ?? inspectingItem.status}
+                {' '}({qty(inspectingItem.accepted_qty ?? 0)} accepted / {qty(inspectingItem.rejected_qty ?? 0)} rejected)
+              </div>
+              <div style={{ marginTop: 4 }}>
+                Changing it re-posts this line&apos;s stock and is recorded in the audit trail with your reason.
+                Stock already issued from this lot cannot be taken back out.
+              </div>
+            </div>
+          )}
           <Field label="Inspection Decision Status" required>
             <Select
               value={decisionStatus}
@@ -496,11 +651,11 @@ export default function QcPage() {
           </div>
 
           {(decisionStatus === 'QC_FAILED' || Number(rejectedQty) > 0) && (
-            <Field label="Rejection Reason" required>
+            <Field label="Rejection Reason (optional)">
               <Input
                 value={rejectionReason}
                 onChange={(e) => setRejectionReason(e.target.value)}
-                placeholder="State rejection defect or parameter failure (e.g. dimensional variance, cracked, tensile fail)…"
+                placeholder="Optional — rejection defect or parameter failure…"
               />
             </Field>
           )}
@@ -525,6 +680,36 @@ export default function QcPage() {
           </Field>
         </div>
       </Modal>
+
+      {/* ── Change of a recorded decision: confirmation with a mandatory reason ── */}
+      <ConfirmDialog
+        open={confirmChange && Boolean(inspectingItem)}
+        onClose={() => setConfirmChange(false)}
+        onConfirm={submitChange}
+        title="Confirm QC decision change"
+        variant={usableAfter < usableNow ? 'danger' : 'primary'}
+        confirmLabel="Change decision"
+        loading={changeMutation.isPending}
+        requireReason
+        reasonLabel="Reason for the change (optional)"
+        reasonValue={changeReason}
+        onReasonChange={setChangeReason}
+        message={
+          inspectingItem ? (
+            <>
+              <div>
+                {inspectingItem.item_code} on GRN {inspectingItem.grn_no}:{' '}
+                <strong>{QC_STATUS_LABEL[inspectingItem.status] ?? inspectingItem.status}</strong> →{' '}
+                <strong>{QC_STATUS_LABEL[decisionStatus] ?? decisionStatus}</strong>
+              </div>
+              <div style={{ marginTop: 6 }}>
+                Usable stock from this line: {qty(usableNow)} → {qty(usableAfter)} {toShortUom(inspectingItem.uom_code)}
+                {usableAfter !== usableNow && (usableAfter > usableNow ? ' (stock added)' : ' (stock taken out)')}
+              </div>
+            </>
+          ) : ''
+        }
+      />
     </>
   );
 }

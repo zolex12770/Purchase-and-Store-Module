@@ -25,6 +25,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
+import { typeLookup } from './type-lookups.js';
 
 process.env.NODE_ENV = 'test';
 process.env.SEED_DEMO_DATA = 'false';
@@ -65,9 +66,9 @@ const linesOf = async (grnId: number) =>
   (await request(app).get(api(`/grn/${grnId}`)).set(auth(adminToken))).body.data.lines as GrnLine[];
 const lineOfItem = (lines: GrnLine[], itemId: number) => lines.find((l) => Number(l.item_id) === itemId)!;
 
-async function mkItem(code: string, qcRequired: boolean): Promise<number> {
+async function mkItem(code: string, qcRequired: boolean, unitId = uomId): Promise<number> {
   const r = await request(app).post(api('/items')).set(auth(adminToken))
-    .send({ itemCode: code, itemDescription: `GRN QC test ${code}`, uomId, standardRate: '10', qcRequired });
+    .send({ itemCode: code, itemDescription: `GRN QC test ${code}`, uomId: unitId, standardRate: '10', qcRequired });
   expect(r.status).toBe(201);
   return Number(r.body.data.id);
 }
@@ -130,14 +131,13 @@ beforeAll(async () => {
   await runMigrations({ silent: true });
   await seedSystem();
   query = db.query as Q;
+  await query(`UPDATE app_settings SET value = '"NOT_REQUIRED"'::jsonb WHERE key = 'purchasing.indent_required'`);
   app = createApp();
   const login = async (id: string, pw: string) => (await request(app).post(api('/auth/login')).send({ employeeId: id, password: pw })).body.data.accessToken as string;
   adminToken = await login('10221', 'Admin@12345');
   adminUserId = Number((await query<{ id: string }>(`SELECT id FROM users WHERE employee_id = '10221'`))[0]!.id);
   const roles = (await request(app).get(api('/roles')).set(auth(adminToken))).body.data as { id: number; code: string }[];
-  const pt = await request(app).post(api('/lookups/PO_TYPE')).set(auth(adminToken)).send({ code: 'TGRNQC-PT', name: 'GRN QC PO Type' });
-  expect(pt.status).toBe(201);
-  poTypeId = Number(pt.body.data.id);
+  poTypeId = await typeLookup('PO_TYPE', 'TGRNQC-PT', 'GRN QC PO Type');
   uomId = (await request(app).get(api('/lookups/options')).set(auth(adminToken))).body.data.UOM[0].id;
   supplierId = await mkSupplier('GRN QC Supplier Pvt Ltd');
   const store = await request(app).post(api('/users')).set(auth(adminToken)).send({
@@ -749,7 +749,10 @@ describe('an edit overtaken by another user', () => {
 
 describe('fractional QC splits, held lines, the unit and a Direct cancel', () => {
   it('compares a fractional split as the database stores it, not as a JS float', async () => {
-    const qcItem = await mkItem('TGRNQC-N1', true);
+    // 0.3 needs a unit that takes fractions: the first listed unit (Box) takes whole numbers
+    // only, at entry too (owner P0 2026-12-01, lines F15).
+    const kg = Number((await query<{ id: string }>("SELECT id FROM lookups WHERE category = 'UOM' AND code = 'KG'"))[0]!.id);
+    const qcItem = await mkItem('TGRNQC-N1', true, kg);
     const grn = await receive([{ itemId: qcItem, qty: '0.3' }]);
     const id = Number((await inspectionsOf(grn.id))[0]!.id);
     // 0.1 + 0.2 is 0.30000000000000004 as JS numbers: both decisions were refused as

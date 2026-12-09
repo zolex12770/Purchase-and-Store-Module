@@ -5,19 +5,22 @@
  * Department and HOD are never chosen here: they are resolved server-side
  * from the signed-in requester's own user record (department -> HOD mapping,
  * lookups.extra), exactly as the brief requires ("HOD must NOT be hardcoded
- * in the frontend"). Stock is deliberately NOT checked at this stage — Live
- * Stock is shown next to each line purely for the requester's information;
- * requesting more than what is on hand is allowed (Rule 2).
+ * in the frontend"). Each line shows its Live Available Stock (live stock less
+ * what approved requisitions still hold), read fresh from the server. While the
+ * Zero Live Stock restriction is ON (Settings → Inventory Controls, ON by default)
+ * a line whose item has none available cannot be saved or submitted; the server
+ * enforces the same rule. Requesting MORE than is available is still allowed.
  */
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Trash2, Save, Send, ArrowLeft, Info, Package, History } from 'lucide-react';
+import { Plus, Trash2, Save, Send, ArrowLeft, Info, Package, History, Layers } from 'lucide-react';
 import { api, ApiError } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
-import { useLookupOptions, useUserOptions, fetchItemProfile, type ItemProfile } from '../../lib/masters';
-import { ItemSelect } from '../../components/MasterSelect';
+import { useLookupOptions, useEmployees, fetchItemProfile, type ItemProfile, type ItemOption } from '../../lib/masters';
+import { ItemSelect, RequesterSelect } from '../../components/MasterSelect';
+import { ItemPickerDialog } from '../../components/ItemPickerDialog';
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
 import { matchCostCentre } from '../../lib/costCentreMatch';
 import {
@@ -25,9 +28,19 @@ import {
 } from '../../lib/requisitionAccess';
 import { PageHeader } from '../../layout/AppShell';
 import {
-  Button, Card, CardBody, CardHeader, Field, Input, Select, EmptyState, LoadingBlock, ErrorState, Banner,
+  Button, Card, CardBody, CardHeader, Field, Input, QtyInput, Select, EmptyState, LoadingBlock, ErrorState, Banner,
 } from '../../components/ui';
-import { qty, today, text, toShortUom } from '../../lib/format';
+import { EditConflictNotice } from '../../components/EditConflictNotice';
+import { qty, today, text, toShortUom, isIntegerUom } from '../../lib/format';
+import { newLineUid } from '../../lib/lineUid';
+import { checkLineQuantities, compareQty, isBlankLine, sumQty } from '../../lib/quantity';
+import { useEditLoad, isStaleEdit } from '../../lib/editForm';
+
+const ZERO_STOCK_MESSAGE = 'Requisition cannot be created because Live Available Stock is zero.';
+interface StockAvailability {
+  ruleOn: boolean;
+  items: Array<{ itemId: number; itemCode: string; liveStockQty: string; allocatedQty: string; availableQty: string; blocked: boolean }>;
+}
 
 interface LineDraft {
   uid: string;
@@ -38,14 +51,17 @@ interface LineDraft {
   requestedQty: string;
   uomId: number | null;
   uomCode: string;
+  /** The item's Item Master unit: a whole-number unit takes whole quantities (lines F15). */
+  itemUnit: string;
   remarks: string;
   live?: ItemProfile['live'];
 }
 
 const newLine = (): LineDraft => ({
-  uid: `L${Date.now()}${Math.round(performance.now() * 1000) % 1000}`,
+  // Never time-based: lines made in one loop (multi-item picker) collided (owner P0, 2026-12-01).
+  uid: newLineUid(),
   itemId: null, itemCode: '', itemDescription: '', mainGroupName: '',
-  requestedQty: '', uomId: null, uomCode: '', remarks: '',
+  requestedQty: '', uomId: null, uomCode: '', itemUnit: '', remarks: '',
 });
 
 export default function RequisitionForm() {
@@ -55,9 +71,12 @@ export default function RequisitionForm() {
   const toast = useToast();
   const qc = useQueryClient();
   const { user, can, isSuperAdmin } = useAuth();
-  const canCreateOnBehalf = can('user.admin') || user?.roles.includes('ADMIN') || user?.roles.includes('STORE') || isSuperAdmin;
+  // p3-invsync: the same rule as the server (requisition/routes.ts canRaiseOnBehalf): the Store (requisition.issue),
+  // a user administrator or a Super Admin may raise a requisition for another employee.
+  const canCreateOnBehalf = can('user.admin') || can('requisition.issue') || user?.roles.includes('ADMIN') || user?.roles.includes('STORE')
+    || user?.roles.includes('STORE_USER') || isSuperAdmin;
 
-  const { data: userOptions } = useUserOptions();
+  const { data: userOptions } = useEmployees();
   const [selectedUserId, setSelectedUserId] = useState<number | null>(user?.id ?? null);
 
   const [requisitionDate, setRequisitionDate] = useState(today());
@@ -66,10 +85,14 @@ export default function RequisitionForm() {
   const [remarks, setRemarks] = useState('');
   const [lines, setLines] = useState<LineDraft[]>([newLine()]);
   const [historyItemId, setHistoryItemId] = useState<number | null>(null);
+  const [multiPickerOpen, setMultiPickerOpen] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const costCentreManualRef = useRef(false);
   const submitting = useRef(false);
+  // The item each line chose last: a slower answer for an earlier choice never lands (lines F9).
+  const latestItemChoice = useRef(new Map<string, number>());
+  const [saveAttempted, setSaveAttempted] = useState(false);
 
   const { options: costCentres } = useLookupOptions('COST_CENTRE');
   const { raw: allDepartments } = useLookupOptions('DEPARTMENT');
@@ -93,19 +116,28 @@ export default function RequisitionForm() {
     .filter((m) => !effectiveDepartmentId || m.parentId === effectiveDepartmentId)
     .map((m) => ({ value: m.id, label: m.name }));
 
+  /** p3-invsync: an existing requisition shows its own saved requester (the name on the record), never a re-resolved one. */
+  const [savedRequester, setSavedRequester] = useState<string | null>(null);
   const existing = useQuery({
     queryKey: ['requisition', id],
     queryFn: () => api.get<Record<string, unknown>>(`/requisitions/${id}`),
     enabled: isEdit,
+    // A copy fetched now, never a cached one (lines F5/F6).
+    refetchOnMount: 'always',
   });
 
-  useEffect(() => {
-    if (!existing.data) return;
-    const d = existing.data as {
+  // Filled once per requisition from that fresh copy: a refetch used to fill the form again and
+  // wipe what the user had typed; a change by someone else is now announced instead (lib/editForm.ts).
+  const edit = useEditLoad(existing, id, (data) => {
+    const d = data as {
       requisition_date: string; machine_id: number | null; cost_centre_id: number | null;
       remarks: string; lines: Record<string, unknown>[];
     };
     setRequisitionDate(String(d.requisition_date).slice(0, 10));
+    {
+      const r = d as { employee_name?: string | null; employee_code?: string | null };
+      setSavedRequester(r.employee_name ? `${r.employee_name}${r.employee_code ? ` (${r.employee_code})` : ''}` : null);
+    }
     setMachineId(d.machine_id);
     setCostCentreId(d.cost_centre_id);
     if (d.cost_centre_id) costCentreManualRef.current = true;
@@ -113,8 +145,8 @@ export default function RequisitionForm() {
       setSelectedUserId(Number((d as { requester_user_id?: number }).requester_user_id));
     }
     setRemarks(d.remarks ?? '');
-    const loaded: LineDraft[] = (d.lines ?? []).map((l, i) => ({
-      uid: `E${i}`,
+    const loaded: LineDraft[] = (d.lines ?? []).map((l) => ({
+      uid: newLineUid('E'),
       itemId: Number(l.item_id),
       itemCode: String(l.item_code ?? ''),
       itemDescription: String(l.item_description ?? ''),
@@ -122,21 +154,23 @@ export default function RequisitionForm() {
       requestedQty: String(l.requested_qty ?? ''),
       uomId: l.uom_id ? Number(l.uom_id) : null,
       uomCode: String(l.uom_code ?? ''),
+      itemUnit: String(l.uom_code ?? ''),
       remarks: String(l.remarks ?? ''),
     }));
     setLines(loaded);
+    setSaveAttempted(false);
 
-    // Fetch live stock for informational display
+    // Fetch live stock for informational display, and the item's own unit — onto a line that still has the item
     void Promise.all(loaded.map(async (l) => {
       if (!l.itemId) return;
       try {
         const p = await fetchItemProfile(l.itemId);
-        setLines((ls) => ls.map((x) => (x.uid === l.uid ? { ...x, live: p.live } : x)));
+        setLines((ls) => ls.map((x) => (x.uid === l.uid && x.itemId === p.id ? { ...x, live: p.live, itemUnit: p.uomCode ?? '' } : x)));
       } catch {
         // snapshot fields remain visible
       }
     }));
-  }, [existing.data]);
+  });
 
   // Department -> Cost Centre auto-match
   useEffect(() => {
@@ -148,11 +182,15 @@ export default function RequisitionForm() {
 
   async function selectItem(uid: string, itemId: number | null) {
     if (itemId === null) {
+      latestItemChoice.current.delete(uid);
       setLines((ls) => ls.map((l) => (l.uid === uid ? { ...newLine(), uid: l.uid, requestedQty: l.requestedQty } : l)));
       return;
     }
+    latestItemChoice.current.set(uid, itemId);
     try {
       const p = await fetchItemProfile(itemId);
+      // Picked again meanwhile: this answer is for an earlier choice and must not land (lines F9).
+      if (latestItemChoice.current.get(uid) !== itemId) return;
       setLines((ls) =>
         ls.map((l) =>
           l.uid === uid
@@ -164,6 +202,7 @@ export default function RequisitionForm() {
                 mainGroupName: p.mainGroupName ?? '',
                 uomId: p.uomId,
                 uomCode: p.uomCode ?? '',
+                itemUnit: p.uomCode ?? '',
                 live: p.live,
               }
             : l,
@@ -174,16 +213,65 @@ export default function RequisitionForm() {
     }
   }
 
+  async function handleAddMultipleItems(items: ItemOption[]) {
+    const existingIds = new Set(lines.map((l) => l.itemId).filter((id): id is number => id != null));
+    const itemsToAdd = items.filter((it) => !existingIds.has(it.id));
+    if (itemsToAdd.length === 0) return;
+
+    const newDrafts: LineDraft[] = itemsToAdd.map((it) => ({
+      ...newLine(),
+      itemId: it.id,
+      itemCode: it.item_code,
+      itemDescription: it.item_description,
+      uomId: it.uom_id ?? null,
+      uomCode: it.uom_code ?? '',
+      itemUnit: it.uom_code ?? '',
+      mainGroupName: it.main_group_name ?? '',
+    }));
+
+    setLines((prev) => {
+      // Only an empty placeholder makes way: a lone line with a quantity or remark typed into it
+      // stays, so the save check can name it (lines F19).
+      const base = prev.length === 1 && isBlankLine({ itemId: prev[0]!.itemId, qty: prev[0]!.requestedQty, otherInput: prev[0]!.remarks }) ? [] : prev;
+      return [...base, ...newDrafts];
+    });
+
+    // The item details fill in as they arrive, all at once, onto the lines that still carry the item.
+    await Promise.allSettled(itemsToAdd.map(async (it) => {
+      const p = await fetchItemProfile(it.id);
+      setLines((curr) =>
+        curr.map((l) =>
+          l.itemId === it.id
+            ? {
+                ...l,
+                mainGroupName: p.mainGroupName ?? l.mainGroupName,
+                itemUnit: p.uomCode ?? '',
+                live: p.live,
+              }
+            : l,
+        ),
+      );
+    }));
+  }
+
   const updateLine = (uid: string, patch: Partial<LineDraft>) =>
     setLines((ls) => ls.map((l) => (l.uid === uid ? { ...l, ...patch } : l)));
 
-  const removeLine = (uid: string) =>
+  const removeLine = (uid: string) => {
+    latestItemChoice.current.delete(uid);
     setLines((ls) => (ls.length === 1 ? [newLine()] : ls.filter((l) => l.uid !== uid)));
+  };
 
-  const validLines = lines.filter((l) => l.itemId && Number(l.requestedQty) > 0);
+  // Every item line is sent; one without a valid quantity stops the save and is named — it was
+  // left out of the save silently, and on an edit the server then deleted it (owner P0, lines F3).
+  const itemLines = lines.filter((l) => l.itemId != null);
+  const qtyCheck = checkLineQuantities(lines.map((l) => ({
+    key: l.uid, itemId: l.itemId, itemCode: l.itemCode, qty: l.requestedQty, otherInput: l.remarks,
+    wholeUnits: isIntegerUom(l.itemUnit), unitLabel: toShortUom(l.itemUnit),
+  })));
   const totals = {
-    items: validLines.length,
-    qty: validLines.reduce((s, l) => s + Number(l.requestedQty || 0), 0),
+    items: itemLines.length,
+    qty: sumQty(itemLines.map((l) => l.requestedQty)),
   };
   const existingStatus = (existing.data as { status?: string } | undefined)?.status;
   // A RETURNED requisition is back with its raiser to correct and resubmit; only
@@ -197,12 +285,41 @@ export default function RequisitionForm() {
     maySubmit: !isEdit || (parties ? maySubmitRequisition(parties, viewer) : false),
   });
 
+  // Live Available Stock of every item on the form, read now (never cached).
+  const itemIdsKey = [...new Set(lines.map((l) => l.itemId).filter((v): v is number => v != null))].sort((a, b) => a - b).join(',');
+  const availability = useQuery({
+    queryKey: ['requisitions', 'stock-availability', itemIdsKey],
+    queryFn: () => api.get<StockAvailability>(`/requisitions/stock-availability?itemIds=${itemIdsKey}`),
+    enabled: itemIdsKey.length > 0,
+    staleTime: 0,
+    gcTime: 0,
+    refetchInterval: 30_000,
+    refetchOnWindowFocus: true,
+  });
+  const availabilityOf = (itemId: number | null) =>
+    itemId == null ? undefined : availability.data?.items.find((a) => a.itemId === itemId);
+  const ruleOn = availability.data?.ruleOn ?? true;
+  // The server names refused lines by their index among the lines sent (itemLines).
+  const sentUids = useRef<string[]>([]);
+  const lineError = (uid: string): string | undefined => {
+    const n = sentUids.current.indexOf(uid);
+    return n >= 0 ? errors[`lines.${n}.itemId`] : undefined;
+  };
+  /** What is wrong with a line's quantity: the server's word on the last save, else the form's own check once a save was tried. */
+  const qtyProblem = (uid: string): string | undefined => {
+    const n = sentUids.current.indexOf(uid);
+    return (n >= 0 ? errors[`lines.${n}.requestedQty`] : undefined) ?? (saveAttempted ? qtyCheck.problems.get(uid) : undefined);
+  };
+
   const save = useMutation({
     mutationFn: ({ submit }: { submit: boolean }) => {
+      sentUids.current = itemLines.map((l) => l.uid);
       const payload = {
         requesterUserId: selectedUserId,
         requisitionDate, machineId, costCentreId, remarks, submit,
-        lines: validLines.map((l) => ({ itemId: l.itemId, requestedQty: l.requestedQty, remarks: l.remarks })),
+        // The version this form was filled from: a save over someone else's is refused (409).
+        ...(isEdit ? { expectedUpdatedAt: edit.version } : {}),
+        lines: itemLines.map((l) => ({ itemId: l.itemId, requestedQty: l.requestedQty.trim(), remarks: l.remarks })),
       };
       return isEdit
         ? api.put<{ id: number; requisition_no: string }>(`/requisitions/${id}`, payload)
@@ -217,6 +334,7 @@ export default function RequisitionForm() {
       navigate(`/requisitions/${res.id}`);
     },
     onError: (err) => {
+      if (isStaleEdit(err)) edit.markChanged();
       if (err instanceof ApiError) setErrors(err.fieldErrors);
       toast.fromError(err);
     },
@@ -224,8 +342,18 @@ export default function RequisitionForm() {
 
   function attemptSave(submit: boolean) {
     const issues: Record<string, string> = {};
+    setSaveAttempted(true);
+    sentUids.current = [];
     if (!costCentreId) issues.costCentreId = 'Select a cost centre.';
-    if (validLines.length === 0) issues.lines = 'Add at least one item line with a quantity.';
+    if (itemLines.length === 0) issues.lines = 'Add at least one item line with a quantity.';
+    else if (qtyCheck.message) issues.lines = qtyCheck.message;
+    // Zero Live Stock restriction: refuse only the lines whose item has nothing available.
+    const blocked = itemLines.filter((l) => availabilityOf(l.itemId)?.blocked);
+    if (blocked.length > 0) {
+      sentUids.current = itemLines.map((l) => l.uid);
+      itemLines.forEach((l, n) => { if (availabilityOf(l.itemId)?.blocked) issues[`lines.${n}.itemId`] = ZERO_STOCK_MESSAGE; });
+      issues.lines = `${ZERO_STOCK_MESSAGE} Remove or change: ${blocked.map((l) => l.itemCode).join(', ')}.`;
+    }
     setErrors(issues);
     if (Object.keys(issues).length > 0) {
       toast.error('Please complete the requisition', Object.values(issues)[0]);
@@ -236,15 +364,17 @@ export default function RequisitionForm() {
     save.mutate({ submit }, { onSettled: () => { submitting.current = false; } });
   }
 
-  if (isEdit && existing.isLoading) return <LoadingBlock label="Loading requisition…" />;
   // Without the requisition there is no status or raiser to decide the form by.
-  if (isEdit && existing.error) return <ErrorState error={existing.error} onRetry={() => void existing.refetch()} />;
+  if (isEdit && existing.error && !edit.filled) return <ErrorState error={existing.error} onRetry={() => void existing.refetch()} />;
+  if (isEdit && !edit.filled) return <LoadingBlock label="Loading requisition…" />;
 
   return (
     <>
       <PageHeader
         title={isEdit ? 'Edit Requisition' : 'Create Requisition'}
-        subtitle="Request material for your department. Stock availability is checked by Stores at issue time, not here."
+        subtitle={ruleOn
+          ? 'Request material for your department. Items with zero Live Available Stock cannot be requisitioned.'
+          : 'Request material for your department. Stores issues what is physically on hand.'}
         breadcrumbs={[{ label: 'Requisition', to: '/requisitions' }, { label: isEdit ? 'Edit' : 'New' }]}
         actions={
           <>
@@ -268,6 +398,8 @@ export default function RequisitionForm() {
           </>
         }
       />
+
+      {edit.changedElsewhere && <EditConflictNotice what="This requisition" onReload={edit.reload} />}
 
       {/* The server would refuse the save (assertOwnRequisition / assertRequisitionEditable),
           so the form says so instead of offering it (E2E S1-06: PU opened a colleague's edit form). */}
@@ -293,20 +425,16 @@ export default function RequisitionForm() {
               hint={canCreateOnBehalf ? 'Select employee requesting material' : 'From your signed-in session — not editable'}
             >
               {canCreateOnBehalf && !isEdit ? (
-                <Select
-                  value={selectedUserId ?? ''}
+                <RequesterSelect
+                  value={selectedUserId}
                   placeholder="Select employee"
-                  onChange={(e) => {
+                  onChange={(uid) => {
                     costCentreManualRef.current = false;
-                    setSelectedUserId(e.target.value ? Number(e.target.value) : null);
+                    setSelectedUserId(uid);
                   }}
-                  options={(userOptions ?? []).map((u) => ({
-                    value: u.id,
-                    label: `${u.employeeName} (${u.employeeId})${u.departmentName ? ' · ' + u.departmentName : ''}`,
-                  }))}
                 />
               ) : (
-                <Input value={effectiveUser ? `${effectiveUser.employeeName} (${effectiveUser.employeeId})` : ''} disabled />
+                <Input value={isEdit && savedRequester ? savedRequester : effectiveUser ? `${effectiveUser.employeeName} (${effectiveUser.employeeId})` : ''} disabled />
               )}
             </Field>
             <Field label="Department" hint="Auto-resolved from user profile">
@@ -349,8 +477,23 @@ export default function RequisitionForm() {
       <Card>
         <CardHeader
           title="Item lines"
-          subtitle={`${validLines.length} valid line(s)`}
-          actions={<Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => setLines((ls) => [...ls, newLine()])}>Add line</Button>}
+          subtitle={`${itemLines.length} item line(s)`}
+          actions={
+            <div className="row items-center" style={{ gap: 8 }}>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Layers size={13} />}
+                onClick={() => setMultiPickerOpen(true)}
+                title="Select multiple items from master"
+              >
+                Add Multiple Items
+              </Button>
+              <Button variant="secondary" size="sm" icon={<Plus size={13} />} onClick={() => setLines((ls) => [...ls, newLine()])}>
+                Add line
+              </Button>
+            </div>
+          }
         />
         <CardBody flush>
           {errors.lines && (
@@ -370,7 +513,7 @@ export default function RequisitionForm() {
                     <th style={{ minWidth: 120 }}>Main Group</th>
                     <th className="right" style={{ width: 100 }}>Requested Qty</th>
                     <th style={{ width: 80 }}>UOM</th>
-                    <th className="right" style={{ width: 100 }}>Live Stock</th>
+                    <th className="right" style={{ width: 120 }} title="Live stock less what approved requisitions still hold, read now">Live Available</th>
                     <th style={{ minWidth: 160 }}>Remarks</th>
                   </tr>
                 </thead>
@@ -397,32 +540,50 @@ export default function RequisitionForm() {
                       <td className="cell-wrap cell-strong" style={{ minWidth: 160, maxWidth: 280 }}>{text(l.itemDescription)}</td>
                       <td className="cell-muted">{text(l.mainGroupName)}</td>
                       <td>
-                        <Input
-                          numeric type="number" step="0.0001" min="0" className="input-sm"
+                        <QtyInput
+                          className="input-sm"
                           value={l.requestedQty}
                           onChange={(e) => updateLine(l.uid, { requestedQty: e.target.value })}
                           placeholder="0"
-                          invalid={Boolean(l.itemId && !(Number(l.requestedQty) > 0))}
+                          integerOnly={isIntegerUom(l.itemUnit)}
+                          invalid={Boolean(qtyProblem(l.uid)) || (l.itemId != null && qtyCheck.problems.has(l.uid))}
+                          aria-label={`Requested quantity for ${l.itemCode || 'this line'}`}
                         />
+                        {qtyProblem(l.uid) && (
+                          <div role="alert" className="field-error" style={{ fontSize: 'var(--text-2xs)', marginTop: 2 }}>{qtyProblem(l.uid)}</div>
+                        )}
                       </td>
                       <td className="cell-muted">{toShortUom(l.uomCode)}</td>
-                      <td
-                        className="right num"
-                        style={{
-                          color: l.live && Number(l.live.liveStockQty) < Number(l.requestedQty || 0) ? 'var(--warning-600)' : 'var(--text-faint)',
-                          fontWeight: l.live && Number(l.live.liveStockQty) < Number(l.requestedQty || 0) ? 600 : 400,
-                        }}
-                        title="Informational only — availability is checked by Stores at issue time"
-                      >
-                        {l.live ? qty(l.live.liveStockQty) : '—'}
-                      </td>
+                      {(() => {
+                        const a = availabilityOf(l.itemId);
+                        const problem = lineError(l.uid) ?? (a?.blocked ? ZERO_STOCK_MESSAGE : undefined);
+                        const short = a && !a.blocked && compareQty(a.availableQty, l.requestedQty) < 0;
+                        return (
+                          <td
+                            className="right num"
+                            style={{
+                              color: problem ? 'var(--danger-600)' : short ? 'var(--warning-600)' : 'var(--text-faint)',
+                              fontWeight: problem || short ? 600 : 400,
+                              whiteSpace: 'normal',
+                            }}
+                            title={a ? `Live stock ${qty(a.liveStockQty)} − held by approved requisitions ${qty(a.allocatedQty)} = available ${qty(a.availableQty)}` : undefined}
+                          >
+                            {l.itemId == null ? '—' : a ? qty(a.availableQty) : availability.isLoading ? '…' : l.live ? qty(l.live.liveStockQty) : '—'}
+                            {problem && (
+                              <div role="alert" style={{ fontSize: 'var(--text-xs)', fontWeight: 500, textAlign: 'left', marginTop: 2 }}>
+                                {problem}
+                              </div>
+                            )}
+                          </td>
+                        );
+                      })()}
                       <td>
                         <Input className="input-sm" value={l.remarks} onChange={(e) => updateLine(l.uid, { remarks: e.target.value })} placeholder="Optional" />
                       </td>
                     </tr>
                   ))}
                 </tbody>
-                {validLines.length > 0 && (
+                {itemLines.length > 0 && (
                   <tfoot>
                     <tr>
                       <td colSpan={4} className="cell-strong" style={{ textAlign: 'right' }}>
@@ -485,14 +646,27 @@ export default function RequisitionForm() {
           ) : (
             <>
               <strong>Save draft</strong> keeps this editable. <strong>Submit for HOD approval</strong> sends it to your
-              department's HOD — Requesting more than the current Live Stock is allowed; Stores decides the actual
-              issue quantity later, limited only by what is physically on hand at that time.
+              department's HOD. {ruleOn
+                ? <>An item with zero Live Available Stock cannot be requisitioned (Inventory Controls). Requesting more
+                  than is available is allowed; Stores issues what is physically on hand.</>
+                : <>Requesting more than the current Live Stock is allowed; Stores decides the actual issue quantity
+                  later, limited only by what is physically on hand at that time.</>}
             </>
           )}
         </span>
       </div>
 
       <ItemHistoryModal itemId={historyItemId} context="requisition" onClose={() => setHistoryItemId(null)} />
+
+      {multiPickerOpen && (
+        <ItemPickerDialog
+          open={multiPickerOpen}
+          multiSelect
+          selectedIds={lines.map((l) => l.itemId).filter((id): id is number => id != null)}
+          onClose={() => setMultiPickerOpen(false)}
+          onSelectMultiple={handleAddMultipleItems}
+        />
+      )}
     </>
   );
 }

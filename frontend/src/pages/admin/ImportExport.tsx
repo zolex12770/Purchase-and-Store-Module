@@ -77,8 +77,8 @@ export default function ImportExport() {
   const importCatalogue = useQuery({ queryKey: ['io', 'import'], queryFn: () => api.get<ImportCatalogue>('/io/import') });
   const jobs = useQuery({ queryKey: ['io', 'jobs'], queryFn: () => api.get<ImportJob[]>('/io/import/jobs') });
 
-  const activeEntity = importCatalogue.data?.entities.find((e) => e.key === entity)
-    ?? importCatalogue.data?.entities[0];
+  const importEntities = Array.isArray(importCatalogue.data?.entities) ? importCatalogue.data.entities : [];
+  const activeEntity = importEntities.find((e) => e.key === entity) ?? importEntities[0];
 
   async function onFileChosen(file: File) {
     if (!activeEntity) return;
@@ -158,7 +158,7 @@ export default function ImportExport() {
             <Card><CardBody><EmptyState icon={<ShieldAlert />} title="No exports available"
               message="You do not currently hold export permission for any dataset." /></CardBody></Card>
           ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(290px, 1fr))', gap: 'var(--sp-4)' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(290px, 100%), 1fr))', gap: 'var(--sp-4)' }}>
               {(exports.data ?? []).map((d) => (
                 <Card key={d.key}>
                   <CardBody>
@@ -218,7 +218,7 @@ export default function ImportExport() {
                 <CardHeader title="1 · Choose what to import" />
                 <CardBody>
                   <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                    {(importCatalogue.data?.entities ?? []).map((e) => (
+                    {importEntities.map((e) => (
                       <button
                         key={e.key}
                         onClick={() => { setEntity(e.key); setPreview(null); }}

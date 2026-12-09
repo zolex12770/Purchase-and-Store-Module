@@ -107,17 +107,70 @@ export function apiCallCount(): number { return apiCalls; }
 export function resetApiCallCount(): void { apiCalls = 0; }
 
 function statusOf(err: unknown): number {
-  const e = err as { code?: number; status?: number; response?: { status?: number } };
-  return e?.code ?? e?.status ?? e?.response?.status ?? 0;
+  const e = err as { code?: unknown; status?: unknown; response?: { status?: unknown } };
+  // A network error's `code` is a string (ENOTFOUND) — that is not an HTTP status.
+  for (const v of [e?.response?.status, e?.status, e?.code]) {
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+  }
+  return 0;
 }
 
-/** True when the failure is Google being busy/unavailable rather than us being wrong. */
-export function isTransient(err: unknown): boolean {
+/**
+ * Network-level failures: the request never got a Google answer. This machine's DNS
+ * times out intermittently (getaddrinfo ENOTFOUND / EAI_AGAIN), so these are routine.
+ */
+const NETWORK_ERROR = /ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EPIPE|socket hang up|getaddrinfo|network|timed? ?out|timeout/i;
+
+/**
+ * What a failed Google call means for the replica — the distinction that decides
+ * whether a job is retired or a row is parked:
+ *
+ *  • TRANSIENT — DNS/network, timeout, 429 quota, 5xx. Nothing is wrong with the
+ *    request; it is retried on the scheduler's backoff and NEVER retires a job,
+ *    dead-letters a change or parks a row.
+ *  • ACCESS    — 401/403/404: the spreadsheet is not shared, or not found. Affects
+ *    every write alike, so no single row is blamed; it is reported and backed off.
+ *  • REQUEST   — any other 4xx: Google refused THIS request (a bad cell, a range
+ *    off the grid, a deleted tab). Possibly specific to one row, so the drain
+ *    isolates the offending row(s) and writes the rest.
+ *  • CONFIG    — this server cannot authenticate (no or unreadable key file).
+ */
+export type GoogleErrorKind = 'TRANSIENT' | 'ACCESS' | 'REQUEST' | 'CONFIG';
+
+function rawKindOf(err: unknown): GoogleErrorKind {
   const s = statusOf(err);
-  if (s === 429 || (s >= 500 && s < 600)) return true;
+  if (s === 429 || (s >= 500 && s < 600)) return 'TRANSIENT';
+  if (s === 401 || s === 403 || s === 404) return 'ACCESS';
   const message = err instanceof Error ? err.message : String(err);
-  return /ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|network/i.test(message);
+  if (s >= 400 && s < 500) return 'REQUEST';
+  // A network error carries its errno as a STRING `code` (ENOTFOUND, ECONNRESET), and
+  // sometimes only on its `cause` — the message alone does not always name it.
+  const e = err as { code?: unknown; cause?: { code?: unknown; message?: unknown } };
+  const codes = [e?.code, e?.cause?.code].filter((c): c is string => typeof c === 'string');
+  if (codes.some((c) => NETWORK_ERROR.test(c))) return 'TRANSIENT';
+  return NETWORK_ERROR.test(message) || NETWORK_ERROR.test(String(e?.cause?.message ?? '')) ? 'TRANSIENT' : 'REQUEST';
 }
+
+export function classifyGoogleError(err: unknown): GoogleErrorKind {
+  // Errors raised by `call()` carry the kind of the ORIGINAL Google failure: the
+  // AppError wrapping it has an HTTP status of its own (502/503) that says nothing
+  // about Google — reading that made a 403 or a 400 look "transient".
+  const details = (err as { details?: { googleErrorKind?: unknown } })?.details;
+  const k = details?.googleErrorKind;
+  if (k === 'TRANSIENT' || k === 'ACCESS' || k === 'REQUEST' || k === 'CONFIG') return k;
+  if ((err as { code?: unknown })?.code === 'SYNC_NOT_CONFIGURED') return 'CONFIG';
+  return rawKindOf(err);
+}
+
+/** True when the failure is Google being busy/unreachable rather than the request being wrong. */
+export function isTransient(err: unknown): boolean {
+  const k = classifyGoogleError(err);
+  return k === 'TRANSIENT' || k === 'CONFIG';
+}
+
+/** One request may not hang the worker: the tick waits for every call it makes. */
+const REQUEST_TIMEOUT_MS = 90_000;
+const REQUEST_OPTIONS = { timeout: REQUEST_TIMEOUT_MS };
 
 /* ── Write pacing ───────────────────────────────────────────────────────────
    Sheets allows 60 write requests per minute per user. Batching already keeps a
@@ -159,36 +212,52 @@ async function call<T>(what: string, fn: () => Promise<T>, attempts = 3): Promis
     } catch (err) {
       lastErr = err;
       const status = statusOf(err);
-      const retryable = status >= 500 && status < 600;
+      // A 5xx, or a request that never reached Google (a DNS lookup that timed out),
+      // is retried here briefly. Every call made here is safe to repeat: values are
+      // written to explicit ranges, and a repeated tab creation / grid growth is
+      // refused or harmless. A 429 is NOT retried here (see above).
+      const retryable = (status >= 500 && status < 600)
+        || (status === 0 && rawKindOf(err) === 'TRANSIENT' && !keyFileReadFailure(err));
       if (!retryable || i === attempts - 1) break;
-      const delay = Math.min(2 ** i * 400, 3_000);
-      logger.warn(`Google replica: ${what} failed (${status}) — retrying in ${delay}ms`);
+      const delay = env.isTest ? 5 : Math.min(2 ** i * 1_000, 4_000);
+      logger.warn(`Google replica: ${what} failed (${status || (err instanceof Error ? err.message : String(err)).slice(0, 80)}) — retrying in ${delay}ms`);
       await new Promise((r) => setTimeout(r, delay));
     }
   }
   // A key file that went missing after the check above fails at GoogleAuth's first read,
   // with the path in its message — kept out of the replica's stored last error.
   const unreadable = keyFileReadFailure(lastErr);
-  if (unreadable) throw NotConfiguredError(`Google replica: ${what} failed — the Google key file could not be read (${unreadable}).`);
+  if (unreadable) {
+    throw NotConfiguredError(
+      `Google replica: ${what} failed — the Google key file could not be read (${unreadable}).`,
+      { googleErrorKind: 'CONFIG' },
+    );
+  }
   const message = lastErr instanceof Error ? lastErr.message : String(lastErr);
   const status = statusOf(lastErr);
+  const details = { googleStatus: status || null, googleErrorKind: rawKindOf(lastErr) };
   if (status === 403) {
     throw IntegrationError(
       `Google denied access to the replica spreadsheet. Share it as an EDITOR with the service account, then retry. (${message})`,
+      details,
     );
   }
   if (status === 404) {
-    throw IntegrationError(`The replica spreadsheet was not found — check GOOGLE_SHEETS_DATABASE_SPREADSHEET_ID. (${message})`);
+    throw IntegrationError(`The replica spreadsheet was not found — check GOOGLE_SHEETS_DATABASE_SPREADSHEET_ID. (${message})`, details);
   }
   if (status === 429) {
-    throw IntegrationError(`Google write quota reached (60/min) during ${what}; the remaining changes stay queued. (${message})`);
+    throw IntegrationError(`Google write quota reached (60/min) during ${what}; the remaining changes stay queued. (${message})`, details);
   }
-  throw IntegrationError(`Google replica: ${what} failed — ${message}`);
+  throw IntegrationError(`Google replica: ${what} failed — ${message}`, details);
 }
 
 /* ── Operations ─────────────────────────────────────────────────────────────── */
 
-export interface TabInfo { title: string; sheetId: number; rowCount: number; columnCount: number }
+export interface TabInfo {
+  title: string; sheetId: number; rowCount: number; columnCount: number;
+  /** Set by `ensureTabs` on a tab it has just created — an EMPTY tab, which nothing can update row by row. */
+  created?: boolean;
+}
 
 export async function listTabs(): Promise<TabInfo[]> {
   const sheets = await client();
@@ -198,7 +267,7 @@ export async function listTabs(): Promise<TabInfo[]> {
   const res = await call<any>('list tabs', () => sheets.spreadsheets.get({
     spreadsheetId,
     fields: 'sheets.properties(sheetId,title,gridProperties(rowCount,columnCount))',
-  }));
+  }, REQUEST_OPTIONS));
   return (res.data.sheets ?? []).map((s: any) => ({
     title: String(s.properties?.title ?? ''),
     sheetId: Number(s.properties?.sheetId ?? 0),
@@ -226,9 +295,10 @@ export async function ensureTabs(titles: string[], columns = 60): Promise<TabInf
         },
       })),
     },
-  }));
+  }, REQUEST_OPTIONS));
   logger.info(`Google replica: created ${missing.length} tab(s): ${missing.join(', ')}`);
-  return listTabs();
+  const created = new Set(missing);
+  return (await listTabs()).map((t) => (created.has(t.title) ? { ...t, created: true } : t));
 }
 
 /** Removes tabs by sheetId — used to retire the previous layout's tabs. */
@@ -240,7 +310,7 @@ export async function deleteTabs(sheetIds: number[]): Promise<void> {
   await call('delete tabs', () => sheets.spreadsheets.batchUpdate({
     spreadsheetId,
     requestBody: { requests: sheetIds.map((sheetId) => ({ deleteSheet: { sheetId } })) },
-  }));
+  }, REQUEST_OPTIONS));
 }
 
 /**
@@ -261,7 +331,7 @@ export async function ensureGrid(sheetId: number, rows: number, columns: number,
   const sheets = await client();
   const { spreadsheetId } = googleDbConfig();
   await pace('grow grid');
-  await call('grow grid', () => sheets.spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests } }));
+  await call('grow grid', () => sheets.spreadsheets.batchUpdate({ spreadsheetId, requestBody: { requests } }, REQUEST_OPTIONS));
   current.rowCount = Math.max(current.rowCount, rows);
   current.columnCount = Math.max(current.columnCount, columns);
 }
@@ -281,7 +351,7 @@ export async function batchWrite(updates: { range: string; values: string[][] }[
   await call('batch write', () => sheets.spreadsheets.values.batchUpdate({
     spreadsheetId,
     requestBody: { valueInputOption: 'RAW', data: updates },
-  }));
+  }, REQUEST_OPTIONS));
 }
 
 /** Empties a tab's data area. Used only by a full export, never by a drain. */
@@ -291,7 +361,7 @@ export async function clearTab(title: string): Promise<void> {
   await pace(`clear ${title}`);
   await call(`clear ${title}`, () => sheets.spreadsheets.values.clear({
     spreadsheetId, range: sheetRange(title, 'A1:ZZ'),
-  }));
+  }, REQUEST_OPTIONS));
 }
 
 /**
@@ -306,7 +376,7 @@ export async function readTab(title: string): Promise<string[][]> {
     range: sheetRange(title, 'A1:ZZ'),
     valueRenderOption: 'UNFORMATTED_VALUE',
     dateTimeRenderOption: 'FORMATTED_STRING',
-  }));
+  }, REQUEST_OPTIONS));
   return (res.data.values ?? []).map((row: unknown[]) =>
     (row ?? []).map((c) => (c === null || c === undefined ? '' : String(c).trim())));
 }
@@ -329,7 +399,7 @@ export async function readColumns(title: string, columnIndexes: number[]): Promi
     majorDimension: 'COLUMNS',
     valueRenderOption: 'UNFORMATTED_VALUE',
     dateTimeRenderOption: 'FORMATTED_STRING',
-  }));
+  }, REQUEST_OPTIONS));
   return (res.data.valueRanges ?? []).map((vr: any) =>
     ((vr.values ?? [])[0] ?? []).map((c: unknown) => (c === null || c === undefined ? '' : String(c).trim())));
 }
@@ -357,7 +427,7 @@ export async function formatTabs(tabs: TabInfo[]): Promise<void> {
   await pace('format tabs');
   await call('format tabs', () => sheets.spreadsheets.batchUpdate({
     spreadsheetId, requestBody: { requests },
-  }));
+  }, REQUEST_OPTIONS));
 }
 
 /**

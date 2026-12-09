@@ -51,7 +51,13 @@ export function overallQcStatus(statuses: readonly string[]): string {
 
 /** Re-derives and stores a GRN's qc_status from its inspections. */
 export async function refreshGrnQcStatus(tx: Queryable, grnId: number): Promise<string> {
-  const rows = await txQuery<{ status: string }>(tx, 'SELECT status FROM qc_inspections WHERE grn_id = $1', [grnId]);
+  // A line removed from a posted GRN (migration 147) no longer counts, whatever its inspection recorded.
+  const rows = await txQuery<{ status: string }>(
+    tx,
+    `SELECT q.status FROM qc_inspections q LEFT JOIN grn_lines gl ON gl.id = q.grn_line_id
+      WHERE q.grn_id = $1 AND gl.voided_at IS NULL`,
+    [grnId],
+  );
   const status = overallQcStatus(rows.map((r) => r.status));
   await tx.query('UPDATE grn_headers SET qc_status = $2, updated_at = now() WHERE id = $1', [grnId, status]);
   return status;

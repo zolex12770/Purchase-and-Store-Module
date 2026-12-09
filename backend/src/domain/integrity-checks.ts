@@ -460,6 +460,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         FROM grn_lines gl
         JOIN grn_headers gh ON gh.id = gl.grn_id
        WHERE gh.status = 'POSTED'
+         AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) holds no stock (one held for QC never got an MLN)
          AND NOT EXISTS (SELECT 1 FROM grn_line_mlns m WHERE m.grn_line_id = gl.id)
          AND NOT ${HELD_FOR_QC('gl')}`,
   },
@@ -854,7 +855,9 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
       SELECT ph.po_no || ' / ' || pol.item_code AS doc_no, 'PO ' || ph.status || CASE WHEN ph.created_by IS NULL THEN ', from the sheet' ELSE '' END AS detail,
              'po' AS entity, ph.id AS entity_id, NULL::numeric AS rank
         FROM purchase_order_lines pol JOIN purchase_order_headers ph ON ph.id = pol.po_id
-       WHERE ph.status NOT IN ('DRAFT', 'CANCELLED') AND pol.gst_pct = 0`,
+       WHERE ph.status NOT IN ('DRAFT', 'CANCELLED') AND pol.gst_pct = 0
+         -- A 0% the buyer entered (an exempt item) is the line's GST, not a missing one (owner P0 2026-12-01).
+         AND pol.gst_source IS DISTINCT FROM 'MANUAL'`,
   },
   {
     code: 'PO_LINE_UOM_DIFFERS', area: 'pos', ref: 'P9', severity: 'HIGH', unit: 'PO lines',
@@ -893,6 +896,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         FROM purchase_order_headers ph
         JOIN purchase_order_lines pol ON pol.po_id = ph.id
         JOIN grn_lines gl ON gl.item_id = pol.item_id AND gl.po_line_id IS NULL
+                         AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is never linked
         JOIN grn_headers gh ON gh.id = gl.grn_id AND gh.status = 'POSTED' AND gh.supplier_id = ph.supplier_id
        WHERE ph.status = 'OPEN'
        GROUP BY ph.id, ph.po_no`,
@@ -965,7 +969,9 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
       SELECT gh.grn_no || ' / ' || gl.item_code AS doc_no, 'Qty ' || ${q('gl.grn_qty')} || ', dated ' || to_char(gh.grn_date, 'YYYY-MM-DD') AS detail,
              'grn' AS entity, gh.id AS entity_id, NULL::numeric AS rank
         FROM grn_lines gl JOIN grn_headers gh ON gh.id = gl.grn_id
-       WHERE gh.status = 'POSTED' AND gl.po_line_id IS NULL`,
+       WHERE gh.status = 'POSTED' AND gl.po_line_id IS NULL
+         -- A line removed from its GRN (migration 147) is not a receipt and is never linked.
+         AND gl.voided_at IS NULL`,
   },
   {
     code: 'GRN_PARTLY_LINKED', area: 'grns', ref: 'G1b', severity: 'MEDIUM', unit: 'GRNs',
@@ -978,6 +984,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
              'grn' AS entity, gh.id AS entity_id, NULL::numeric AS rank
         FROM grn_headers gh JOIN grn_lines gl ON gl.grn_id = gh.id
        WHERE gh.status = 'POSTED'
+         AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not counted
        GROUP BY gh.id, gh.grn_no
       HAVING count(*) FILTER (WHERE gl.po_line_id IS NOT NULL) > 0 AND count(*) FILTER (WHERE gl.po_line_id IS NULL) > 0`,
   },
@@ -1004,6 +1011,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         FROM grn_lines gl
         JOIN grn_headers gh ON gh.id = gl.grn_id AND gh.status = 'POSTED' AND gh.created_by IS NULL
         JOIN grn_lines el ON el.po_line_id = gl.po_line_id AND el.id <> gl.id AND round(el.grn_qty, 4) = round(gl.grn_qty, 4)
+                         AND el.voided_at IS NULL -- an ERP line removed from its GRN (migration 147) received nothing
         JOIN grn_headers eh ON eh.id = el.grn_id AND eh.status = 'POSTED' AND eh.created_by IS NOT NULL
         JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
         JOIN purchase_order_headers ph ON ph.id = pol.po_id
@@ -1050,7 +1058,9 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         JOIN purchase_order_headers ph ON ph.id = pol.po_id
         JOIN suppliers gs ON gs.id = gh.supplier_id
         JOIN suppliers ps ON ps.id = ph.supplier_id
-       WHERE gh.status <> 'CANCELLED' AND gh.supplier_id <> ph.supplier_id`,
+       WHERE gh.status <> 'CANCELLED' AND gh.supplier_id <> ph.supplier_id
+         -- A line removed from its GRN (migration 147) no longer receives against that PO.
+         AND gl.voided_at IS NULL`,
   },
   {
     code: 'GRN_SPANS_SEVERAL_POS', area: 'grns', ref: 'G8', severity: 'LOW', unit: 'GRNs',
@@ -1060,7 +1070,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
     sql: String.raw`
       SELECT gh.grn_no AS doc_no, string_agg(DISTINCT ph.po_no, ', ') AS detail, 'grn' AS entity, gh.id AS entity_id, count(DISTINCT ph.id)::numeric AS rank
         FROM grn_headers gh
-        JOIN grn_lines gl ON gl.grn_id = gh.id
+        JOIN grn_lines gl ON gl.grn_id = gh.id AND gl.voided_at IS NULL -- a removed line (migration 147) links the GRN to no PO
         JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
         JOIN purchase_order_headers ph ON ph.id = pol.po_id
        WHERE gh.status <> 'CANCELLED'
@@ -1078,6 +1088,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
              'grn' AS entity, gh.id AS entity_id, NULL::numeric AS rank
         FROM grn_lines gl JOIN grn_headers gh ON gh.id = gl.grn_id
        WHERE gh.status <> 'CANCELLED'
+         AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not a second line of the item
        GROUP BY gh.id, gh.grn_no, gl.item_id
       HAVING count(*) > 1`,
   },
@@ -1094,7 +1105,9 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         JOIN grn_headers gh ON gh.id = gl.grn_id
         JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
         JOIN purchase_order_headers ph ON ph.id = pol.po_id
-       WHERE gh.status = 'POSTED' AND gh.grn_date < ph.po_date`,
+       WHERE gh.status = 'POSTED' AND gh.grn_date < ph.po_date
+         -- A line removed from its GRN (migration 147) is not a receipt against that PO.
+         AND gl.voided_at IS NULL`,
   },
   {
     code: 'GRN_TYPE_MISSING_OR_INACTIVE', area: 'grns', ref: 'G11', severity: 'MEDIUM', unit: 'GRNs',
@@ -1120,7 +1133,9 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         FROM grn_lines gl
         JOIN grn_headers gh ON gh.id = gl.grn_id
         JOIN suppliers s ON s.id = gh.supplier_id
-       WHERE gh.status = 'POSTED' AND gl.po_line_id IS NULL AND s.supplier_code = 'SUP-UNSPECIFIED'`,
+       WHERE gh.status = 'POSTED' AND gl.po_line_id IS NULL AND s.supplier_code = 'SUP-UNSPECIFIED'
+         -- A line removed from its GRN (migration 147) is not a receipt and is never linked.
+         AND gl.voided_at IS NULL`,
   },
   {
     code: 'GRN_ON_UNVERIFIED_SUPPLIER', area: 'grns', severity: 'MEDIUM', unit: 'GRNs',
@@ -1147,7 +1162,8 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
         JOIN purchase_order_headers ph ON ph.id = pol.po_id
         JOIN lookups gu ON gu.id = gl.uom_id
         JOIN lookups pu ON pu.id = pol.uom_id
-       WHERE gh.status = 'POSTED' AND ${unitKey('gu.code')} <> ${unitKey('pu.code')}`,
+       WHERE gh.status = 'POSTED' AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) received nothing
+         AND ${unitKey('gu.code')} <> ${unitKey('pu.code')}`,
   },
   {
     code: 'GRN_WITHOUT_LINES', area: 'grns', severity: 'LOW', unit: 'GRNs',
@@ -1157,7 +1173,9 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
     sql: String.raw`
       SELECT gh.grn_no AS doc_no, gh.status AS detail, 'grn' AS entity, gh.id AS entity_id, NULL::numeric AS rank
         FROM grn_headers gh
-       WHERE gh.status = 'POSTED' AND NOT EXISTS (SELECT 1 FROM grn_lines gl WHERE gl.grn_id = gh.id)`,
+       WHERE gh.status = 'POSTED'
+         -- A line removed from its GRN (migration 147) does not count: the ERP never removes a GRN's last line.
+         AND NOT EXISTS (SELECT 1 FROM grn_lines gl WHERE gl.grn_id = gh.id AND gl.voided_at IS NULL)`,
   },
   {
     code: 'DOCUMENT_NUMBER_NEAR_DUPLICATE', area: 'grns', severity: 'MEDIUM', unit: 'groups of documents',
@@ -1235,7 +1253,7 @@ export const INTEGRITY_CHECKS: readonly IntegrityCheck[] = [
       SELECT rh.requisition_no AS doc_no, rh.status || CASE WHEN rh.hod_decided_at IS NULL THEN ', no HOD decision date' ELSE '' END AS detail,
              'requisition' AS entity, rh.id AS entity_id, NULL::numeric AS rank
         FROM requisition_headers rh
-       WHERE rh.status IN ('APPROVED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED')
+       WHERE rh.status IN ('APPROVED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CLOSED')
          AND NOT EXISTS (SELECT 1 FROM requisition_approvals a WHERE a.requisition_id = rh.id AND a.action = 'APPROVE')`,
   },
   {

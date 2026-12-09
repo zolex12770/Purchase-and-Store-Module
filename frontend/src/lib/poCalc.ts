@@ -110,3 +110,30 @@ export function computePoTotals(input: PoTotalsInput): PoTotals {
     grandTotal,
   };
 }
+
+/* ── A line's GST before it is saved (owner P0 2026-12-01) ──────────────────── */
+
+/** GST % the server falls back to (backend domain/gst.ts DEFAULT_GST_RATE). */
+const DEFAULT_GST_RATE = 18;
+
+/** Settings' tax.default_gst_pct as the server reads it (domain/gst.ts getDefaultGstPct). */
+export function defaultGstPctOf(raw: unknown): number {
+  if (raw == null) return DEFAULT_GST_RATE;
+  const num = Number(typeof raw === 'string' ? raw.replace(/"/g, '') : raw);
+  return Number.isFinite(num) && num >= 0 && num <= 100 ? num : DEFAULT_GST_RATE;
+}
+
+export type LineGstSource = 'ITEM_MASTER' | 'SUPPORT_MASTER' | 'MANUAL';
+
+/**
+ * The GST a PO line starts with once its item is known, exactly as the server resolves a GST that
+ * is not given: the item's own GST when above 0, else the default. Every line used to start at
+ * '0' and show a total without GST, while the server saved it at 18 %; and a 0 % the buyer
+ * really meant was saved at 18 % too. Now the form shows, and sends, the GST it will save.
+ */
+export function lineGstFor(itemGstRate: unknown, defaultGstPct: number): { gstPct: string; gstSource: Exclude<LineGstSource, 'MANUAL'> } {
+  const rate = Number(itemGstRate);
+  return itemGstRate != null && itemGstRate !== '' && Number.isFinite(rate) && rate > 0
+    ? { gstPct: String(rate), gstSource: 'ITEM_MASTER' }
+    : { gstPct: String(defaultGstPct), gstSource: 'SUPPORT_MASTER' };
+}

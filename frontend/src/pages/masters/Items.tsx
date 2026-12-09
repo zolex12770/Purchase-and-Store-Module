@@ -5,23 +5,24 @@
  * and "pending GRN quantity" the SRS asks for (§10), derived from the balance
  * views rather than stored on the item.
  */
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Plus, Pencil, Trash2, Download, ExternalLink } from 'lucide-react';
+import { Plus, Pencil, Trash2, Download, ExternalLink, CheckCircle2, Copy } from 'lucide-react';
 import { api, qs, ApiError, type PageMeta } from '../../lib/api';
-import { useDownload } from '../../lib/useDownload';
+import { useDownload, listExportPath } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
-import { useFilters, drilldownLink } from '../../lib/useFilters';
+import { useFilters, filterIdentity, drilldownLink } from '../../lib/useFilters';
 import { useToast } from '../../components/Toast';
-import { useLookups, useLookupOptions } from '../../lib/masters';
+import { useLookupOptions, useItemMasterIndentTypes, fetchItemProfile } from '../../lib/masters';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import {
-  Button, Card, CardBody, Drawer, Modal, Field, Input, Select, Textarea, Checkbox, Badge, StatusBadge, ConfirmDialog, DetailItem, DetailGrid, SectionTitle, LoadingBlock,
+  Button, Card, CardBody, Drawer, Modal, Field, Input, Select, SearchSelect, Textarea, Checkbox, Badge, StatusBadge, ConfirmDialog, DetailItem, DetailGrid, SectionTitle, LoadingBlock, Tabs,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
+import { ItemSheetCheck } from './ItemSheetCheck';
 import { TrendChart } from '../../components/charts';
 import { money, qty, count, formatDate, text, percent } from '../../lib/format';
 
@@ -46,7 +47,20 @@ interface Item {
   live_stock_qty: string;
   gst_rate: string | null;
   is_active: boolean;
+  /** p3-items (migration 068): the sheet's own Item Name and Rack ID, the item's lead time in days. */
+  item_name?: string;
+  rack_id?: string;
+  qc_required?: boolean;
+  urs_require?: boolean;
+  lead_time_days?: number | null;
+  /** Where the Indent Type came from: SHEET (Item Master tab), MANUAL (set in the ERP) or null (not recorded). */
+  indent_type_source?: 'SHEET' | 'MANUAL' | null;
 }
+
+/** "Lead time" as shown: whole days, or a dash when none is recorded (never a guessed 0). */
+const leadTime = (d: number | null | undefined): string => (d === null || d === undefined ? '—' : `${d} day${d === 1 ? '' : 's'}`);
+const indentSource = (i: Item): string =>
+  !i.indent_type_id ? '' : i.indent_type_source === 'SHEET' ? 'Item Master sheet' : i.indent_type_source === 'MANUAL' ? 'Set in the ERP' : 'Not recorded';
 
 interface ItemDetail extends Item {
   /**
@@ -76,7 +90,7 @@ interface ItemDetail extends Item {
 }
 
 const EMPTY: Partial<Item> = {
-  item_code: '', item_description: '', hsn_code: '', item_specification: '', is_active: true,
+  item_code: '', item_name: '', item_description: '', hsn_code: '', item_specification: '', is_active: true,
 };
 
 export default function Items() {
@@ -92,23 +106,180 @@ export default function Items() {
   const [editing, setEditing] = useState<Partial<Item> | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [confirmDelete, setConfirmDelete] = useState<Item | null>(null);
+  const [sheetCheck, setSheetCheck] = useState(false);
+  const [copySearch, setCopySearch] = useState('');
+  const [copiedFrom, setCopiedFrom] = useState<{ id: number; code: string; name: string } | null>(null);
+  const [copyLoading, setCopyLoading] = useState(false);
+  const [itemCodeInput, setItemCodeInput] = useState(String(filters.itemCode ?? ''));
+  const [itemDescInput, setItemDescInput] = useState(String(filters.itemDescription ?? ''));
 
   useEffect(() => { if (routeId) setDetailId(Number(routeId)); }, [routeId]);
+  useEffect(() => { setItemCodeInput(String(filters.itemCode ?? '')); }, [filters.itemCode]);
+  useEffect(() => { setItemDescInput(String(filters.itemDescription ?? '')); }, [filters.itemDescription]);
 
-  const { data: lookups } = useLookups();
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const next = itemCodeInput.trim() || undefined;
+      if (next !== (filters.itemCode || undefined)) setFilters({ itemCode: next });
+    }, 300);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemCodeInput]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const next = itemDescInput.trim() || undefined;
+      if (next !== (filters.itemDescription || undefined)) setFilters({ itemDescription: next });
+    }, 300);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [itemDescInput]);
+
+  // p10 (owner, 2026-12-04): the form's Indent Type is a dropdown of the Indent Type master
+  // (the types Item Master column L gives, the same list the indent form offers). The type the
+  // form opened with is remembered: only a type the user changed is sent, so a sync that moved
+  // the item's type while the form was open is never undone by an untouched field.
+  const indentTypes = useItemMasterIndentTypes(false, editing !== null);
+  const editingKey = editing ? (editing.id ?? 'new') : null;
+  const [opened, setOpened] = useState<{ key: number | string | null; id: number | null }>({ key: null, id: null });
+  useEffect(() => {
+    setOpened({ key: editingKey, id: editing?.indent_type_id ?? null });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingKey]);
+  // Until the effect has run for this form, nothing has been changed yet: the current value is the opened one.
+  const openedIndentTypeId = opened.key === editingKey ? opened.id : (editing?.indent_type_id ?? null);
+  const indentTypeOptions = (() => {
+    const opts = indentTypes.options.map((o) => ({ value: o.value, label: o.label }));
+    const cur = editing?.indent_type_id ?? null;
+    if (cur != null && !opts.some((o) => o.value === cur)) {
+      opts.push({ value: cur, label: `${editing?.indent_type_name ?? `Type #${cur}`} (not in column L)` });
+    }
+    return opts;
+  })();
+
   const { options: itemTypes } = useLookupOptions('ITEM_TYPE');
   const { options: mainGroups } = useLookupOptions('MAIN_GROUP');
-  const { options: indentTypes } = useLookupOptions('INDENT_TYPE');
   const { options: uoms } = useLookupOptions('UOM');
 
-  // Sub Main Group cascades from the chosen Main Group (ADR-014).
-  const subGroups = (lookups?.SUB_MAIN_GROUP ?? [])
-    .filter((s) => !editing?.main_group_id || s.parentId === editing.main_group_id)
-    .map((s) => ({ value: s.id, label: s.name }));
+  const copySearchQuery = useQuery({
+    queryKey: ['items', 'copy-source', copySearch],
+    queryFn: () => api.get<Array<{ id: number; item_code: string; item_description: string }>>(
+      `/items/search${qs({ q: copySearch.trim() || undefined, limit: 30 })}`,
+    ),
+    enabled: editing !== null && !editing.id,
+    staleTime: 30_000,
+  });
+
+  const openNewItem = () => {
+    pendingMainGroupChangeRef.current = null;
+    setShowUnlinkedSubGroups(false);
+    setCopiedFrom(null);
+    setCopySearch('');
+    setErrors({});
+    setEditing({ ...EMPTY });
+  };
+
+  const handleCopyFromItem = async (sourceId: number, fallbackLabel?: string) => {
+    setCopyLoading(true);
+    try {
+      const p = await fetchItemProfile(sourceId);
+      pendingMainGroupChangeRef.current = null;
+      setShowUnlinkedSubGroups(false);
+      setErrors({});
+      setCopiedFrom({ id: p.id, code: p.itemCode, name: p.itemDescription || fallbackLabel || p.itemCode });
+      setEditing({
+        item_code: '',
+        item_name: p.itemName ?? '',
+        item_description: p.itemDescription ?? '',
+        item_type_id: p.itemTypeId ?? null,
+        item_type_name: p.itemTypeName ?? null,
+        department_id: p.departmentId ?? null,
+        department_name: p.departmentName ?? null,
+        cost_centre_id: p.costCentreId ?? null,
+        cost_centre_name: p.costCentreName ?? null,
+        main_group_id: p.mainGroupId ?? null,
+        main_group_name: p.mainGroupName ?? null,
+        sub_main_group_id: p.subMainGroupId ?? null,
+        sub_main_group_name: p.subMainGroupName ?? null,
+        indent_type_id: p.indentTypeId ?? null,
+        indent_type_name: p.indentTypeName ?? null,
+        uom_id: p.uomId ?? null,
+        uom_code: p.uomCode ?? null,
+        uom_name: p.uomName ?? null,
+        hsn_code: p.hsnCode ?? '',
+        item_specification: p.itemSpecification ?? '',
+        standard_rate: p.standardRate ?? null,
+        gst_rate: p.gstRate != null ? String(p.gstRate) : null,
+        reorder_level: p.reorderLevel ?? null,
+        min_stock: p.minStock ?? null,
+        max_stock: p.maxStock ?? null,
+        reorder_qty: p.reorderQty ?? null,
+        lead_time_days: p.leadTimeDays ?? null,
+        qc_required: Boolean(p.qcRequired),
+        urs_require: Boolean(p.ursRequire),
+        is_active: true,
+      });
+    } catch (err) {
+      toast.fromError(err, 'Could not load source item details');
+    } finally {
+      setCopyLoading(false);
+    }
+  };
+
+  const [showUnlinkedSubGroups, setShowUnlinkedSubGroups] = useState(false);
+  const pendingMainGroupChangeRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setShowUnlinkedSubGroups(false);
+    if (!editing) pendingMainGroupChangeRef.current = null;
+  }, [editing?.main_group_id, editingKey]);
+
+  const subMainGroupsQuery = useQuery({
+    queryKey: ['item-sub-main-groups', editing?.main_group_id ?? null, showUnlinkedSubGroups],
+    queryFn: () =>
+      api.getWithMeta<
+        Array<{ id: number; code: string; name: string; parentId: number | null; isMapped: boolean }>,
+        { mainGroupId: number; mappedCount: number; unlinkedCount: number }
+      >(
+        `/items/sub-main-groups${qs({
+          mainGroupId: editing!.main_group_id!,
+          includeUnlinked: showUnlinkedSubGroups ? 'true' : undefined,
+        })}`,
+      ),
+    enabled: Boolean(editing?.main_group_id),
+  });
+
+  // Reset Sub Main Group after Main Group switches only if it is NOT mapped to the new Main Group.
+  useEffect(() => {
+    if (!editing) {
+      pendingMainGroupChangeRef.current = null;
+      return;
+    }
+    const nextMainId = editing.main_group_id ?? null;
+    if (!nextMainId || pendingMainGroupChangeRef.current !== nextMainId) return;
+    if (!subMainGroupsQuery.isSuccess || subMainGroupsQuery.data.meta?.mainGroupId !== nextMainId) return;
+    pendingMainGroupChangeRef.current = null;
+    const validIds = new Set(subMainGroupsQuery.data.data.map((s) => s.id));
+    if (editing.sub_main_group_id != null && !validIds.has(editing.sub_main_group_id)) {
+      setEditing((prev) => (prev && prev.main_group_id === nextMainId
+        ? { ...prev, sub_main_group_id: null, sub_main_group_name: null }
+        : prev));
+    }
+  }, [editing, subMainGroupsQuery.isSuccess, subMainGroupsQuery.data]);
+
+  const subGroups = (subMainGroupsQuery.data?.data ?? []).map((s) => ({
+    value: s.id,
+    label: s.name,
+    meta: !s.isMapped ? 'Unlinked' : undefined,
+  }));
+  const mappedSubCount = subMainGroupsQuery.data?.meta?.mappedCount ?? 0;
+  const unlinkedSubCount = subMainGroupsQuery.data?.meta?.unlinkedCount ?? 0;
 
   const query = qs({
     page: filters.page, pageSize: filters.pageSize, search: filters.search,
     sortBy: filters.sortBy, sortDir: filters.sortDir, isActive: filters.isActive,
+    itemCode: filters.itemCode, itemDescription: filters.itemDescription,
+    qcRequired: filters.qcRequired, stockStatus: filters.stockStatus,
     departmentId: filters.departmentId, costCentreId: filters.costCentreId,
     mainGroupId: filters.mainGroupId, itemTypeId: filters.itemTypeId,
     indentTypeId: filters.indentTypeId, hodId: filters.hodId,
@@ -140,16 +311,26 @@ export default function Items() {
         ]);
       }
       const payload = {
-        itemCode: b.item_code, itemDescription: b.item_description,
+        itemCode: b.item_code, itemName: b.item_name ?? '', itemDescription: b.item_description,
         itemTypeId: b.item_type_id ?? null, departmentId: b.department_id ?? null,
         costCentreId: b.cost_centre_id ?? null, mainGroupId: b.main_group_id ?? null,
-        subMainGroupId: b.sub_main_group_id ?? null, indentTypeId: b.indent_type_id ?? null,
+        // p10: the Indent Type only when the user chose one (new item) or changed it (edit); left
+        // out, the server keeps it. A chosen type is kept by the sync (MANUAL); none = column L.
+        ...((b.id ? (b.indent_type_id ?? null) !== openedIndentTypeId : b.indent_type_id != null)
+          ? { indentTypeId: b.indent_type_id ?? null } : {}),
+        subMainGroupId: b.sub_main_group_id ?? null,
         uomId: b.uom_id ?? null, hsnCode: b.hsn_code ?? '',
         itemSpecification: b.item_specification ?? '',
         standardRate: b.standard_rate ?? null, reorderLevel: b.reorder_level ?? null,
         minStock: b.min_stock ?? null, maxStock: b.max_stock ?? null,
         reorderQty: b.reorder_qty ?? null, gstRate: b.gst_rate ?? null,
         isActive: b.is_active ?? true,
+        // p3-items: the form used to leave QC Required out, and the server's default (false)
+        // switched QC off on every edit. Both are sent now.
+        qcRequired: b.qc_required ?? false,
+        ursRequire: b.urs_require ?? false,
+        leadTimeDays: b.lead_time_days === undefined || b.lead_time_days === null || String(b.lead_time_days) === ''
+          ? null : Number(b.lead_time_days),
       };
       return b.id ? api.put<Item>(`/items/${b.id}`, payload) : api.post<Item>('/items', payload);
     },
@@ -158,6 +339,14 @@ export default function Items() {
       setEditing(null); setErrors({});
       void qc.invalidateQueries({ queryKey: ['items'] });
       void qc.invalidateQueries({ queryKey: ['item'] });
+      void qc.invalidateQueries({ queryKey: ['item-profile'] });
+      void qc.invalidateQueries({ queryKey: ['item-sub-main-groups'] });
+      void qc.invalidateQueries({ queryKey: ['lookups'] });
+      void qc.invalidateQueries({ queryKey: ['urs', 'new-items'] });
+      void qc.invalidateQueries({ queryKey: ['indents'] });
+      void qc.invalidateQueries({ queryKey: ['purchase-orders'] });
+      void qc.invalidateQueries({ queryKey: ['grn-po-items-pending'] });
+      void qc.invalidateQueries({ queryKey: ['requisitions'] });
     },
     onError: (err) => {
       if (err instanceof ApiError) setErrors(err.fieldErrors);
@@ -174,6 +363,17 @@ export default function Items() {
       void qc.invalidateQueries({ queryKey: ['items'] });
     },
     onError: (err) => { toast.fromError(err); setConfirmDelete(null); },
+  });
+
+  const bulkActivate = useMutation({
+    mutationFn: (payload: { ids?: number[]; activateAllInactive?: boolean }) =>
+      api.post<{ activatedCount: number; message: string }>('/items/bulk-activate', payload),
+    onSuccess: (res) => {
+      toast.success('Items activated', res.message);
+      void qc.invalidateQueries({ queryKey: ['items'] });
+      void qc.invalidateQueries({ queryKey: ['item'] });
+    },
+    onError: (err) => toast.fromError(err, 'Could not activate items'),
   });
 
   const columns: Column<Item>[] = [
@@ -194,6 +394,12 @@ export default function Items() {
     { key: 'subgroup', header: 'Sub Main Group', optional: true, render: (i) => text(i.sub_main_group_name) },
     { key: 'hsn', header: 'HSN Code', optional: true, render: (i) => <span className="mono" style={{ fontSize: 'var(--text-2xs)' }}>{text(i.hsn_code)}</span> },
     { key: 'indentType', header: 'Indent Type', optional: true, render: (i) => text(i.indent_type_name) },
+    { key: 'itemName', header: 'Item Name', render: (i) => text(i.item_name) },
+    { key: 'rack', header: 'Rack ID', optional: true, render: (i) => <span className="mono" style={{ fontSize: 'var(--text-2xs)' }}>{text(i.rack_id)}</span> },
+    { key: 'gst', header: 'GST %', align: 'right', optional: true, render: (i) => (i.gst_rate != null ? <span className="num">{Number(i.gst_rate)}%</span> : <span className="cell-faint">—</span>) },
+    { key: 'qc', header: 'QC Required', align: 'center', optional: true, render: (i) => (i.qc_required ? <Badge tone="info">QC</Badge> : <span className="cell-faint">No</span>) },
+    { key: 'urs', header: 'URS Require', align: 'center', optional: true, render: (i) => (i.urs_require ? <Badge tone="warning">Yes</Badge> : <span className="cell-faint">No</span>) },
+    { key: 'leadTime', header: 'Lead Time', align: 'right', optional: true, render: (i) => (i.lead_time_days != null ? <span className="num">{leadTime(i.lead_time_days)}</span> : <span className="cell-faint">—</span>) },
     {
       key: 'liveStock', header: 'Live Stock', align: 'right',
       render: (i) => (
@@ -213,10 +419,11 @@ export default function Items() {
     { key: 'uom', header: 'UOM', align: 'center', render: (i) => <Badge tone="neutral" plain>{i.uom_code ?? '—'}</Badge> },
     { key: 'status', header: 'Status', align: 'center', render: (i) => <Badge tone={i.is_active ? 'success' : 'neutral'}>{i.is_active ? 'Active' : 'Inactive'}</Badge> },
     {
-      key: 'actions', header: '', align: 'right', locked: true, width: '90px',
+      key: 'actions', header: '', align: 'right', locked: true, width: '110px',
       render: (i) => (
         <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
-          {can('item.edit') && <Button variant="ghost" size="sm" onClick={() => setEditing(i)} title="Edit"><Pencil size={13} /></Button>}
+          {can('item.create') && <Button variant="ghost" size="sm" onClick={() => void handleCopyFromItem(i.id, i.item_description)} title="Copy as new item"><Copy size={13} /></Button>}
+          {can('item.edit') && <Button variant="ghost" size="sm" onClick={() => { setCopiedFrom(null); setEditing(i); }} title="Edit"><Pencil size={13} /></Button>}
           {can('item.delete') && <Button variant="ghost" size="sm" onClick={() => setConfirmDelete(i)} title="Delete"><Trash2 size={13} /></Button>}
         </div>
       ),
@@ -236,13 +443,29 @@ export default function Items() {
         breadcrumbs={[{ label: 'Master', to: '/masters/items' }, { label: 'Item Master' }]}
         actions={
           <>
+            {can('item.edit') && (list.data?.meta.totals?.inactiveItems ?? 0) > 0 && (
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<CheckCircle2 size={13} />}
+                loading={bulkActivate.isPending}
+                onClick={() => bulkActivate.mutate({ activateAllInactive: true })}
+              >
+                Activate All Inactive ({count(list.data?.meta.totals?.inactiveItems ?? 0)})
+              </Button>
+            )}
             {can('item.export') && (
               <Button variant="secondary" size="sm" icon={<Download size={13} />} onClick={() => void download(`/io/export/items?format=xlsx${query.replace('?', '&')}`, 'items.xlsx')}>
                 Export
               </Button>
             )}
+            {(can('sync.view') || can('item.edit')) && (
+              <Button variant="secondary" size="sm" onClick={() => setSheetCheck(true)} title="Compare the Item Master sheet with the ERP items">
+                Sheet check
+              </Button>
+            )}
             {can('item.create') && (
-              <Button variant="primary" size="sm" icon={<Plus size={14} />} onClick={() => { setEditing({ ...EMPTY }); setErrors({}); }}>
+              <Button variant="primary" size="sm" icon={<Plus size={14} />} onClick={openNewItem}>
                 New Item
               </Button>
             )}
@@ -258,6 +481,18 @@ export default function Items() {
           <StatTile label="QC Required Items" value={count(list.data.meta.totals?.qcRequiredItems ?? 0)} tone="info" />
         </div>
       )}
+
+      <div style={{ marginBottom: 'var(--sp-3)' }}>
+        <Tabs
+          tabs={[
+            { key: '', label: 'All Items', count: list.data?.meta.totals?.totalItems },
+            { key: 'true', label: 'Active Items', count: list.data?.meta.totals?.activeItems },
+            { key: 'false', label: 'Inactive Items', count: list.data?.meta.totals?.inactiveItems },
+          ]}
+          active={(filters.isActive as string) ?? ''}
+          onChange={(k) => setFilters({ isActive: k || undefined })}
+        />
+      </div>
 
       <div style={{ marginBottom: 'var(--sp-4)' }}>
         <FilterBar
@@ -276,7 +511,7 @@ export default function Items() {
         storageKey="items"
         search={filters.search as string}
         onSearchChange={(v) => setFilters({ search: v || undefined })}
-        searchPlaceholder="Search item code, description, HSN…"
+        searchPlaceholder="Custom search across code, description, HSN, specification…"
         sortBy={filters.sortBy as string}
         sortDir={filters.sortDir as 'asc' | 'desc'}
         onSortChange={(sortBy, sortDir) => setFilters({ sortBy, sortDir })}
@@ -285,13 +520,50 @@ export default function Items() {
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(i) => setDetailId(i.id)}
         selectedKey={detailId}
-        onExport={can('item.export') ? (format) => void download(`/io/export/items?format=${format}${query.replace('?', '&')}`, `items.${format}`) : undefined}
+        selectable={can('item.edit') || can('item.export')}
+        selectionResetKey={filterIdentity(filters)}
+        selectionActions={
+          can('item.edit')
+            ? (selectedKeys, clearSelection) => (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<CheckCircle2 size={13} />}
+                  loading={bulkActivate.isPending}
+                  onClick={() => {
+                    const ids = selectedKeys.map((k) => Number(k)).filter((n) => n > 0);
+                    if (ids.length > 0) bulkActivate.mutate({ ids }, { onSuccess: () => clearSelection() });
+                  }}
+                >
+                  Activate
+                </Button>
+              )
+            : undefined
+        }
+        exportFormats={['xlsx', 'pdf', 'csv']}
+        onExport={can('item.export') ? (format, ids) => void download(listExportPath('items', format, query, ids), `items.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle="No items yet"
         emptyMessage="Add your first item, or import the Item Master from Excel."
         emptyAction={can('item.create') ? <Button variant="primary" icon={<Plus size={14} />} onClick={() => setEditing({ ...EMPTY })}>New Item</Button> : undefined}
         toolbar={
           <>
+            <Input
+              className="input-sm"
+              style={{ width: 135, height: 30 }}
+              placeholder="Item Code…"
+              value={itemCodeInput}
+              onChange={(e) => setItemCodeInput(e.target.value)}
+              aria-label="Item Code filter"
+            />
+            <Input
+              className="input-sm"
+              style={{ width: 170, height: 30 }}
+              placeholder="Item Description…"
+              value={itemDescInput}
+              onChange={(e) => setItemDescInput(e.target.value)}
+              aria-label="Item Description filter"
+            />
             <Select className="input-sm" style={{ width: 140, height: 30 }}
               value={(filters.mainGroupId as string[])?.[0] ?? ''}
               onChange={(e) => setFilters({ mainGroupId: e.target.value ? [e.target.value] : undefined })}
@@ -317,6 +589,26 @@ export default function Items() {
               <option value="true">Active</option>
               <option value="false">Inactive</option>
             </Select>
+            <Select className="input-sm" style={{ width: 125, height: 30 }}
+              value={(filters.qcRequired as string) ?? ''}
+              onChange={(e) => setFilters({ qcRequired: e.target.value || undefined })}
+              aria-label="QC filter"
+            >
+              <option value="">All QC</option>
+              <option value="true">QC Required</option>
+              <option value="false">No QC</option>
+            </Select>
+            <Select className="input-sm" style={{ width: 140, height: 30 }}
+              value={(filters.stockStatus as string) ?? ''}
+              onChange={(e) => setFilters({ stockStatus: e.target.value || undefined })}
+              aria-label="Stock availability filter"
+            >
+              <option value="">All stock</option>
+              <option value="IN_STOCK">In stock (&gt; 0)</option>
+              <option value="ZERO_STOCK">Zero stock (= 0)</option>
+              <option value="BELOW_REORDER">Below reorder</option>
+              <option value="NEGATIVE_STOCK">Negative (&lt; 0)</option>
+            </Select>
           </>
         }
       />
@@ -334,8 +626,19 @@ export default function Items() {
         wide
         title={detail.data?.item_code ?? 'Item'}
         subtitle={detail.data?.item_description}
-        actions={detail.data && can('item.edit') ? (
-          <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => setEditing(detail.data!)}>Edit</Button>
+        actions={detail.data ? (
+          <div className="row" style={{ gap: 6 }}>
+            {can('item.create') && (
+              <Button variant="secondary" size="sm" icon={<Copy size={13} />} onClick={() => { void handleCopyFromItem(detail.data!.id, detail.data!.item_description); }}>
+                Copy as New
+              </Button>
+            )}
+            {can('item.edit') && (
+              <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => { setCopiedFrom(null); setEditing(detail.data!); }}>
+                Edit
+              </Button>
+            )}
+          </div>
         ) : undefined}
       >
         {detail.isLoading ? (
@@ -365,6 +668,14 @@ export default function Items() {
                 <DetailItem label="Main group">{text(detail.data.main_group_name)}</DetailItem>
                 <DetailItem label="Sub main group">{text(detail.data.sub_main_group_name)}</DetailItem>
                 <DetailItem label="HSN code" mono>{text(detail.data.hsn_code)}</DetailItem>
+                <DetailItem label="Item name">{text(detail.data.item_name)}</DetailItem>
+                <DetailItem label="Item description">{text(detail.data.item_description)}</DetailItem>
+                <DetailItem label="Rack ID" mono>{text(detail.data.rack_id)}</DetailItem>
+                <DetailItem label="GST %">{detail.data.gst_rate != null ? `${Number(detail.data.gst_rate)}%` : '—'}</DetailItem>
+                <DetailItem label="QC required">{detail.data.qc_required ? 'Yes — the GRN line is ticked for QC' : 'No'}</DetailItem>
+                <DetailItem label="URS Require">{detail.data.urs_require ? 'Yes — URS form required across all departments' : 'No'}</DetailItem>
+                <DetailItem label="Lead time">{leadTime(detail.data.lead_time_days)}</DetailItem>
+                <DetailItem label="Indent type source">{text(indentSource(detail.data))}</DetailItem>
                 {detail.data.summary.avg_rate !== undefined && (
                   <>
                     <DetailItem label="Average purchase rate">{money(detail.data.summary.avg_rate)}</DetailItem>
@@ -586,13 +897,13 @@ export default function Items() {
       {/* ── Create / edit ─────────────────────────────────────────────────── */}
       <Modal
         open={editing !== null}
-        onClose={() => { setEditing(null); setErrors({}); }}
+        onClose={() => { setEditing(null); setCopiedFrom(null); setCopySearch(''); setErrors({}); }}
         title={editing?.id ? 'Edit item' : 'New item'}
-        subtitle={editing?.id ? editing.item_code : 'Classification here drives every dropdown downstream'}
+        subtitle={editing?.id ? editing.item_code : (copiedFrom ? `Copied from ${copiedFrom.code} — enter a new Item Code and adjust Name/Description` : 'Classification here drives every dropdown downstream')}
         size="lg"
         footer={
           <>
-            <Button variant="ghost" onClick={() => { setEditing(null); setErrors({}); }}>Cancel</Button>
+            <Button variant="ghost" onClick={() => { setEditing(null); setCopiedFrom(null); setCopySearch(''); setErrors({}); }}>Cancel</Button>
             <Button variant="primary" loading={save.isPending} onClick={() => editing && save.mutate(editing)}>
               {editing?.id ? 'Save changes' : 'Create item'}
             </Button>
@@ -600,7 +911,42 @@ export default function Items() {
         }
       >
         {editing && (
-          <div className="form-grid">
+          <div className="stack" style={{ gap: 12 }}>
+            {!editing.id && (
+              <div style={{
+                padding: '10px 12px',
+                borderRadius: 'var(--radius-sm)',
+                border: '1px solid var(--border)',
+                background: 'var(--surface-2)',
+              }}>
+                <Field
+                  label="Copy existing item details"
+                  hint={
+                    copiedFrom
+                      ? `Populated from ${copiedFrom.code}. Original item and stock balances remain untouched.`
+                      : 'Optional: pick an existing item to auto-fill type, UOM, groups, indent type, HSN, stock settings & spec'
+                  }
+                >
+                  <SearchSelect
+                    clearable
+                    value={copiedFrom?.id ?? null}
+                    selectedOption={copiedFrom ? { value: copiedFrom.id, label: `${copiedFrom.code} — ${copiedFrom.name}` } : null}
+                    placeholder="Search existing item code or description to copy…"
+                    searching={copyLoading || copySearchQuery.isFetching}
+                    onSearch={setCopySearch}
+                    options={(copySearchQuery.data ?? []).map((x) => ({
+                      value: x.id,
+                      label: `${x.item_code} — ${x.item_description}`,
+                    }))}
+                    onChange={(v, opt) => {
+                      if (v == null || v === '') { setCopiedFrom(null); return; }
+                      void handleCopyFromItem(Number(v), opt?.label);
+                    }}
+                  />
+                </Field>
+              </div>
+            )}
+            <div className="form-grid">
             <Field label="Item code" required error={errors.itemCode} hint="Unique and searchable">
               <Input
                 value={editing.item_code ?? ''}
@@ -611,7 +957,15 @@ export default function Items() {
                 placeholder="CBL-CU-3C25"
               />
             </Field>
-            <Field label="Item description" required error={errors.itemDescription} span={2}>
+            <Field label="Item Name" error={errors.itemName} span={2} hint="Short display name of the item">
+              <Input
+                value={editing.item_name ?? ''}
+                onChange={(e) => setEditing({ ...editing, item_name: e.target.value })}
+                invalid={Boolean(errors.itemName)}
+                placeholder="SS Union"
+              />
+            </Field>
+            <Field label="Item Description" required error={errors.itemDescription} span="full" hint="Detailed description used across indents, POs, GRNs and reports">
               <Input
                 value={editing.item_description ?? ''}
                 onChange={(e) => setEditing({ ...editing, item_description: e.target.value })}
@@ -630,39 +984,161 @@ export default function Items() {
                       options={uoms} />
             </Field>
             <Field label="Main group" error={errors.mainGroupId}>
-              <Select
-                value={editing.main_group_id ?? ''} placeholder="Select group"
-                onChange={(e) => setEditing({
-                  ...editing,
-                  main_group_id: e.target.value ? Number(e.target.value) : null,
-                  // Changing the parent invalidates the child selection.
-                  sub_main_group_id: null,
-                })}
+              <SearchSelect
+                clearable
+                value={editing.main_group_id ?? null}
+                selectedOption={editing.main_group_id != null && editing.main_group_name
+                  ? { value: editing.main_group_id, label: editing.main_group_name }
+                  : null}
+                placeholder="Select group"
+                onChange={(v, opt) => {
+                  const nextMainId = v != null && v !== '' ? Number(v) : null;
+                  setShowUnlinkedSubGroups(false);
+                  if (nextMainId === (editing.main_group_id ?? null)) return;
+                  if (!nextMainId) {
+                    pendingMainGroupChangeRef.current = null;
+                    setEditing({
+                      ...editing,
+                      main_group_id: null,
+                      main_group_name: null,
+                      sub_main_group_id: null,
+                      sub_main_group_name: null,
+                    });
+                    return;
+                  }
+                  const cached = qc.getQueryData<{ data: Array<{ id: number }>; meta?: { mainGroupId: number } }>([
+                    'item-sub-main-groups',
+                    nextMainId,
+                    false,
+                  ]);
+                  const keepCurrentSub = editing.sub_main_group_id != null && cached
+                    ? cached.data.some((s) => s.id === editing.sub_main_group_id)
+                    : editing.sub_main_group_id != null;
+                  pendingMainGroupChangeRef.current = cached ? null : nextMainId;
+                  setEditing({
+                    ...editing,
+                    main_group_id: nextMainId,
+                    main_group_name: opt?.label ?? null,
+                    sub_main_group_id: keepCurrentSub ? editing.sub_main_group_id : null,
+                    sub_main_group_name: keepCurrentSub ? (editing.sub_main_group_name ?? null) : null,
+                  });
+                }}
                 options={mainGroups}
+                invalid={Boolean(errors.mainGroupId)}
+                emptyText="No matching main group"
               />
             </Field>
             <Field
               label="Sub main group"
-              error={errors.subMainGroupId}
-              hint={editing.main_group_id ? undefined : 'Choose a main group first'}
+              error={errors.subMainGroupId ?? (subMainGroupsQuery.isError ? 'Could not load sub main groups.' : undefined)}
+              hint={
+                !editing.main_group_id ? (
+                  'Choose a main group first'
+                ) : subMainGroupsQuery.isFetching ? (
+                  'Loading mapped sub groups…'
+                ) : mappedSubCount === 0 && !showUnlinkedSubGroups ? (
+                  unlinkedSubCount > 0 ? (
+                    <span>
+                      No sub main groups mapped to this main group yet.{' '}
+                      <button
+                        type="button"
+                        style={{
+                          fontSize: 'inherit',
+                          padding: 0,
+                          border: 0,
+                          background: 'none',
+                          color: 'var(--accent)',
+                          cursor: 'pointer',
+                          textDecoration: 'underline',
+                        }}
+                        onClick={() => setShowUnlinkedSubGroups(true)}
+                      >
+                        Show unlinked ({unlinkedSubCount})
+                      </button>
+                    </span>
+                  ) : 'No sub main groups mapped to this main group'
+                ) : undefined
+              }
             >
-              <Select
-                value={editing.sub_main_group_id ?? ''}
-                placeholder={editing.main_group_id ? 'Select sub group' : '—'}
+              <SearchSelect
+                clearable
+                value={editing.sub_main_group_id ?? null}
+                selectedOption={
+                  editing.sub_main_group_id != null
+                  && editing.sub_main_group_name
+                  && pendingMainGroupChangeRef.current !== editing.main_group_id
+                    ? { value: editing.sub_main_group_id, label: editing.sub_main_group_name }
+                    : null
+                }
+                placeholder={
+                  !editing.main_group_id
+                    ? '— Choose a main group first'
+                    : subMainGroupsQuery.isFetching
+                      ? 'Loading sub groups…'
+                      : 'Select sub group'
+                }
                 disabled={!editing.main_group_id}
-                onChange={(e) => setEditing({ ...editing, sub_main_group_id: e.target.value ? Number(e.target.value) : null })}
+                searching={subMainGroupsQuery.isFetching}
+                emptyText={mappedSubCount === 0 && !showUnlinkedSubGroups ? 'No mapped sub main groups' : 'No matching sub main group'}
+                invalid={Boolean(errors.subMainGroupId)}
+                onChange={(v, opt) => setEditing({
+                  ...editing,
+                  sub_main_group_id: v != null && v !== '' ? Number(v) : null,
+                  sub_main_group_name: opt?.label ?? null,
+                })}
                 options={subGroups}
               />
             </Field>
-            <Field label="Indent type" error={errors.indentTypeId}>
-              <Select value={editing.indent_type_id ?? ''} placeholder="Select indent type"
-                      onChange={(e) => setEditing({ ...editing, indent_type_id: e.target.value ? Number(e.target.value) : null })}
-                      options={indentTypes} />
+            <Field
+              label="Indent type"
+              error={errors.indentTypeId ?? (indentTypes.isError ? 'The Indent Types could not be loaded.' : undefined)}
+              hint={(editing.indent_type_id ?? null) !== openedIndentTypeId
+                ? (editing.indent_type_id == null
+                  ? 'Saved without a type: Item Master column L sets it at the next sync.'
+                  : 'Saved as chosen here: the sheet sync keeps your choice.')
+                : editing.indent_type_source === 'SHEET'
+                  ? 'From Item Master column L. Choose another type to override it.'
+                  : editing.indent_type_source === 'MANUAL'
+                    ? 'Set in the ERP. Choose "Not set" to take column L\'s type again.'
+                    : 'Choose the type, or leave it to Item Master column L.'}
+            >
+              <Select
+                value={editing.indent_type_id ?? ''}
+                placeholder={indentTypes.isLoading ? 'Loading Indent Types…' : 'Not set (Item Master column L)'}
+                onChange={(e) => {
+                  const next = e.target.value ? Number(e.target.value) : null;
+                  setEditing({
+                    ...editing,
+                    indent_type_id: next,
+                    indent_type_name: next == null ? null : (indentTypeOptions.find((o) => o.value === next)?.label ?? null),
+                  });
+                }}
+                invalid={Boolean(errors.indentTypeId)}
+                options={indentTypeOptions}
+              />
             </Field>
             <Field label="HSN code" error={errors.hsnCode} hint="4 to 8 digits">
               <Input value={editing.hsn_code ?? ''}
                      onChange={(e) => setEditing({ ...editing, hsn_code: e.target.value })}
                      invalid={Boolean(errors.hsnCode)} style={{ fontFamily: 'var(--font-mono)' }} maxLength={8} />
+            </Field>
+            <Field label="GST %" error={errors.gstRate} hint="Default tax percentage">
+              <Input
+                numeric type="number" step="0.01" min="0" max="100"
+                value={editing.gst_rate ?? ''}
+                onChange={(e) => setEditing({ ...editing, gst_rate: e.target.value || null })}
+                invalid={Boolean(errors.gstRate)}
+                placeholder="18"
+              />
+            </Field>
+            <Field label="Standard rate" error={errors.standardRate} hint="Default reference rate">
+              <Input
+                numeric type="number" step="0.01" min="0"
+                value={editing.standard_rate ?? ''}
+                onChange={(e) => setEditing({ ...editing, standard_rate: e.target.value || null })}
+                invalid={Boolean(errors.standardRate)}
+                placeholder="0.00"
+              />
             </Field>
             <Field label="Min stock" error={errors.minStock} hint="Minimum stock threshold">
               <Input
@@ -704,14 +1180,36 @@ export default function Items() {
               <Textarea value={editing.item_specification ?? ''}
                         onChange={(e) => setEditing({ ...editing, item_specification: e.target.value })} rows={2} />
             </Field>
+            <Field label="Lead time (days)" error={errors.leadTimeDays} hint="Whole days from PO date to receipt; blank = none recorded">
+              <Input
+                numeric type="number" step="1" min="0" max="3650"
+                value={editing.lead_time_days ?? ''}
+                onChange={(e) => setEditing({ ...editing, lead_time_days: e.target.value === '' ? null : Number(e.target.value) })}
+                invalid={Boolean(errors.leadTimeDays)}
+                placeholder="—"
+              />
+            </Field>
             <div className="field-span-full">
               <Checkbox label="Active — appears in item dropdowns"
                         checked={editing.is_active ?? true}
                         onChange={(v) => setEditing({ ...editing, is_active: v })} />
             </div>
+            <div className="field-span-full">
+              <Checkbox label="QC Required — GRN lines of this item are ticked for quality inspection"
+                        checked={editing.qc_required ?? false}
+                        onChange={(v) => setEditing({ ...editing, qc_required: v })} />
+            </div>
+            <div className="field-span-full">
+              <Checkbox label="URS Require — enable and require URS form for this item across all departments (Item Master Col V)"
+                        checked={editing.urs_require ?? false}
+                        onChange={(v) => setEditing({ ...editing, urs_require: v })} />
+            </div>
+          </div>
           </div>
         )}
       </Modal>
+
+      <ItemSheetCheck open={sheetCheck} onClose={() => setSheetCheck(false)} />
 
       <ConfirmDialog
         open={confirmDelete !== null}

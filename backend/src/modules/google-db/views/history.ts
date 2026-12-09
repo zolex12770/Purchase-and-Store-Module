@@ -63,6 +63,11 @@ export const HISTORY_AUDIT: BusinessView = {
        ) h
        LEFT JOIN users au ON au.id = h.actor_user_id`,
   orderBy: 'h.created_at, h.source, h.history_id',
+  keyset: [
+    { expr: 'h.created_at', type: 'timestamptz' },
+    { expr: 'h.source', type: 'text' },
+    { expr: 'h.history_id', type: 'bigint' },
+  ],
   primaryKey: ['Source', 'History ID'],
   appendOnly: true,
   columns: [
@@ -83,9 +88,19 @@ export const HISTORY_AUDIT: BusinessView = {
     // Each predicate carries its own `source` literal, so the planner prunes the
     // other UNION ALL branches and drives the surviving one off its primary key
     // instead of materialising the whole history.
-    { table: 'indent_approvals', restrict: "h.source = 'INDENT_APPROVAL' AND h.history_id::text = ANY($1)" },
-    { table: 'requisition_approvals', restrict: "h.source = 'REQUISITION_APPROVAL' AND h.history_id::text = ANY($1)" },
-    { table: 'audit_logs', restrict: "h.source = 'AUDIT' AND h.history_id::text = ANY($1)" },
+    {
+      table: 'indent_approvals', restrict: "h.source = 'INDENT_APPROVAL' AND h.history_id::text = ANY($1)",
+      keyPart: 1, keyFixed: { 0: 'INDENT_APPROVAL' },
+    },
+    {
+      // A deleted draft requisition takes its approval rows with it.
+      table: 'requisition_approvals', restrict: "h.source = 'REQUISITION_APPROVAL' AND h.history_id::text = ANY($1)",
+      keyPart: 1, keyFixed: { 0: 'REQUISITION_APPROVAL' },
+    },
+    {
+      table: 'audit_logs', restrict: "h.source = 'AUDIT' AND h.history_id::text = ANY($1)",
+      keyPart: 1, keyFixed: { 0: 'AUDIT' },
+    },
     { table: 'users', restrict: 'h.actor_user_id::text = ANY($1)', fanoutLimit: 200 },
   ],
   // No importTargets. History is a record of what the ERP did; a spreadsheet

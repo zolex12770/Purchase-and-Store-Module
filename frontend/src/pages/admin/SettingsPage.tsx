@@ -12,6 +12,8 @@ import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import { Button, Card, CardBody, CardHeader, Field, Input, Checkbox, LoadingBlock } from '../../components/ui';
 import { formatDateTime } from '../../lib/format';
+import { InventoryControlsCard } from './InventoryControlsCard';
+import { ExchangeRatesCard } from './ExchangeRatesCard';
 
 type SettingsMap = Record<string, unknown>;
 
@@ -141,6 +143,8 @@ export default function SettingsPage() {
       />
 
       <div className="stack" style={{ gap: 'var(--sp-4)' }}>
+        {data?.meta.canEdit && <InventoryControlsCard />}
+        {data?.meta.canEdit && <ExchangeRatesCard />}
         {GROUPS.map((g) => {
           const keys = g.keys.filter((k) => k in draft);
           if (keys.length === 0) return null;

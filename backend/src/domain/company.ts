@@ -14,6 +14,12 @@ export interface CompanySettings {
   phone: string;
   fax: string;
   gstNo: string;
+  email: string;
+  website: string;
+  arnNo: string;
+  tanNo: string;
+  poDocNo: string;
+  reqDocNo: string;
   /** `data:image/png;base64,...` — empty string when no logo has been uploaded yet. */
   logoDataUri: string;
 }
@@ -21,6 +27,7 @@ export interface CompanySettings {
 const KEYS = [
   'company.name', 'company.brand', 'company.tagline', 'company.address',
   'company.phone', 'company.fax', 'company.gst_no', 'company.logo_data_uri',
+  'company.email', 'company.website', 'company.arn_no', 'company.tan_no', 'company.po_doc_no', 'company.req_doc_no',
 ];
 
 export async function loadCompanySettings(q?: Queryable): Promise<CompanySettings> {
@@ -36,6 +43,12 @@ export async function loadCompanySettings(q?: Queryable): Promise<CompanySetting
     phone: map.get('company.phone') || '',
     fax: map.get('company.fax') || '',
     gstNo: map.get('company.gst_no') || '',
+    email: map.get('company.email') || '',
+    website: map.get('company.website') || '',
+    arnNo: map.get('company.arn_no') || '',
+    tanNo: map.get('company.tan_no') || '',
+    poDocNo: map.get('company.po_doc_no') || 'F-C-04-03',
+    reqDocNo: map.get('company.req_doc_no') || '',
     logoDataUri: map.get('company.logo_data_uri') || '',
   };
 }

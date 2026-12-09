@@ -13,22 +13,35 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Plus, Printer, Eye, Search, Trash2, Layers, History,
 } from 'lucide-react';
-import { api, qs, fetchHtml, type PageMeta } from '../../lib/api';
+import { api, qs, fetchHtml, downloadFile, type PageMeta } from '../../lib/api';
 import { latestOnly } from '../../lib/latestOnly';
 import { useSubmitOnce } from '../../lib/submission';
 import { useAuth } from '../../lib/auth';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
+import { canPermanentlyDelete } from '../../lib/permanentDelete';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import { DataTable, type Column } from '../../components/DataTable';
 import { StatTile } from '../../components/KpiCard';
 import {
-  Button, Card, CardBody, Badge, Modal, Field, Textarea, LoadingBlock, Input,
+  Button, Card, CardBody, Badge, Modal, Field, Textarea, LoadingBlock, QtyInput,
 } from '../../components/ui';
-import { qty, formatDate, count, toShortUom, isIntegerUom } from '../../lib/format';
-import { useLookupOptions, useUserOptions, type ItemOption } from '../../lib/masters';
-import { ItemSelect } from '../../components/MasterSelect';
+import { qty, formatDate, count, toShortUom, isIntegerUom, DATE_PRESETS, datePresetKeyFor, type DatePresetKey } from '../../lib/format';
+import { useLookupOptions, useEmployees, employeeLabel, type ItemOption } from '../../lib/masters';
+import { ItemSelect, RequesterSelect } from '../../components/MasterSelect';
+import { AdvancedFilters, type AdvancedField, type AdvancedValues } from '../../components/AdvancedFilters';
+
+/** p3-invsync: the Direct Issue register's advanced filters. */
+const DIRECT_ISSUE_FIELDS: AdvancedField[] = [
+  { key: 'issueNo', label: 'Issue no.', placeholder: 'Starts with…' },
+  { key: 'itemCode', label: 'Item code', placeholder: 'Starts with…' },
+  { key: 'status', label: 'Status', type: 'select', options: [{ value: 'ISSUED', label: 'Issued' }, { value: 'CANCELLED', label: 'Cancelled' }] },
+  { key: 'location', label: 'Destination / location', placeholder: 'Location' },
+];
 import { MlnAllocationModal, type MlnAllocationSelection } from '../../components/MlnAllocationModal';
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
+import { newLineUid } from '../../lib/lineUid';
+import { checkLineQuantities, compareQty } from '../../lib/quantity';
 
 interface DirectIssueHeader {
   id: number;
@@ -76,19 +89,30 @@ interface DirectIssuePayload {
   issueDate: string;
   purpose: string;
   remarks: string;
-  lines: { itemId: number; issueQty: number; remarks: string; mlnAllocations?: MlnAllocationSelection[] }[];
+  /** Each line's quantity as typed (the server's quantity rule checks the text, never a float). */
+  lines: { itemId: number; issueQty: string; remarks: string; mlnAllocations?: MlnAllocationSelection[] }[];
 }
 
 interface LineDraft {
+  /** Stable row identity: rows were keyed by position, so removing a row showed the wrong item below it. */
+  uid: string;
   itemId: number | null;
   itemCode: string;
   itemDescription: string;
   uomCode: string;
+  /** The item's own unit ('' when the Item Master has none): it alone decides whole-number entry (lines F15). */
+  itemUnit: string;
   availableStock: number;
   issueQty: string;
   remarks: string;
   mlnAllocations?: MlnAllocationSelection[];
 }
+
+// No quantity until an item is chosen (choosing one still proposes 1): an empty row is then a
+// placeholder the save skips, never a line of 1 with no item.
+const blankIssueLine = (): LineDraft => ({
+  uid: newLineUid('D'), itemId: null, itemCode: '', itemDescription: '', uomCode: '', itemUnit: '', availableStock: 0, issueQty: '', remarks: '',
+});
 
 export default function DirectIssuePage() {
   const { can } = useAuth();
@@ -102,6 +126,8 @@ export default function DirectIssuePage() {
   const [deptFilter, setDeptFilter] = useState('');
   const [costCentreFilter, setCostCentreFilter] = useState('');
   const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState('issueDate');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(1);
   const pageSize = 20;
 
@@ -119,9 +145,24 @@ export default function DirectIssuePage() {
   const [purpose, setPurpose] = useState('Machine maintenance & internal store issue');
   const [formRemarks, setFormRemarks] = useState('');
   const [lines, setLines] = useState<LineDraft[]>([
-    { itemId: null, itemCode: '', itemDescription: '', uomCode: '', availableStock: 0, issueQty: '1', remarks: '' },
+    blankIssueLine(),
   ]);
-  const [activeMlnLineIndex, setActiveMlnLineIndex] = useState<number | null>(null);
+  // The row whose MLN dialog is open, by its uid: by position, removing a row moved the dialog's
+  // allocation onto the next row's item (owner P0 2026-12-01, lines F2).
+  const [activeMlnLineUid, setActiveMlnLineUid] = useState<string | null>(null);
+  const activeMlnLine = lines.find((l) => l.uid === activeMlnLineUid) ?? null;
+  const [issueAttempted, setIssueAttempted] = useState(false);
+
+  // p3-invsync: advanced filters (status, item, issue no., destination) and the Excel copy of the filtered lines.
+  const [advFilters, setAdvFilters] = useState<AdvancedValues>({});
+  const exportXlsx = async () => {
+    try {
+      await downloadFile(`/inventory/direct-issues/export${qs({ ...queryParams, page: undefined, pageSize: undefined })}`, `direct_issues_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toast.success('Direct issues exported with the active filters.');
+    } catch (err) {
+      toast.fromError(err, 'Could not export the direct issues');
+    }
+  };
 
   // Query: Direct Issues Register
   const queryParams = useMemo(() => ({
@@ -133,7 +174,10 @@ export default function DirectIssuePage() {
     recipientId: recipientFilter || undefined,
     departmentId: deptFilter || undefined,
     costCentreId: costCentreFilter || undefined,
-  }), [page, pageSize, search, fromDate, toDate, recipientFilter, deptFilter, costCentreFilter]);
+    sortBy: sortBy !== 'issueDate' ? sortBy : undefined,
+    sortDir: sortDir !== 'desc' || sortBy !== 'issueDate' ? sortDir : undefined,
+    ...advFilters,
+  }), [page, pageSize, search, fromDate, toDate, recipientFilter, deptFilter, costCentreFilter, sortBy, sortDir, advFilters]);
 
   const { data: res, isLoading, refetch } = useQuery({
     queryKey: ['direct-issues', queryParams],
@@ -144,9 +188,8 @@ export default function DirectIssuePage() {
   const items = res?.data ?? [];
   const meta = res?.meta;
 
-  // User options from standard hook
-  const { data: usersData } = useUserOptions();
-  const users = usersData ?? [];
+  // The shared employee list (owner, 2-Dec): every recipient once, inactive ones too (older issues name them).
+  const { data: users } = useEmployees({ includeInactive: true });
 
   // Supporting lookups from standard hook
   const { options: departments } = useLookupOptions('DEPARTMENT');
@@ -243,42 +286,33 @@ export default function DirectIssuePage() {
     setIssueDate(new Date().toISOString().slice(0, 10));
     setPurpose('Machine maintenance & internal store issue');
     setFormRemarks('');
-    setLines([{ itemId: null, itemCode: '', itemDescription: '', uomCode: '', availableStock: 0, issueQty: '1', remarks: '' }]);
+    setLines([blankIssueLine()]);
+    setActiveMlnLineUid(null);
+    setIssueAttempted(false);
     createIssue.reset();
   };
 
-  const handleLineItemSelect = (index: number, selected: ItemOption | null) => {
+  /** Every row change goes to the row with that uid, never to a position (lines F2). */
+  const patchLine = (uid: string, patch: (l: LineDraft) => LineDraft) =>
+    setLines((prev) => prev.map((l) => (l.uid === uid ? patch(l) : l)));
+
+  const handleLineItemSelect = (uid: string, selected: ItemOption | null) => {
     if (!selected) {
-      setLines((prev) => {
-        const copy = [...prev];
-        copy[index] = {
-          itemId: null,
-          itemCode: '',
-          itemDescription: '',
-          uomCode: '',
-          availableStock: 0,
-          issueQty: '1',
-          remarks: copy[index]?.remarks || '',
-        };
-        return copy;
-      });
+      patchLine(uid, (l) => ({ ...blankIssueLine(), uid: l.uid, remarks: l.remarks }));
       return;
     }
 
-    setLines((prev) => {
-      const copy = [...prev];
-      copy[index] = {
-        ...copy[index]!,
-        itemId: selected.id,
-        itemCode: selected.item_code,
-        itemDescription: selected.item_description,
-        uomCode: selected.uom_code || 'NOS',
-        availableStock: Number(selected.live_stock_qty ?? 0),
-        issueQty: '1',
-        mlnAllocations: undefined,
-      };
-      return copy;
-    });
+    patchLine(uid, (l) => ({
+      ...l,
+      itemId: selected.id,
+      itemCode: selected.item_code,
+      itemDescription: selected.item_description,
+      uomCode: selected.uom_code || 'NOS',
+      itemUnit: selected.uom_code ?? '',
+      availableStock: Number(selected.live_stock_qty ?? 0),
+      issueQty: '1',
+      mlnAllocations: undefined,
+    }));
 
     if (selected.department_id && !departmentId) {
       setDepartmentId(selected.department_id);
@@ -288,41 +322,50 @@ export default function DirectIssuePage() {
     }
   };
 
-  const handleLineQtyChange = (index: number, val: string) => {
-    setLines((prev) => {
-      const copy = [...prev];
-      copy[index] = { ...copy[index]!, issueQty: val, mlnAllocations: undefined };
-      return copy;
-    });
+  const handleLineQtyChange = (uid: string, val: string) => {
+    patchLine(uid, (l) => ({ ...l, issueQty: val, mlnAllocations: undefined }));
   };
 
   const handleAddLine = () => {
     setLines((prev) => [
       ...prev,
-      { itemId: null, itemCode: '', itemDescription: '', uomCode: '', availableStock: 0, issueQty: '1', remarks: '' },
+      blankIssueLine(),
     ]);
   };
 
-  const handleRemoveLine = (index: number) => {
+  const handleRemoveLine = (uid: string) => {
     if (lines.length <= 1) return;
-    setLines((prev) => prev.filter((_, i) => i !== index));
+    if (activeMlnLineUid === uid) setActiveMlnLineUid(null);
+    setLines((prev) => prev.filter((l) => l.uid !== uid));
   };
 
+  // Every row with an item is issued as typed, or the issue is stopped with the row named: a row
+  // without a valid quantity was left out of the issue silently (owner P0 2026-12-01, lines F3).
+  const qtyCheck = checkLineQuantities(lines.map((l) => ({
+    key: l.uid, itemId: l.itemId, itemCode: l.itemCode, qty: l.issueQty, otherInput: l.remarks,
+    wholeUnits: isIntegerUom(l.itemUnit), unitLabel: toShortUom(l.itemUnit),
+  })));
+
   const handleSubmitNewIssue = () => {
+    setIssueAttempted(true);
     if (!recipientUserId) {
       toast.error('Recipient is required', 'Please select an authorized employee recipient.');
       return;
     }
 
-    const validLines = lines.filter((l) => l.itemId != null && Number(l.issueQty) > 0);
+    const validLines = lines.filter((l) => l.itemId != null);
     if (validLines.length === 0) {
       toast.error('At least one item is required', 'Please choose an item and specify issue quantity.');
+      return;
+    }
+    if (qtyCheck.message) {
+      toast.error('Check the issue quantities', qtyCheck.message);
       return;
     }
 
     // Check insufficient stock
     for (const l of validLines) {
-      if (Number(l.issueQty) > l.availableStock) {
+      if (compareQty(l.issueQty, l.availableStock) > 0) {
         toast.error(
           'Insufficient Stock',
           `Cannot issue ${l.issueQty} of ${l.itemCode}. Available physical stock is only ${l.availableStock}.`,
@@ -342,7 +385,7 @@ export default function DirectIssuePage() {
       remarks: formRemarks,
       lines: validLines.map((l) => ({
         itemId: l.itemId!,
-        issueQty: Number(l.issueQty),
+        issueQty: l.issueQty.trim(),
         remarks: l.remarks,
         mlnAllocations: l.mlnAllocations,
       })),
@@ -356,11 +399,14 @@ export default function DirectIssuePage() {
     setDeptFilter('');
     setCostCentreFilter('');
     setSearch('');
+    setAdvFilters({});
+    setSortBy('issueDate');
+    setSortDir('desc');
     setPage(1);
   };
 
   const hasActiveFilters = Boolean(
-    fromDate || toDate || recipientFilter || deptFilter || costCentreFilter || search,
+    fromDate || toDate || recipientFilter || deptFilter || costCentreFilter || search || Object.keys(advFilters).length > 0,
   );
 
   /* ── Register Columns ───────────────────────────────────────────────────── */
@@ -368,6 +414,7 @@ export default function DirectIssuePage() {
     {
       key: 'issue_no',
       header: 'Issue Slip No',
+      sortKey: 'issueNo',
       width: '150px',
       render: (r) => (
         <button
@@ -381,6 +428,7 @@ export default function DirectIssuePage() {
     {
       key: 'status',
       header: 'Status',
+      sortKey: 'status',
       width: '110px',
       render: (r) => r.status === 'CANCELLED'
         ? <span title={r.cancel_reason || undefined}><Badge tone="danger">Cancelled</Badge></span>
@@ -389,6 +437,7 @@ export default function DirectIssuePage() {
     {
       key: 'issue_date',
       header: 'Date & Time',
+      sortKey: 'issueDate',
       width: '130px',
       render: (r) => (
         <div>
@@ -400,6 +449,7 @@ export default function DirectIssuePage() {
     {
       key: 'recipient',
       header: 'Recipient Employee',
+      sortKey: 'recipientName',
       render: (r) => (
         <div>
           <div className="cell-strong">{r.recipient_name}</div>
@@ -410,6 +460,7 @@ export default function DirectIssuePage() {
     {
       key: 'department',
       header: 'Department / Cost Centre',
+      sortKey: 'departmentName',
       render: (r) => (
         <div style={{ fontSize: 'var(--text-xs)' }}>
           <div>{r.department_name || '—'}</div>
@@ -420,6 +471,7 @@ export default function DirectIssuePage() {
     {
       key: 'item_count',
       header: 'Items',
+      sortKey: 'itemCount',
       align: 'center',
       width: '80px',
       render: (r) => <Badge tone="neutral">{r.item_count} items</Badge>,
@@ -427,6 +479,7 @@ export default function DirectIssuePage() {
     {
       key: 'total_qty',
       header: 'Total Qty',
+      sortKey: 'totalQty',
       align: 'right',
       width: '110px',
       render: (r) => <span className="num cell-strong">{qty(r.total_qty)}</span>,
@@ -454,7 +507,7 @@ export default function DirectIssuePage() {
       key: 'actions',
       header: 'Actions',
       align: 'right',
-      width: '140px',
+      width: canPermanentlyDelete(can) ? '176px' : '140px',
       render: (r) => (
         <div style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
           <Button
@@ -473,6 +526,8 @@ export default function DirectIssuePage() {
           >
             Slip
           </Button>
+          {/* p7-del: Admin only; the server allows it once the issue is cancelled (stock returned). */}
+          <PermanentDeleteButton type="direct-issue" id={r.id} docNo={r.issue_no} invalidate={[['direct-issues'], ['inventory-stock']]} size="sm" />
         </div>
       ),
     },
@@ -531,7 +586,28 @@ export default function DirectIssuePage() {
               />
             </div>
 
-            {/* Date Range */}
+            {/* Date Presets + Range */}
+            <select
+              className="select"
+              style={{ height: 32, fontSize: 'var(--text-xs)', width: 150 }}
+              aria-label="Date preset"
+              value={datePresetKeyFor(fromDate, toDate)}
+              onChange={(e) => {
+                const key = e.target.value as DatePresetKey;
+                const preset = DATE_PRESETS.find((p) => p.key === key);
+                if (preset && key !== 'CUSTOM') {
+                  const r = preset.getRange();
+                  setFromDate(r.dateFrom);
+                  setToDate(r.dateTo);
+                  setPage(1);
+                }
+              }}
+            >
+              {DATE_PRESETS.filter((p) => p.key !== 'CUSTOM').map((p) => (
+                <option key={p.key} value={p.key}>{p.label}</option>
+              ))}
+            </select>
+
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>From:</span>
               <input
@@ -539,7 +615,7 @@ export default function DirectIssuePage() {
                 className="input"
                 style={{ height: 32, fontSize: 'var(--text-xs)', width: 130 }}
                 value={fromDate}
-                onChange={(e) => setFromDate(e.target.value)}
+                onChange={(e) => { setFromDate(e.target.value); setPage(1); }}
               />
               <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>To:</span>
               <input
@@ -547,7 +623,7 @@ export default function DirectIssuePage() {
                 className="input"
                 style={{ height: 32, fontSize: 'var(--text-xs)', width: 130 }}
                 value={toDate}
-                onChange={(e) => setToDate(e.target.value)}
+                onChange={(e) => { setToDate(e.target.value); setPage(1); }}
               />
             </div>
 
@@ -560,7 +636,7 @@ export default function DirectIssuePage() {
             >
               <option value="">All Recipients</option>
               {users.map((u) => (
-                <option key={u.id} value={u.id}>{u.employeeName} ({u.employeeId})</option>
+                <option key={u.id} value={u.id}>{employeeLabel(u)}{u.isActive === false ? ' · inactive' : ''}</option>
               ))}
             </select>
 
@@ -582,7 +658,7 @@ export default function DirectIssuePage() {
               className="select"
               style={{ height: 32, fontSize: 'var(--text-xs)', width: 150 }}
               value={costCentreFilter}
-              onChange={(e) => setCostCentreFilter(e.target.value)}
+              onChange={(e) => { setCostCentreFilter(e.target.value); setPage(1); }}
             >
               <option value="">All Cost Centres</option>
               {costCentres.map((cc) => (
@@ -590,9 +666,32 @@ export default function DirectIssuePage() {
               ))}
             </select>
 
+            <select
+              className="select"
+              style={{ height: 32, fontSize: 'var(--text-xs)', width: 140 }}
+              aria-label="Sort direct issues"
+              value={sortBy}
+              onChange={(e) => { setSortBy(e.target.value); setPage(1); }}
+            >
+              <option value="issueDate">Sort: Date</option>
+              <option value="issueNo">Sort: Issue No</option>
+              <option value="recipientName">Sort: Recipient</option>
+              <option value="departmentName">Sort: Department</option>
+              <option value="totalQty">Sort: Total Qty</option>
+              <option value="itemCount">Sort: Item Count</option>
+              <option value="status">Sort: Status</option>
+            </select>
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => { setSortDir((d) => (d === 'asc' ? 'desc' : 'asc')); setPage(1); }}
+            >
+              {sortDir === 'asc' ? 'Asc' : 'Desc'}
+            </Button>
+
             {hasActiveFilters && (
               <Button size="sm" variant="ghost" onClick={clearFilters}>
-                Clear Filters
+                Clear all
               </Button>
             )}
           </div>
@@ -602,11 +701,27 @@ export default function DirectIssuePage() {
       {/* History Table */}
       <Card>
         <CardBody style={{ padding: 0 }}>
+          <AdvancedFilters
+            fields={DIRECT_ISSUE_FIELDS}
+            values={advFilters}
+            onApply={(v) => { setAdvFilters(v); setPage(1); }}
+            summary={(
+              <span className="row" style={{ gap: 'var(--sp-2)', alignItems: 'center' }}>
+                <span>Filtered: <strong>{count(meta?.total ?? 0)}</strong> issues · <strong>{qty(res?.meta?.summary?.totalQuantity ?? 0)}</strong> qty</span>
+                {(can('direct_issue.export') || can('inventory.export')) && (
+                  <Button variant="secondary" size="sm" onClick={() => void exportXlsx()}>Export Excel</Button>
+                )}
+              </span>
+            )}
+          />
           <DataTable<DirectIssueHeader>
             columns={columns}
             rows={items}
             rowKey={(r) => r.id}
             loading={isLoading}
+            sortBy={sortBy}
+            sortDir={sortDir}
+            onSortChange={(sb, sd) => { setSortBy(sb || 'issueDate'); setSortDir(sd ?? 'desc'); setPage(1); }}
             meta={meta}
             onPageChange={setPage}
           />
@@ -628,22 +743,15 @@ export default function DirectIssuePage() {
               <label style={{ fontSize: 'var(--text-xs)', fontWeight: 600, display: 'block', marginBottom: 4 }}>
                 Recipient Employee <span style={{ color: 'var(--danger-500)' }}>*</span>
               </label>
-              <select
-                className="select"
-                style={{ width: '100%', height: 34 }}
-                value={recipientUserId ?? ''}
-                onChange={(e) => {
-                  const id = e.target.value ? Number(e.target.value) : null;
+              {/* p3-invsync: the one shared Employee / Requested By picker (MasterSelect RequesterSelect). */}
+              <RequesterSelect
+                value={recipientUserId}
+                placeholder="Select recipient employee…"
+                onChange={(id, sel) => {
                   setRecipientUserId(id);
-                  const sel = users.find((u) => u.id === id);
                   if (sel?.departmentId && !departmentId) setDepartmentId(sel.departmentId);
                 }}
-              >
-                <option value="">Select recipient employee…</option>
-                {users.map((u) => (
-                  <option key={u.id} value={u.id}>{u.employeeName} ({u.employeeId})</option>
-                ))}
-              </select>
+              />
             </div>
 
             {/* Department */}
@@ -746,10 +854,11 @@ export default function DirectIssuePage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {lines.map((l, idx) => {
-                    const isInt = isIntegerUom(l.uomCode);
+                  {lines.map((l) => {
+                    const isInt = isIntegerUom(l.itemUnit);
+                    const problem = issueAttempted ? qtyCheck.problems.get(l.uid) : undefined;
                     return (
-                      <tr key={idx}>
+                      <tr key={l.uid}>
                         <td style={{ minWidth: 220 }}>
                           <div className="row" style={{ gap: 4 }}>
                             <div className="grow" style={{ minWidth: 0 }}>
@@ -757,7 +866,7 @@ export default function DirectIssuePage() {
                                 value={l.itemId}
                                 selectedCode={l.itemCode}
                                 selectedDescription={l.itemDescription}
-                                onChange={(_id, it) => handleLineItemSelect(idx, it)}
+                                onChange={(_id, it) => handleLineItemSelect(l.uid, it)}
                               />
                             </div>
                             {l.itemId != null && (
@@ -780,7 +889,7 @@ export default function DirectIssuePage() {
                                 size="xs"
                                 variant="secondary"
                                 icon={<Layers size={12} />}
-                                onClick={() => setActiveMlnLineIndex(idx)}
+                                onClick={() => setActiveMlnLineUid(l.uid)}
                                 title="Custom MLN allocation configured"
                               >
                                 Manual ({l.mlnAllocations.length})
@@ -790,7 +899,7 @@ export default function DirectIssuePage() {
                                 size="xs"
                                 variant="ghost"
                                 icon={<Layers size={12} />}
-                                onClick={() => setActiveMlnLineIndex(idx)}
+                                onClick={() => setActiveMlnLineUid(l.uid)}
                                 title="Default: Oldest lots issued first (FIFO). Click to customize."
                               >
                                 FIFO (Auto)
@@ -799,21 +908,22 @@ export default function DirectIssuePage() {
                           ) : '—'}
                         </td>
                         <td style={{ textAlign: 'right' }}>
-                          <Input
-                            numeric
-                            type="number"
+                          <QtyInput
                             integerOnly={isInt}
-                            step={isInt ? 1 : '0.01'}
-                            min={isInt ? '1' : '0.01'}
-                            max={l.availableStock > 0 ? l.availableStock : undefined}
                             className="input-sm"
                             style={{
                               width: '100%', height: 30, textAlign: 'right', fontSize: '12px',
-                              borderColor: Number(l.issueQty) > l.availableStock ? 'var(--danger-500)' : undefined,
+                              borderColor: compareQty(l.issueQty, l.availableStock) > 0 ? 'var(--danger-500)' : undefined,
                             }}
                             value={l.issueQty}
-                            onChange={(e) => handleLineQtyChange(idx, e.target.value)}
+                            invalid={Boolean(problem)}
+                            title={problem}
+                            aria-label={`Issue quantity for ${l.itemCode || 'this row'}`}
+                            onChange={(e) => handleLineQtyChange(l.uid, e.target.value)}
                           />
+                          {problem && (
+                            <div role="alert" className="field-error" style={{ fontSize: '10px', textAlign: 'left', marginTop: 2 }}>{problem}</div>
+                          )}
                         </td>
                         <td>
                           <input
@@ -823,17 +933,13 @@ export default function DirectIssuePage() {
                             value={l.remarks}
                             onChange={(e) => {
                               const val = e.target.value;
-                              setLines((prev) => {
-                                const c = [...prev];
-                                c[idx] = { ...c[idx]!, remarks: val };
-                                return c;
-                              });
+                              patchLine(l.uid, (x) => ({ ...x, remarks: val }));
                             }}
                           />
                         </td>
                         <td style={{ textAlign: 'center' }}>
                           <button
-                            onClick={() => handleRemoveLine(idx)}
+                            onClick={() => handleRemoveLine(l.uid)}
                             disabled={lines.length <= 1}
                             style={{ color: 'var(--danger-500)', opacity: lines.length <= 1 ? 0.3 : 1 }}
                           >
@@ -847,22 +953,20 @@ export default function DirectIssuePage() {
               </table>
             </div>
 
-            {activeMlnLineIndex !== null && lines[activeMlnLineIndex]?.itemId != null && (
+            {activeMlnLine?.itemId != null && (
               <MlnAllocationModal
-                open={activeMlnLineIndex !== null}
-                onClose={() => setActiveMlnLineIndex(null)}
-                itemId={lines[activeMlnLineIndex]!.itemId!}
-                itemCode={lines[activeMlnLineIndex]!.itemCode}
-                itemDescription={lines[activeMlnLineIndex]!.itemDescription}
-                uomCode={lines[activeMlnLineIndex]!.uomCode}
-                targetIssueQty={lines[activeMlnLineIndex]!.issueQty || 0}
-                initialAllocations={lines[activeMlnLineIndex]!.mlnAllocations}
+                open
+                onClose={() => setActiveMlnLineUid(null)}
+                itemId={activeMlnLine.itemId}
+                itemCode={activeMlnLine.itemCode}
+                itemDescription={activeMlnLine.itemDescription}
+                uomCode={activeMlnLine.uomCode}
+                targetIssueQty={activeMlnLine.issueQty || 0}
+                initialAllocations={activeMlnLine.mlnAllocations}
                 onConfirm={(allocs) => {
-                  setLines((prev) => {
-                    const copy = [...prev];
-                    copy[activeMlnLineIndex] = { ...copy[activeMlnLineIndex]!, mlnAllocations: allocs };
-                    return copy;
-                  });
+                  // Onto the row the dialog was opened for, and only while it still has that item.
+                  const { uid, itemId } = activeMlnLine;
+                  patchLine(uid, (l) => (l.itemId === itemId ? { ...l, mlnAllocations: allocs } : l));
                 }}
               />
             )}
@@ -1004,15 +1108,14 @@ export default function DirectIssuePage() {
           open={cancelOpen}
           onClose={() => setCancelOpen(false)}
         >
-          <Field label="Why is this issue being cancelled?" required>
-            <Textarea rows={3} value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="e.g. Issued to the wrong department" />
+          <Field label="Reason for cancellation (optional)">
+            <Textarea rows={3} value={cancelReason} onChange={(e) => setCancelReason(e.target.value)} placeholder="Optional — reason for cancelling this issue" />
           </Field>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 12 }}>
             <Button variant="ghost" onClick={() => setCancelOpen(false)}>Keep the issue</Button>
             <Button
               variant="danger"
               loading={cancelIssue.isPending}
-              disabled={cancelReason.trim().length < 5}
               onClick={() => cancelIssue.submit({ id: detailData.id, reason: cancelReason.trim() })}
             >
               Cancel issue

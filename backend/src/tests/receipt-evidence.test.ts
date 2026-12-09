@@ -238,7 +238,9 @@ beforeAll(async () => {
     row('ZG/RE/0003', 'RE-C', '2', 'Z/RE/00003'), // SEVERAL_POS: two POs, both in the ERP
     row('ZG/RE/0003', 'RE-C', '1', 'Z/RE/00004'),
     row('ZG/RE/0004', 'RE-D', '1', 'Z/RE/09999'), // PO_NOT_IN_ERP
-    row('ZG/RE/0005', 'RE-E', '3', 'Z/RE/00005'), // OVER_RECEIPT: 3 on a line of 2
+    // 3 on a line of 2: held as OVER_RECEIPT until 3-Dec-2026; the owner now allows a receipt above
+    // the PO quantity (p8), so it is linked, with a WARNING (overReceiptWarnings), and completes Z/RE/00005.
+    row('ZG/RE/0005', 'RE-E', '3', 'Z/RE/00005'),
     row('ZG/RE/0006', 'RE-F', '1', 'Z/RE/00006'), // GRN_PARTLY_HELD, held by its other line
     row('ZG/RE/0006', 'RE-H', '1', 'Z/RE/00006'), // ITEM_NOT_ON_PO
     // ZG/RE/0007 is not on the tab: NOT_ON_TAB
@@ -262,8 +264,14 @@ describe('Store receipts awaiting link — the record the link repair writes', (
 
   it('a dry run writes nothing, and gives each reason in the PO screen\'s words for the held list', async () => {
     const d = await dryRun();
-    expect(d.totals).toMatchObject({ linkable: 3, held: 12 });
+    expect(d.totals).toMatchObject({ linkable: 4, held: 11 });
     expect(await holdCount()).toBe(0);
+    // p8: the receipt above its PO line is linked, and the plan warns of it.
+    expect(d.overReceiptWarnings).toEqual([expect.objectContaining({
+      severity: 'WARNING', poNo: 'Z/RE/00005', poLineId: pos['Z/RE/00005']!.lines[0], lineNo: 1, itemCode: 'RE-E',
+      poQty: '2.0000', proposedQty: '3.0000', wouldReceive: '3.0000', receipts: 1, grnLineIds: grns['ZG/RE/0005']!.lines,
+    })]);
+    expect(d.held.some((h: { reason: string }) => h.reason === 'OVER_RECEIPT')).toBe(false);
     const { REASON_TEXT } = await import('../modules/purchase-order/receipt-evidence.js');
     expect(d.reasonText).toEqual(REASON_TEXT);
     expect(d.reasonText.SEVERAL_PO_LINES).toBe('The PO has more than one line for this item and the GRN tab does not say which.');
@@ -274,16 +282,16 @@ describe('Store receipts awaiting link — the record the link repair writes', (
     const d = await dryRun();
     const res = await apply(d.selectionHash);
     expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ linesLinked: 3, heldLines: 12, holdsRecorded: 14 });
-    expect(res.body.data.message).toMatch(/12 held store receipt line\(s\) recorded as awaiting link \(14 row\(s\), one per PO the GRN tab names\)/);
+    expect(res.body.data).toMatchObject({ linesLinked: 4, heldLines: 11, holdsRecorded: 13 });
+    expect(res.body.data.message).toMatch(/11 held store receipt line\(s\) recorded as awaiting link \(13 row\(s\), one per PO the GRN tab names\)/);
 
     const rows = await holds();
-    expect(rows).toHaveLength(14);
+    expect(rows).toHaveLength(13);
     expect(new Set(rows.map((r) => r.run_id))).toEqual(new Set([res.body.data.runId]));
     const byReason: Record<string, number> = {};
     for (const r of rows) byReason[r.reason] = (byReason[r.reason] ?? 0) + 1;
     expect(byReason).toEqual({
-      SEVERAL_POS: 4, PO_NOT_IN_ERP: 1, OVER_RECEIPT: 1, GRN_PARTLY_HELD: 1, ITEM_NOT_ON_PO: 1, NOT_ON_TAB: 1,
+      SEVERAL_POS: 4, PO_NOT_IN_ERP: 1, GRN_PARTLY_HELD: 1, ITEM_NOT_ON_PO: 1, NOT_ON_TAB: 1,
       NO_PO_NAMED: 1, SUPPLIER_MISMATCH: 1, SEVERAL_PO_LINES: 1, PO_AFTER_RECEIPT: 1, PO_NOT_RECEIVABLE: 1,
     });
     const of = (grn: string, i = 0) => rows.filter((r) => r.grn_line_id === grns[grn]!.lines[i]);
@@ -294,8 +302,11 @@ describe('Store receipts awaiting link — the record the link repair writes', (
     // A PO number the ERP lacks keeps the number, without a PO.
     expect(of('ZG/RE/0014').map((r) => [r.po_no, r.po_id])).toEqual([['Z/RE/00013', pos['Z/RE/00013']!.id], ['Z/RE/00099', null]]);
     expect(of('ZG/RE/0004')).toMatchObject([{ reason: 'PO_NOT_IN_ERP', po_no: 'Z/RE/09999', po_id: null, po_line_id: null }]);
+    // The receipt above its PO line is linked, not held (p8).
+    expect(of('ZG/RE/0005')).toEqual([]);
+    expect((await query<{ po_line_id: number }>('SELECT po_line_id::int AS po_line_id FROM grn_lines WHERE id = $1', [grns['ZG/RE/0005']!.lines[0]]))[0]!.po_line_id)
+      .toBe(pos['Z/RE/00005']!.lines[0]);
     // The PO line, where the plan settled on one.
-    expect(of('ZG/RE/0005')).toMatchObject([{ reason: 'OVER_RECEIPT', po_id: pos['Z/RE/00005']!.id, po_line_id: pos['Z/RE/00005']!.lines[0], grn_qty: '3.0000' }]);
     expect(of('ZG/RE/0006', 0)).toMatchObject([{ reason: 'GRN_PARTLY_HELD', po_id: pos['Z/RE/00006']!.id, po_line_id: pos['Z/RE/00006']!.lines[0] }]);
     expect(of('ZG/RE/0006', 1)).toMatchObject([{ reason: 'ITEM_NOT_ON_PO', po_id: pos['Z/RE/00006']!.id, po_line_id: null, item_code: 'RE-H' }]);
     expect(of('ZG/RE/0010')).toMatchObject([{ reason: 'SEVERAL_PO_LINES', po_id: pos['Z/RE/00009']!.id, po_line_id: null }]);
@@ -306,13 +317,13 @@ describe('Store receipts awaiting link — the record the link repair writes', (
     expect(of('ZG/RE/0007')).toMatchObject([{ reason: 'NOT_ON_TAB', po_no: null, po_id: null }]);
     expect(of('ZG/RE/0008')).toMatchObject([{ reason: 'NO_PO_NAMED', po_no: null, po_id: null }]);
     // The detail is the plan's own sentence.
-    expect(of('ZG/RE/0005')[0]!.detail).toMatch(/^Z\/RE\/00005 line 1 \(RE-E\) ordered 2\.0000/);
+    expect(of('ZG/RE/0006', 1)[0]!.detail).toBe('Z/RE/00006 has no line for RE-H (its 2 line(s): RE-F, RE-G).');
 
     const [runEntry] = await query<{ after_data: { holdsRecorded: number; heldLines: number }; message: string }>(
       `SELECT after_data, message FROM audit_logs WHERE entity = 'store_grn_link' AND after_data->>'kind' = 'run' ORDER BY id DESC LIMIT 1`,
     );
-    expect(runEntry!.after_data).toMatchObject({ holdsRecorded: 14, heldLines: 12 });
-    expect(runEntry!.message).toMatch(/14 row\(s\) for the 12 held receipt line\(s\) recorded as store receipts awaiting link/);
+    expect(runEntry!.after_data).toMatchObject({ holdsRecorded: 13, heldLines: 11 });
+    expect(runEntry!.message).toMatch(/13 row\(s\) for the 11 held receipt line\(s\) recorded as store receipts awaiting link/);
     firstRecord = rows;
   });
 
@@ -323,13 +334,13 @@ describe('Store receipts awaiting link — the record the link repair writes', (
 
   it('an apply that links nothing still records, says so, and leaves the same content', async () => {
     const d = await dryRun();
-    expect(d.totals).toMatchObject({ linkable: 0, held: 12 });
+    expect(d.totals).toMatchObject({ linkable: 0, held: 11 });
     const res = await apply(d.selectionHash);
     expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ linesLinked: 0, holdsRecorded: 14, auditIds: [] });
+    expect(res.body.data).toMatchObject({ linesLinked: 0, holdsRecorded: 13, auditIds: [] });
     expect(res.body.data.message).toBe(
-      'Nothing was linked: no GRN line can be linked from the tab\'s evidence. 12 held store receipt line(s) recorded as awaiting link '
-        + '(14 row(s), one per PO the GRN tab names), replacing the earlier record. Quantities, stock and the ledger were not changed.',
+      'Nothing was linked: no GRN line can be linked from the tab\'s evidence. 11 held store receipt line(s) recorded as awaiting link '
+        + '(13 row(s), one per PO the GRN tab names), replacing the earlier record. Quantities, stock and the ledger were not changed.',
     );
     const rows = await holds();
     expect(content(rows)).toEqual(content(firstRecord));
@@ -338,17 +349,18 @@ describe('Store receipts awaiting link — the record the link repair writes', (
     const [runEntry] = await query<{ message: string }>(
       `SELECT message FROM audit_logs WHERE entity = 'store_grn_link' AND after_data->>'kind' = 'run' ORDER BY id DESC LIMIT 1`,
     );
-    expect(runEntry!.message).toMatch(/Nothing was linked; 14 row\(s\) for the 12 held receipt line\(s\) recorded/);
+    expect(runEntry!.message).toMatch(/Nothing was linked; 13 row\(s\) for the 11 held receipt line\(s\) recorded/);
   });
 
   it('keeps the PO a reviewer\'s exclusion names, and a later apply puts the reason back', async () => {
-    const line = grns['ZG/RE/0005']!.lines[0]!;
+    // (ZG/RE/0005 served here until p8 linked it; ZG/RE/0009 is held on Z/RE/00007.)
+    const line = grns['ZG/RE/0009']!.lines[0]!;
     const d = await dryRun({ excludeGrnLineIds: [line] });
     expect((await apply(d.selectionHash, { excludeGrnLineIds: [line] })).status).toBe(200);
     expect((await holds()).filter((r) => r.grn_line_id === line)).toMatchObject([
-      { reason: 'EXCLUDED', po_no: 'Z/RE/00005', po_id: pos['Z/RE/00005']!.id, po_line_id: null },
+      { reason: 'EXCLUDED', po_no: 'Z/RE/00007', po_id: pos['Z/RE/00007']!.id, po_line_id: null },
     ]);
-    expect(await flagOf('Z/RE/00005')).toBe(1);
+    expect(await flagOf('Z/RE/00007')).toBe(1);
     const again = await dryRun();
     expect((await apply(again.selectionHash)).status).toBe(200);
     expect(content(await holds())).toEqual(content(firstRecord));
@@ -360,7 +372,7 @@ describe('Store receipts awaiting link — the PO list, its export and the PO sc
     const all = await list({});
     const flags = Object.fromEntries(all.data.map((r) => [r.po_no, r.store_receipts_awaiting_link]));
     expect(flags).toEqual({
-      'Z/RE/00001': 0, 'Z/RE/00002': 0, 'Z/RE/00003': 1, 'Z/RE/00004': 1, 'Z/RE/00005': 1, 'Z/RE/00006': 2,
+      'Z/RE/00001': 0, 'Z/RE/00002': 0, 'Z/RE/00003': 1, 'Z/RE/00004': 1, 'Z/RE/00005': 0, 'Z/RE/00006': 2,
       'Z/RE/00007': 1, 'Z/RE/00008': 0, 'Z/RE/00009': 1, 'Z/RE/00010': 0, 'Z/RE/00011': 1, 'Z/RE/00012': 1,
       'Z/RE/00013': 1, 'Z/RE/00014': 0,
     });
@@ -368,12 +380,12 @@ describe('Store receipts awaiting link — the PO list, its export and the PO sc
 
   it('filters the pending POs by receipt evidence, with any other filter', async () => {
     const pending = await listNos({ view: 'pending' });
-    expect(pending).toEqual(['Z/RE/00002', 'Z/RE/00003', 'Z/RE/00004', 'Z/RE/00005', 'Z/RE/00006', 'Z/RE/00007', 'Z/RE/00008',
+    expect(pending).toEqual(['Z/RE/00002', 'Z/RE/00003', 'Z/RE/00004', 'Z/RE/00006', 'Z/RE/00007', 'Z/RE/00008',
       'Z/RE/00009', 'Z/RE/00011', 'Z/RE/00013', 'Z/RE/00014']);
     const awaiting = await listNos({ view: 'pending', receiptEvidence: 'awaiting_link' });
     const sheet = await listNos({ view: 'pending', receiptEvidence: 'sheet_only' });
     const none = await listNos({ view: 'pending', receiptEvidence: 'none_recorded' });
-    expect(awaiting).toEqual(['Z/RE/00003', 'Z/RE/00004', 'Z/RE/00005', 'Z/RE/00006', 'Z/RE/00007', 'Z/RE/00009', 'Z/RE/00011', 'Z/RE/00013']);
+    expect(awaiting).toEqual(['Z/RE/00003', 'Z/RE/00004', 'Z/RE/00006', 'Z/RE/00007', 'Z/RE/00009', 'Z/RE/00011', 'Z/RE/00013']);
     expect(sheet).toEqual([]);
     expect(none).toEqual(['Z/RE/00002', 'Z/RE/00008', 'Z/RE/00014']);
     expect([...awaiting, ...sheet, ...none].sort()).toEqual(pending);
@@ -383,12 +395,13 @@ describe('Store receipts awaiting link — the PO list, its export and the PO sc
     expect(await listNos({ view: 'pending', receiptEvidence: 'awaiting_link', search: 'RE-M' })).toEqual(['Z/RE/00009']);
     expect(await listNos({ view: 'pending', receiptEvidence: 'awaiting_link', itemId: items['RE-C']! })).toEqual(['Z/RE/00003', 'Z/RE/00004']);
     expect(await listNos({ view: 'pending', receiptEvidence: 'none_recorded', itemId: items['RE-C']! })).toEqual([]);
-    expect(await listNos({ view: 'complete', receiptEvidence: 'none_recorded' })).toEqual(['Z/RE/00001', 'Z/RE/00010']);
+    // Z/RE/00005 received 3 of 2 (allowed since p8): complete.
+    expect(await listNos({ view: 'complete', receiptEvidence: 'none_recorded' })).toEqual(['Z/RE/00001', 'Z/RE/00005', 'Z/RE/00010']);
     // The cancelled PO is flagged in the full list but is not pending.
     expect(await listNos({ receiptEvidence: 'awaiting_link', status: 'CANCELLED' })).toEqual(['Z/RE/00012']);
     // The list's totals follow the filter.
     const t = (await list({ view: 'pending', receiptEvidence: 'awaiting_link' })).meta.totals;
-    expect([Number(t.poCount), cents(t.pending)]).toEqual([8, 570000]);
+    expect([Number(t.poCount), cents(t.pending)]).toEqual([7, 550000]);
     const bad = await request(app).get(api('/purchase-orders')).query({ receiptEvidence: 'maybe' }).set(auth(adminToken));
     expect(bad.status).toBe(422);
   });
@@ -433,11 +446,9 @@ describe('Store receipts awaiting link — the PO list, its export and the PO sc
     // reason and detail (ZG/PM/0008 on the 2026-10-17 copy), so nothing else keys it.
     const ids = res.body.data.storeReceiptsAwaitingLink.map((r: { holdId: number }) => r.holdId);
     expect(new Set(ids).size).toBe(ids.length);
+    // p8: the receipt above its PO line was linked (with a warning), so nothing awaits a link there.
     const over = await request(app).get(api(`/purchase-orders/${pos['Z/RE/00005']!.id}`)).set(auth(adminToken));
-    expect(over.body.data.storeReceiptsAwaitingLink).toMatchObject([{
-      reason: 'OVER_RECEIPT', poLineNo: 1,
-      reasonText: 'The store received more than this PO line ordered, counting every receipt the GRN tab assigns to it.',
-    }]);
+    expect(over.body.data.storeReceiptsAwaitingLink).toEqual([]);
     const plain = await request(app).get(api(`/purchase-orders/${pos['Z/RE/00008']!.id}`)).set(auth(adminToken));
     expect(plain.body.data.storeReceiptsAwaitingLink).toEqual([]);
   });
@@ -448,17 +459,17 @@ describe('Store receipts awaiting link — the summary', () => {
     const s = await summary();
     expect(s.asOf).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(s.runId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(s.pending.pos).toBe(11);
-    expect(s.awaitingLink).toMatchObject({ pos: 8, receiptLines: 8 });
+    expect(s.pending.pos).toBe(10);
+    expect(s.awaitingLink).toMatchObject({ pos: 7, receiptLines: 7 });
     // No sync of the business sheet has run, so nothing is on the store sheet only.
     expect(s.sheetOnly).toEqual({ pos: 0, value: '0', receiptLines: 0, asOf: null, jobId: null, laterRuns: 0 });
     expect(s.noneRecorded.pos).toBe(3);
-    expect([cents(s.pending.value), cents(s.awaitingLink.value), cents(s.noneRecorded.value)]).toEqual([730000, 570000, 160000]);
+    expect([cents(s.pending.value), cents(s.awaitingLink.value), cents(s.noneRecorded.value)]).toEqual([710000, 550000, 160000]);
     expect(s.awaitingLink.pos + s.sheetOnly.pos + s.noneRecorded.pos).toBe(s.pending.pos);
     expect(cents(s.awaitingLink.value) + cents(s.sheetOnly.value) + cents(s.noneRecorded.value)).toBe(cents(s.pending.value));
     expect(s.awaitingLink.byReason).toEqual({
       EXCLUDED: 0, NOT_ON_TAB: 0, NO_PO_NAMED: 0, SEVERAL_POS: 2, PO_NOT_IN_ERP: 0, PO_NOT_RECEIVABLE: 0, ITEM_NOT_ON_PO: 1,
-      SEVERAL_PO_LINES: 1, SUPPLIER_MISMATCH: 1, PO_AFTER_RECEIPT: 1, OVER_RECEIPT: 1, GRN_PARTLY_HELD: 1, UNDONE: 0,
+      SEVERAL_PO_LINES: 1, SUPPLIER_MISMATCH: 1, PO_AFTER_RECEIPT: 1, OVER_RECEIPT: 0, GRN_PARTLY_HELD: 1, UNDONE: 0,
     });
     expect(s.notInErp).toEqual({ receiptLines: 2, poNos: 2 });
 
@@ -511,7 +522,7 @@ describe('Store receipts awaiting link — undo, a later apply, and receipts tha
     const doc = await request(app).get(api(`/purchase-orders/${pos['Z/RE/00010']!.id}`)).set(auth(adminToken));
     expect(doc.body.data.storeReceiptsAwaitingLink).toMatchObject([{ grnNo: 'ZG/RE/0011', reason: 'UNDONE', reasonText: 'A Super Admin took this link back.', poLineNo: 1 }]);
     const s = await summary();
-    expect([s.pending.pos, s.awaitingLink.pos, s.noneRecorded.pos, s.awaitingLink.byReason.UNDONE]).toEqual([12, 9, 3, 1]);
+    expect([s.pending.pos, s.awaitingLink.pos, s.noneRecorded.pos, s.awaitingLink.byReason.UNDONE]).toEqual([11, 8, 3, 1]);
     expect(cents(s.awaitingLink.value) + cents(s.noneRecorded.value)).toBe(cents(s.pending.value));
   });
 
@@ -531,7 +542,7 @@ describe('Store receipts awaiting link — undo, a later apply, and receipts tha
     expect(kept.totals.linkable).toBe(0);
     expect(kept.previouslyUndone).toMatchObject([{ grnLineId: line, wouldLink: false, poNo: 'Z/RE/00010' }]);
     expect(kept.message).not.toMatch(/taken back/);
-    expect(await holdCount()).toBe(15);
+    expect(await holdCount()).toBe(14);
   });
 
   it('keeps every line taken back out of a run that asks to (keepOutUndone), as the panel does by default', async () => {
@@ -555,7 +566,7 @@ describe('Store receipts awaiting link — undo, a later apply, and receipts tha
     expect((await apply(d.selectionHash)).status).toBe(200);
     const rows = await holds();
     expect(rows.some((r) => r.reason === 'UNDONE')).toBe(false);
-    expect(rows).toHaveLength(14);
+    expect(rows).toHaveLength(13);
     // Linked again by choice: the latest entry for the line is a link, not an undo.
     expect((await dryRun()).previouslyUndone).toEqual([]);
   });
@@ -635,7 +646,8 @@ describe('Receipts on the store sheet only — GRN tab lines the sync keeps open
     const sheet = await listNos({ view: 'pending', receiptEvidence: 'sheet_only' });
     const none = await listNos({ view: 'pending', receiptEvidence: 'none_recorded' });
     // Z/RE/00003 has a receipt awaiting link and one on the sheet only: it is counted once, as awaiting link.
-    expect(awaiting).toEqual(['Z/RE/00003', 'Z/RE/00004', 'Z/RE/00005', 'Z/RE/00006', 'Z/RE/00009', 'Z/RE/00011', 'Z/RE/00013']);
+    // (Z/RE/00005 is complete since p8 linked its receipt of 3 on a line of 2.)
+    expect(awaiting).toEqual(['Z/RE/00003', 'Z/RE/00004', 'Z/RE/00006', 'Z/RE/00009', 'Z/RE/00011', 'Z/RE/00013']);
     expect(sheet).toEqual(['Z/RE/00002', 'Z/RE/00008']);
     expect(none).toEqual(['Z/RE/00007', 'Z/RE/00014']);
     expect([...awaiting, ...sheet, ...none].sort()).toEqual(pending);
@@ -650,21 +662,21 @@ describe('Receipts on the store sheet only — GRN tab lines the sync keeps open
 
   it('adds the three classes up to the pending list exactly, as of the latest finished run', async () => {
     const s = await summary();
-    expect(s.pending.pos).toBe(11);
-    expect(s.awaitingLink).toMatchObject({ pos: 7, receiptLines: 7 });
+    expect(s.pending.pos).toBe(10);
+    expect(s.awaitingLink).toMatchObject({ pos: 6, receiptLines: 6 });
     const [run] = await query<{ finished_at: Date }>('SELECT finished_at FROM google_sync_jobs WHERE id = $1', [jobs[1]]);
     expect(s.sheetOnly).toEqual({
       pos: 2, value: '1100.00', receiptLines: 3, asOf: new Date(run!.finished_at).toISOString(), jobId: jobs[1], laterRuns: 0,
     });
     expect(s.noneRecorded.pos).toBe(2);
     expect([cents(s.pending.value), cents(s.awaitingLink.value), cents(s.sheetOnly.value), cents(s.noneRecorded.value)])
-      .toEqual([730000, 520000, 110000, 100000]);
+      .toEqual([710000, 500000, 110000, 100000]);
     expect(s.awaitingLink.pos + s.sheetOnly.pos + s.noneRecorded.pos).toBe(s.pending.pos);
     expect(cents(s.awaitingLink.value) + cents(s.sheetOnly.value) + cents(s.noneRecorded.value)).toBe(cents(s.pending.value));
     expect(s.pending.pos).toBe(Number(await kpi('po_pending_count')));
     expect(cents(s.pending.value)).toBe(cents(await kpi('po_pending_value')));
     const s1 = await summary({ supplierId: sup.S1! });
-    expect([s1.awaitingLink.pos, s1.sheetOnly.pos, s1.noneRecorded.pos]).toEqual([6, 2, 0]);
+    expect([s1.awaitingLink.pos, s1.sheetOnly.pos, s1.noneRecorded.pos]).toEqual([5, 2, 0]);
     expect(cents(s1.awaitingLink.value) + cents(s1.sheetOnly.value) + cents(s1.noneRecorded.value)).toBe(cents(s1.pending.value));
   });
 

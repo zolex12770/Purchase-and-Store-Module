@@ -20,10 +20,12 @@ import { actorFrom, auditIn } from '../../core/audit.js';
 import { idempotent } from '../../core/idempotency.js';
 import { nextDocumentNumber, dateStamp, timeStamp } from '../../domain/numbering.js';
 import { toQty } from '../../domain/money.js';
+import { lineQtySchema, splitQtySchema } from '../../domain/quantity-input.js';
 import { issueDirectStoreLine, reverseDirectStoreLine, ensureMlnIssueColumns } from '../../domain/stock.js';
 import { loadCompanySettings } from '../../domain/company.js';
 import { sendPrintDocument } from '../../core/html.js';
 import { renderDirectIssueSlipHtml } from './direct-issue-document.js';
+import { tableXlsx, XLSX_TABLE_CAP } from '../../core/xlsx-table.js';
 
 const router = Router();
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -33,25 +35,41 @@ const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const listSchema = listQuerySchema.extend({
   fromDate: dateStr.optional(),
   toDate: dateStr.optional(),
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
   recipientId: csvIdArray,
   departmentId: csvIdArray,
   costCentreId: csvIdArray,
   itemId: csvIdArray,
+  // p3-invsync: advanced filters
+  status: z.enum(['ISSUED', 'CANCELLED']).optional(),
+  itemCode: z.string().trim().max(80).optional(),
+  issueNo: z.string().trim().max(80).optional(),
+  location: z.string().trim().max(120).optional(),
+  recipientName: z.string().trim().max(120).optional(),
+  sortBy: z.enum(['issueDate', 'issueNo', 'status', 'recipientName', 'departmentName', 'totalQty', 'itemCount']).optional(),
+  sortDir: z.enum(['asc', 'desc']).default('desc'),
 });
 
-router.get(
-  '/',
-  requirePermission('direct_issue.view'),
-  validateQuery(listSchema),
-  asyncHandler(async (_req, res) => {
-    const q = parsedQuery<z.infer<typeof listSchema>>(res);
+/** The register's WHERE clause, shared by the list and its Excel export (p3-invsync). */
+function directIssueFilter(q: z.infer<typeof listSchema>): SqlBuilder {
     const b = new SqlBuilder();
-
-    if (q.fromDate) {
-      b.add('h.issue_date >= ?', q.fromDate);
+    b.add('h.status = ?', q.status);
+    if (q.issueNo) b.add('upper(h.issue_no) LIKE ?', `${q.issueNo.toUpperCase()}%`);
+    if (q.location) b.add('h.destination_location ILIKE ?', `%${q.location}%`);
+    if (q.recipientName) b.add('h.recipient_name ILIKE ?', `%${q.recipientName}%`);
+    if (q.itemCode) {
+      const p = b.push(`${q.itemCode.toUpperCase()}%`);
+      b.addRaw(`EXISTS (SELECT 1 FROM direct_issue_lines l WHERE l.direct_issue_id = h.id AND upper(l.item_code) LIKE ${p})`);
     }
-    if (q.toDate) {
-      b.add('h.issue_date <= ?', q.toDate);
+
+    const dFrom = q.dateFrom || q.fromDate;
+    const dTo = q.dateTo || q.toDate;
+    if (dFrom) {
+      b.add('h.issue_date >= ?', dFrom);
+    }
+    if (dTo) {
+      b.add('h.issue_date <= ?', dTo);
     }
     b.addIn('h.recipient_user_id', q.recipientId);
     b.addIn('h.department_id', q.departmentId);
@@ -65,9 +83,19 @@ router.get(
     if (q.search) {
       const p = b.push(`%${q.search.toLowerCase()}%`);
       b.addRaw(
-        `(lower(h.issue_no) LIKE ${p} OR lower(h.recipient_name) LIKE ${p} OR lower(h.purpose) LIKE ${p} OR lower(h.remarks) LIKE ${p})`,
+        `(lower(h.issue_no) LIKE ${p} OR lower(h.recipient_name) LIKE ${p} OR lower(COALESCE(h.department_name, '')) LIKE ${p} OR lower(COALESCE(h.cost_centre_name, '')) LIKE ${p} OR lower(COALESCE(h.destination_location, '')) LIKE ${p} OR lower(h.purpose) LIKE ${p} OR lower(h.remarks) LIKE ${p} OR EXISTS (SELECT 1 FROM direct_issue_lines l WHERE l.direct_issue_id = h.id AND (lower(l.item_code) LIKE ${p} OR lower(l.item_description) LIKE ${p})))`,
       );
     }
+    return b;
+}
+
+router.get(
+  '/',
+  requirePermission('direct_issue.view'),
+  validateQuery(listSchema),
+  asyncHandler(async (_req, res) => {
+    const q = parsedQuery<z.infer<typeof listSchema>>(res);
+    const b = directIssueFilter(q);
 
     const countSql = `
       SELECT COUNT(*)::int AS total,
@@ -81,13 +109,23 @@ router.get(
 
     const limit = b.push(q.pageSize);
     const offset = b.push(offsetOf(q));
+    const DI_SORT: Record<NonNullable<typeof q.sortBy>, string> = {
+      issueDate: 'h.issue_date',
+      issueNo: 'h.issue_no',
+      status: 'h.status',
+      recipientName: 'h.recipient_name',
+      departmentName: "COALESCE(h.department_name, '')",
+      totalQty: 'h.total_qty',
+      itemCount: 'h.item_count',
+    };
+    const diOrder = `${DI_SORT[q.sortBy ?? 'issueDate']} ${q.sortDir === 'asc' ? 'ASC' : 'DESC'}`;
 
     const selectSql = `
       SELECT h.*, u.employee_name AS created_by_name
         FROM direct_issue_headers h
         LEFT JOIN users u ON u.id = h.created_by
        ${b.where()}
-       ORDER BY h.issue_date DESC, h.id DESC
+       ORDER BY ${diOrder}, h.id DESC
        LIMIT ${limit} OFFSET ${offset}
     `;
     const rows = await query<Record<string, unknown>>(selectSql, b.params);
@@ -99,6 +137,60 @@ router.get(
         totalItemsCount: Number(summary?.sum_items ?? 0),
       },
     });
+  }),
+);
+
+/* ── GET /inventory/direct-issues/export — the register's lines, as Excel (p3-invsync) ───── */
+
+router.get(
+  '/export',
+  requireAnyPermission('direct_issue.export', 'inventory.export'),
+  validateQuery(listSchema),
+  asyncHandler(async (req, res) => {
+    const q = parsedQuery<z.infer<typeof listSchema>>(res);
+    const b = directIssueFilter(q);
+    const counted = await queryOne<{ n: number; qty: string }>(
+      `SELECT COUNT(*)::int AS n, COALESCE(SUM(l.issue_qty), 0) AS qty
+         FROM direct_issue_lines l JOIN direct_issue_headers h ON h.id = l.direct_issue_id ${b.where()}`, b.params,
+    );
+    const lim = b.push(XLSX_TABLE_CAP);
+    const rows = await query<Record<string, unknown>>(
+      `SELECT h.issue_no, h.issue_date, h.status, h.recipient_name, h.recipient_employee_code, h.department_name,
+              h.cost_centre_name, h.destination_location, h.purpose, l.line_no, l.item_code, l.item_description,
+              l.issue_qty, l.uom_code, l.remarks
+         FROM direct_issue_lines l JOIN direct_issue_headers h ON h.id = l.direct_issue_id
+        ${b.where()}
+        ORDER BY h.issue_date DESC, h.id DESC, l.line_no
+        LIMIT ${lim}`,
+      b.params,
+    );
+    const filters = Object.entries({ ...q, page: undefined, pageSize: undefined, sortDir: undefined })
+      .filter(([, v]) => v !== undefined && v !== '' && v !== null && !(Array.isArray(v) && v.length === 0))
+      .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : String(v)}`);
+    const buf = await tableXlsx({
+      title: 'Direct Issue Register', filters, generatedBy: req.user?.employeeName ?? '', total: counted?.n ?? rows.length, rows,
+      columns: [
+        { key: 'issue_no', label: 'Issue No', width: 16 },
+        { key: 'issue_date', label: 'Date', type: 'date', width: 12 },
+        { key: 'status', label: 'Status', width: 11 },
+        { key: 'recipient_name', label: 'Recipient', width: 22 },
+        { key: 'recipient_employee_code', label: 'Employee Code', width: 14 },
+        { key: 'department_name', label: 'Department', width: 18 },
+        { key: 'cost_centre_name', label: 'Cost Centre', width: 18 },
+        { key: 'destination_location', label: 'Destination', width: 18 },
+        { key: 'purpose', label: 'Purpose', width: 22 },
+        { key: 'line_no', label: 'Line', width: 6 },
+        { key: 'item_code', label: 'Item Code', width: 16 },
+        { key: 'item_description', label: 'Item Description', width: 34 },
+        { key: 'issue_qty', label: 'Issue Qty', type: 'qty', width: 12 },
+        { key: 'uom_code', label: 'UOM', width: 8 },
+        { key: 'remarks', label: 'Remarks', width: 22 },
+      ],
+      totals: { issue_qty: Number(counted?.qty ?? 0) },
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="direct_issues_${new Date().toISOString().slice(0, 10)}.xlsx"`);
+    res.status(200).send(buf);
   }),
 );
 
@@ -135,11 +227,12 @@ router.get(
 
 const createLineSchema = z.object({
   itemId: z.coerce.number().int().positive(),
-  issueQty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Issue quantity must be greater than zero.'),
+  issueQty: lineQtySchema('Issue quantity'),
   remarks: z.string().trim().max(500).default(''),
   mlnAllocations: z.array(z.object({
     mlnNo: z.string().trim().min(1),
-    qty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Allocation quantity must be greater than zero.'),
+    // Split from the issue quantity by the MLN dialog: rounded to 4 decimals (domain/quantity-input.ts).
+    qty: splitQtySchema('Allocation quantity'),
   })).superRefine((list, ctx) => {
     // Each MLN once: every entry is checked against the MLN's balance before this issue,
     // so one MLN listed twice could give more than it holds (domain/stock.ts checks too).
@@ -252,7 +345,7 @@ router.post(
           tx,
           { item_id: item.id, uom_id: item.uom_id },
           qtyStr,
-          { directIssueId: header.id, issueNo, issueDate, userId, mlnAllocations: l.mlnAllocations },
+          { directIssueId: header.id, issueNo, issueDate, userId, mlnAllocations: l.mlnAllocations, lineNo: idx + 1 },
         );
 
         // Insert line record
@@ -323,7 +416,7 @@ router.post(
   requirePermission('direct_issue.create'),
   idempotent(),
   validateBody(z.object({
-    reason: z.string().trim().min(5, 'Give the reason for cancelling (at least 5 characters).').max(500),
+    reason: z.string().trim().max(500).optional().default(''),
   })),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
@@ -340,9 +433,10 @@ router.post(
         issue_qty: string;
         item_code: string;
         mln_allocations: any;
+        line_no: number;
       }>(
         tx,
-        'SELECT item_id, uom_id, issue_qty, item_code, mln_allocations FROM direct_issue_lines WHERE direct_issue_id = $1 ORDER BY line_no',
+        'SELECT item_id, uom_id, issue_qty, item_code, mln_allocations, line_no FROM direct_issue_lines WHERE direct_issue_id = $1 ORDER BY line_no',
         [id],
       );
       const today = dateStamp(new Date());
@@ -358,6 +452,8 @@ router.post(
             date: today,
             userId: req.user!.id,
             mlnAllocations: Array.isArray(allocs) ? allocs : undefined,
+            lineNo: Number(l.line_no),
+            reason,
           });
       }
       await tx.query(

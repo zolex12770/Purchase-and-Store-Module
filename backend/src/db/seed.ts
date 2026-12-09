@@ -231,6 +231,15 @@ const DEFAULT_SETTINGS: { key: string; value: unknown; description: string }[] =
     key: 'google_sync.grn_mode', value: 'INGEST',
     description: 'Store GRN tab: INGEST imports a store GRN the ERP lacks as a posted GRN (with every check); RECONCILE only compares the tab with the ERP and reports differences.',
   },
+  // p2-sec: the Item Master prune safety valve (google-sync/engine.ts reconcileItemsMaster).
+  {
+    key: 'google_sync.item_prune_max_pct', value: 5,
+    description: 'A Google sync run that would switch off or remove more than this percent of the active items is held back for a sync administrator to approve.',
+  },
+  {
+    key: 'google_sync.item_prune_max_count', value: 50,
+    description: 'A Google sync run that would switch off or remove more than this many items is held back for a sync administrator to approve.',
+  },
   {
     key: 'inventory_sync.enabled', value: true,
     description: 'Read the five inventory spreadsheets automatically while Live Sync is ON.',
@@ -258,8 +267,15 @@ const DEFAULT_SETTINGS: { key: string; value: unknown; description: string }[] =
   { key: 'backup.auto_interval_hours', value: 12, description: 'Hours between automatic backups.' },
   { key: 'backup.retention_days', value: 30, description: 'An automatic backup may be pruned only once it is older than this many days (manual backups are never pruned).' },
   { key: 'backup.retention_count', value: 50, description: 'The newest this many automatic backups are always kept.' },
-  { key: 'po.allow_over_order', value: false, description: 'Permit PO quantity above the eligible indent quantity.' },
-  { key: 'grn.allow_over_receipt', value: false, description: 'Permit GRN quantity above the outstanding PO quantity.' },
+  // Owner rule 3-Dec-2026 (migration 121): excess accepted after a warning and a confirmed reason; OFF refuses it.
+  {
+    key: 'po.allow_over_order', value: true,
+    description: 'Allow a PO quantity above the indent’s pending (HOD-approved) quantity. ON: accepted after a warning, when the user confirms the excess with a reason (audited). OFF: refused.',
+  },
+  {
+    key: 'grn.allow_over_receipt', value: true,
+    description: 'Allow a GRN quantity above the PO’s outstanding quantity. ON: accepted after a warning, when the user confirms the excess with a reason (audited). OFF: refused.',
+  },
   {
     key: 'form_fields.indent.remarks_visible', value: false,
     description: 'Show the optional Remarks field on the Purchase Indent form. Off by default — Remarks is not part of the core Indent field contract.',
@@ -314,8 +330,19 @@ const SHEET_MAPPINGS = [
       { field: 'reorder_qty', headers: ['Reorder Qty'], numeric: true },
       { field: 'is_active', headers: ['Is Active'] },
       { field: 'standard_rate', headers: ['Rate'], numeric: true },
-      { field: 'gst_rate', headers: ['GST Rate'], numeric: true },
+      // p3-items: the live tab heads its GST column "GST% By HSN Code" (89 rows filled on
+      // 2026-11-29, none of them imported until now). A percentage cell reads 0.18 for 18 %
+      // (engine syncItemRow, domain/item-master-sheet.ts parseGstPercent).
+      { field: 'gst_rate', headers: ['GST Rate', 'GST% By HSN Code', 'GST %', 'GST%'], numeric: true },
       { field: 'qc_required', headers: ['QC Required', 'QC required', 'QC Required?'] },
+      // p3-items: the store's rack for the item (1,702 rows filled on 2026-11-29), never stored before.
+      { field: 'rack_id', headers: ['Rack ID', 'Rack Id', 'Rack No', 'Rack'] },
+      // p3-items: column T "Lead Time" (added by the owner; blank on all 3,213 rows on
+      // 2026-11-30). Whole days -> items.lead_time_days (migration 068); a blank or invalid
+      // cell keeps the item's value (engine syncItemRow, parseLeadTimeDays).
+      { field: 'lead_time_days', headers: ['Lead Time', 'Lead Time (Days)', 'Lead Time Days', 'Lead Time (in days)'] },
+      // Item Master Column V: YES enables URS form for this item across all departments.
+      { field: 'urs_require', headers: ['URS Require', 'URS Required', 'URS'] },
     ],
   },
   {
@@ -400,8 +427,15 @@ const SHEET_MAPPINGS = [
       { field: 'required_by', headers: ['Required By'] },
       { field: 'remarks', headers: ['Remarks'] },
       { field: 'priority', headers: ['Priority'] },
+      // Owner rules 2026-11-30 (p3/flow): Requested By is kept as written (linked to a user only on
+      // an exact match); Indent Approval / Approved Date / Status are read only to VERIFY an HOD
+      // approval (domain/indent-line-approval.ts verifySheetApproval) - never to approve by default.
+      { field: 'requested_by', headers: ['Requested By'] },
+      { field: 'indent_approval', headers: ['Indent Approval'] },
+      { field: 'approved_date', headers: ['Approved Date'] },
+      { field: 'status', headers: ['Status'] },
     ],
-    notes: 'Live Qty / Pending GRN Qty in the sheet are DERIVED here and never imported (ADR-005). Required By / Remarks / Priority are captured for reconciliation display only — this sheet stays read-only, per Set B.',
+    notes: 'Live Qty / Pending GRN Qty in the sheet are DERIVED here and never imported (ADR-005). Required By / Remarks / Priority are captured for reconciliation display only — this sheet stays read-only, per Set B. A sheet row is never an HOD approval by itself: lines wait for their HOD unless the Indent Approval cell names an authorised HOD (067).',
   },
   {
     sheet: 'Purchase Order', entity: 'purchase_orders', order: 50, keys: ['po_no', 'item_code'],
@@ -416,8 +450,13 @@ const SHEET_MAPPINGS = [
       { field: 'po_qty', headers: ['Po qty', 'PO Qty', 'Quantity'], numeric: true, required: true },
       { field: 'item_code', headers: ['Item code', 'Item Code'], required: true },
       { field: 'item_description', headers: ['Item Description'] },
+      { field: 'uom', headers: ['UOM', 'Unit'], lookup: 'UOM' },
       { field: 'rate', headers: ['Rate/pc', 'Rate'], numeric: true },
       { field: 'discount_pct', headers: ['Discount %'], numeric: true },
+      { field: 'final_rate', headers: ['Final Rate/pc', 'Final Rate', 'Net Rate'], numeric: true },
+      { field: 'cgst', headers: ['CGST'] },
+      { field: 'sgst', headers: ['SGST'] },
+      { field: 'gst', headers: ['GST', 'GST %'] },
       { field: 'item_specification', headers: ['Item Specification'] },
       { field: 'supplier_code', headers: ['Supplier Code'] },
       { field: 'supplier_name', headers: ['Supplier', 'Supplier Name'] },
@@ -494,6 +533,17 @@ const SHEET_MAPPINGS = [
       { field: 'department', headers: ['Department'], lookup: 'DEPARTMENT', required: true },
     ],
     notes: 'Machine No is both the code and display name. Department must already exist in Supporting Masters — this sheet does not create departments.',
+  },
+  {
+    // Terms & Conditions master (owner directive 2026-12-03): Code | Description | (3 blank
+    // columns) | Terms Type in column F. Every row is loaded exactly (modules/terms/sheet-sync.ts).
+    sheet: 'Terms', entity: 'terms_conditions', order: 18, keys: ['code'],
+    columns: [
+      { field: 'code', headers: ['Code', 'Terms Code', 'Term Code'], required: true },
+      { field: 'description', headers: ['Description', 'Terms Description', 'Term Description'], required: true },
+      { field: 'terms_type', headers: ['Terms Type', 'Term Type', 'Type'], required: true },
+    ],
+    notes: 'Upserted by Code: a new code is created, a known one takes the tab\'s description and Terms Type (a new type name becomes a new type). A term the tab no longer lists is deactivated, never deleted (purchase orders keep their own copy); terms created in the ERP are left alone.',
   },
 ];
 

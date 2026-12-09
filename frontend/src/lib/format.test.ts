@@ -1,5 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { ageLabel, daysFromToday, formatDate, formatDateWithFuture, relativeTime, statusLabel, statusTone } from './format';
+import {
+  ageLabel, daysFromToday, formatDate, formatDateWithFuture, relativeTime, statusLabel, statusTone,
+  startOfWeek, datePresetKeyFor, DATE_PRESETS,
+} from './format';
 
 // 17 Oct 2026, 10:00 local time.
 const NOW = new Date(2026, 9, 17, 10, 0, 0);
@@ -100,5 +103,34 @@ describe('status helpers', () => {
     expect(statusLabel('PARTIALLY_RECEIVED')).toBe('Partly Received');
     expect(statusTone('SHORT_CLOSED')).toBe('closed');
     expect(statusLabel('SOMETHING_NEW')).toBe('Something new');
+  });
+});
+
+describe('date presets (owner, 2-Dec: Today, Yesterday, This Week, This Month, Custom)', () => {
+  // NOW is Saturday 17 Oct 2026.
+  it('starts the week on Monday, whatever day today is', () => {
+    expect(startOfWeek()).toBe('2026-10-12');
+    vi.setSystemTime(new Date(2026, 9, 18, 9, 0, 0)); // Sunday: still the week that began on the 12th
+    expect(startOfWeek()).toBe('2026-10-12');
+    vi.setSystemTime(new Date(2026, 9, 19, 9, 0, 0)); // Monday: a new week
+    expect(startOfWeek()).toBe('2026-10-19');
+  });
+
+  it("offers the owner's presets first, each with its range", () => {
+    const keys = DATE_PRESETS.map((p) => p.key);
+    expect(keys.slice(1, 5)).toEqual(['TODAY', 'YESTERDAY', 'THIS_WEEK', 'THIS_MONTH']);
+    expect(keys[keys.length - 1]).toBe('CUSTOM');
+    const range = (k: string) => DATE_PRESETS.find((p) => p.key === k)!.getRange();
+    expect(range('TODAY')).toEqual({ dateFrom: '2026-10-17', dateTo: '2026-10-17' });
+    expect(range('YESTERDAY')).toEqual({ dateFrom: '2026-10-16', dateTo: '2026-10-16' });
+    expect(range('THIS_WEEK')).toEqual({ dateFrom: '2026-10-12', dateTo: '2026-10-17' });
+    expect(range('THIS_MONTH')).toEqual({ dateFrom: '2026-10-01', dateTo: '2026-10-17' });
+  });
+
+  it('names the preset applied dates already are, else Custom, and All when there are none', () => {
+    expect(datePresetKeyFor('2026-10-12', '2026-10-17')).toBe('THIS_WEEK');
+    expect(datePresetKeyFor('2026-10-16', '2026-10-16')).toBe('YESTERDAY');
+    expect(datePresetKeyFor('2026-10-02', '2026-10-09')).toBe('CUSTOM');
+    expect(datePresetKeyFor('', '')).toBe('ALL');
   });
 });

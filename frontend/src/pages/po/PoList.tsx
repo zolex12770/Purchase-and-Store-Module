@@ -9,25 +9,32 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Plus, Download, Printer, AlertTriangle, GitMerge, ExternalLink } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
-import { useDownload } from '../../lib/useDownload';
+import { useDownload, listExportPath } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
-import { useFilters } from '../../lib/useFilters';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
+import { canPermanentlyDelete } from '../../lib/permanentDelete';
+import { useFilters, filterIdentity } from '../../lib/useFilters';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge, Badge, Card, CardBody, Segmented } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
+import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { PoSubRow } from '../../components/DocumentSubRows';
 import { StatTile, LineScopeNote } from '../../components/KpiCard';
 import { ReceiptEvidenceBadges, ReceiptEvidenceTiles } from '../../components/ReceiptEvidence';
 import { money, qty, formatDate, count, text, ageLabel } from '../../lib/format';
+import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
 import { isReceiptEvidence, type ReceiptEvidenceSummary } from '../../lib/receiptEvidence';
 import { statusMeta } from '../../lib/status';
 import { sourceModeLabel } from '../../lib/poFromIndent';
+import { useFinancialYears, fyLabel } from '../../lib/financialYear';
 
 interface PoRow {
   id: number;
   po_no: string;
+  /** p8: the PO's financial year ('2026-27'): numbers restart every 1 April. */
+  financial_year?: string | null;
   po_date: string;
   status: string;
   source_mode: string;
@@ -54,6 +61,7 @@ interface PoRow {
   store_receipts_awaiting_link: number;
   /** Receipt lines on the store's GRN sheet that no ERP GRN holds, naming this PO. */
   store_sheet_receipts: number;
+  uom_totals?: UomTotalRow[];
 }
 
 // The tabs name each status in the same words as its badge (lib/status.ts): "Partly
@@ -75,8 +83,22 @@ export default function PoList() {
   const navigate = useNavigate();
   const location = useLocation();
   const { can } = useAuth();
+  // p7-del: Admin / Super Admin see the permanent delete (lib/permanentDelete.ts).
+  const isAdmin = canPermanentlyDelete(can);
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
+  const financialYears = useFinancialYears('po');
   const [quickViewId, setQuickViewId] = useState<number | null>(null);
+  const [softCopy, setSoftCopy] = useState<{ id: number; docNo: string } | null>(null);
+  // p3-flow: how many PO lines draw on indent lines with no HOD approval (kept, flagged).
+  // Only the count (one row); a server without the endpoint simply shows nothing.
+  const indentExceptions = useQuery({
+    queryKey: ['po-indent-exceptions', 'count'],
+    queryFn: () => api.getWithMeta<unknown[], PageMeta>('/purchase-orders/exceptions/unapproved-indent?page=1&pageSize=1'),
+    enabled: can('po.view'),
+    retry: false,
+    staleTime: 60_000,
+  });
+  const exceptionCount = indentExceptions.data?.meta.total ?? 0;
 
   const view = location.pathname.endsWith('/pending')
     ? 'pending'
@@ -94,14 +116,18 @@ export default function PoList() {
   const listFilters = {
     search: filters.search,
     status: filters.status, dateFrom: filters.dateFrom, dateTo: filters.dateTo,
-    supplierId: filters.supplierId, poTypeId: filters.poTypeId, itemId: filters.itemId,
-    userId: filters.userId, departmentId: filters.departmentId, costCentreId: filters.costCentreId,
+    supplierId: filters.supplierId, poTypeId: filters.poTypeId, itemId: filters.itemId, uomId: filters.uomId,
+    userId: filters.userId, requesterUserId: filters.requesterUserId, departmentId: filters.departmentId, costCentreId: filters.costCentreId,
     mainGroupId: filters.mainGroupId, subMainGroupId: filters.subMainGroupId, itemTypeId: filters.itemTypeId,
     hodId: filters.hodId, view, overdue: filters.overdue,
     // Direct PO or From Indent: the list, its tiles and its export count the same orders.
     sourceMode: filters.sourceMode === 'DIRECT' || filters.sourceMode === 'INDENT' ? filters.sourceMode : undefined,
     // A KPI card's scope (Purchase Orders, Total PO Value …): every order but cancelled.
     excludeCancelled: filters.excludeCancelled,
+    // Owner, 2-Dec (common filters): PO number; "GRN pending" on All (Open POs is that view already).
+    docNo: filters.docNo, grnPending: view === 'all' ? filters.grnPending : undefined,
+    // p8: financial year(s).
+    fy: filters.fy,
   };
   const query = qs({
     page: filters.page, pageSize: filters.pageSize, sortBy: filters.sortBy, sortDir: filters.sortDir,
@@ -131,6 +157,7 @@ export default function PoList() {
         pending: string;
         received: string;
         cancelledValue: string;
+        byUom?: UomTotalRow[];
         /** An item-level filter narrowed the tiles to its lines. */
         lineScoped?: boolean;
       };
@@ -161,6 +188,10 @@ export default function PoList() {
       ),
     },
     {
+      key: 'fy', header: 'FY', sortKey: 'financialYear', width: '88px',
+      render: (r) => <span className="cell-muted">{text(fyLabel(r.financial_year))}</span>,
+    },
+    {
       key: 'date', header: 'Date', sortKey: 'poDate', width: '108px',
       render: (r) => (
         <div>
@@ -180,16 +211,16 @@ export default function PoList() {
         </div>
       ),
     },
-    { key: 'type', header: 'PO Type', render: (r) => text(r.po_type_name) },
+    { key: 'type', header: 'Indent Type', render: (r) => text(r.po_type_name) },
     { key: 'terms', header: 'Payment Terms', optional: true, render: (r) => text(r.payment_terms) },
     { key: 'lines', header: 'Lines', align: 'right', render: (r) => <span className="num">{count(r.line_count)}</span> },
-    { key: 'poqty', header: 'PO Qty', align: 'right', render: (r) => <span className="num">{qty(r.total_po_qty)}</span> },
+    { key: 'poqty', header: 'PO Qty', align: 'right', render: (r) => <span className="num" title={formatUomTooltip(r.uom_totals, 'poQty')}>{r.uom_totals?.length ? formatUomTotals(r.uom_totals, 'poQty') : qty(r.total_po_qty)}</span> },
     { key: 'recvqty', header: 'Received Qty', align: 'right', optional: true, render: (r) => <span className="num">{qty(r.total_received_qty)}</span> },
     {
       key: 'pendqty', header: 'Pending GRN Qty', align: 'right',
       render: (r) => (
-        <span className="num" style={{ color: Number(r.total_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
-          {qty(r.total_pending_qty)}
+        <span className="num" title={formatUomTooltip(r.uom_totals, 'pendingQty')} style={{ color: Number(r.total_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
+          {r.uom_totals?.length && Number(r.total_pending_qty) > 0 ? formatUomTotals(r.uom_totals, 'pendingQty') : qty(r.total_pending_qty)}
         </span>
       ),
     },
@@ -212,9 +243,13 @@ export default function PoList() {
       ),
     },
     {
-      key: 'actions', header: '', align: 'right', locked: true, width: '48px',
+      key: 'actions', header: '', align: 'right', locked: true, width: isAdmin ? '108px' : '76px',
       render: (r) => (
         <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
+          <Button variant="ghost" size="sm" title="Preview / Print / Download PDF" onClick={() => setSoftCopy({ id: r.id, docNo: r.po_no })}>
+            <Printer size={13} />
+          </Button>
+          <PermanentDeleteButton type="po" id={r.id} docNo={r.po_no} invalidate={[['purchase-orders']]} size="sm" />
           <Button variant="ghost" size="sm" title="Open PO" onClick={() => navigate(`/purchase-orders/${r.id}`)}>
             <ExternalLink size={13} />
           </Button>
@@ -240,10 +275,16 @@ export default function PoList() {
           <>
             <Button variant="secondary" size="sm" icon={<Printer size={13} />} onClick={() => window.print()}>Print</Button>
             {can('po.export') && (
-              <Button variant="secondary" size="sm" icon={<Download size={13} />}
-                      onClick={() => void download(`/io/export/purchase-orders?format=xlsx${query.replace('?', '&')}`, 'purchase-orders.xlsx')}>
-                Export
-              </Button>
+              <>
+                <Button variant="secondary" size="sm" icon={<Download size={13} />}
+                        onClick={() => void download(`/io/export/purchase-orders?format=xlsx${query.replace('?', '&')}`, view === 'pending' ? 'pending-purchase-orders.xlsx' : 'purchase-orders.xlsx')}>
+                  Export
+                </Button>
+                <Button variant="secondary" size="sm" icon={<Download size={13} />}
+                        onClick={() => void download(`/io/export/po-lines?format=xlsx${query.replace('?', '&')}`, view === 'pending' ? 'pending-po-items.xlsx' : 'purchase-order-items.xlsx')}>
+                  Export Items
+                </Button>
+              </>
             )}
             {can('po.create') && (
               <Button variant="primary" size="sm" icon={<Plus size={14} />} onClick={() => navigate('/purchase-orders/new')}>
@@ -258,9 +299,9 @@ export default function PoList() {
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 'var(--sp-3)', marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Purchase Orders" value={count(totals.poCount ?? list.data?.meta.total ?? 0)} />
           <StatTile label="Line Items" value={count(totals.lineCount ?? 0)} />
-          <StatTile label="Ordered Qty" value={qty(totals.totalPoQty ?? 0)} />
-          <StatTile label="Received Qty" value={qty(totals.totalReceivedQty ?? 0)} tone="success" />
-          <StatTile label="Pending Qty" value={qty(totals.totalPendingQty ?? 0)} tone={Number(totals.totalPendingQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Ordered Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'poQty') : qty(totals.totalPoQty ?? 0)} sub={formatUomTooltip(totals.byUom, 'poQty')} />
+          <StatTile label="Received Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'receivedQty') : qty(totals.totalReceivedQty ?? 0)} sub={formatUomTooltip(totals.byUom, 'receivedQty')} tone="success" />
+          <StatTile label="Pending Qty" value={totals.byUom?.length && Number(totals.totalPendingQty ?? 0) > 0 ? formatUomTotals(totals.byUom, 'pendingQty') : qty(totals.totalPendingQty ?? 0)} sub={formatUomTooltip(totals.byUom, 'pendingQty')} tone={Number(totals.totalPendingQty) > 0 ? 'warning' : 'default'} />
           <StatTile label="Total PO Value" value={money(totals.value)} sub="Excludes cancelled" />
           <StatTile label="Received Value" value={money(totals.received)} tone="success" />
           <StatTile label="Pending Value" value={money(totals.pending)} tone={Number(totals.pending) > 0 ? 'warning' : 'default'} sub="Committed pending receipt" />
@@ -270,6 +311,21 @@ export default function PoList() {
         </div>
       )}
       {totals?.lineScoped && <LineScopeNote document="order" />}
+
+      {exceptionCount > 0 && (
+        <Card style={{ marginBottom: 'var(--sp-4)' }}>
+          <CardBody style={{ padding: 'var(--sp-3) var(--sp-4)' }}>
+            <div className="row" style={{ gap: 'var(--sp-3)', flexWrap: 'wrap' }}>
+              <AlertTriangle size={16} style={{ color: 'var(--warning-600)' }} />
+              <span className="grow" style={{ fontSize: 'var(--text-sm)' }}>
+                <strong>{count(exceptionCount)}</strong> purchase-order line(s) draw on indent lines without HOD approval
+                (orders from the business sheet are kept as they are and flagged).
+              </span>
+              <Button variant="secondary" size="sm" onClick={() => navigate('/purchase-orders/indent-exceptions')}>View exceptions</Button>
+            </div>
+          </CardBody>
+        </Card>
+      )}
 
       {view === 'pending' && (
         <ReceiptEvidenceTiles
@@ -293,7 +349,10 @@ export default function PoList() {
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
-        show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'mainGroup', 'itemType', 'item']}
+        show={['dateRange', 'docNo', 'financialYear', 'user', 'requester', 'hod', 'department', 'costCentre', 'supplier', 'poType', 'mainGroup', 'itemType', 'item', 'uom']}
+        labels={{ docNo: 'PO no' }}
+        financialYearOptions={financialYears.options}
+        toggles={view === 'all' ? [{ param: 'grnPending', label: 'GRN pending', title: 'Issued orders with quantity still to be received' }] : undefined}
         extra={
           <>
             <Segmented
@@ -333,7 +392,10 @@ export default function PoList() {
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/purchase-orders/${r.id}`)}
         renderSubRow={(r) => <PoSubRow poId={r.id} />}
-        onExport={can('po.export') ? (format) => void download(`/io/export/purchase-orders?format=${format}${query.replace('?', '&')}`, `purchase-orders.${format}`) : undefined}
+        selectable={can('po.export')}
+        selectionResetKey={`${view}|${filterIdentity(filters)}`}
+        exportFormats={['xlsx', 'pdf', 'csv']}
+        onExport={can('po.export') ? (format, ids) => void download(listExportPath('purchase-orders', format, query, ids), `purchase-orders.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle={receiptEvidence ? 'No purchase orders in this group'
           : view === 'pending' ? 'Nothing pending' : view === 'complete' ? 'No completed orders yet' : 'No purchase orders found'}
@@ -376,6 +438,7 @@ export default function PoList() {
       )}
 
       <DocumentQuickViewModal type="po" id={quickViewId} onClose={() => setQuickViewId(null)} />
+      <DocumentSoftCopyModal kind="po" id={softCopy?.id ?? null} docNo={softCopy?.docNo ?? ''} open={softCopy !== null} onClose={() => setSoftCopy(null)} />
     </>
   );
 }

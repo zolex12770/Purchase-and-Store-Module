@@ -16,6 +16,8 @@
  */
 import { queryOne, withTransaction, txQuery } from './index.js';
 
+// A PO's terms copy (purchase_order_terms, _revisions; migration 078) goes with its header through
+// ON DELETE CASCADE: deleted directly, an issued order's frozen copy is refused by its guard.
 const TRANSACTION_TABLES = [
   'grn_lines', 'grn_headers',
   'po_indent_sources', 'purchase_order_lines', 'purchase_order_headers',
@@ -24,6 +26,7 @@ const TRANSACTION_TABLES = [
 
 const MASTER_TABLES_TO_VERIFY_UNCHANGED = [
   'suppliers', 'items', 'users', 'roles', 'permissions', 'lookups',
+  'terms_types', 'terms_conditions', 'supplier_terms',
 ] as const;
 
 export interface ResetResult {

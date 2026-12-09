@@ -39,6 +39,8 @@ export const REQUISITION: BusinessView = {
             AND ri.status = 'POSTED'   -- matches Issued Qty, which ignores reversed slips
        ) iss ON TRUE`,
   orderBy: 'b.requisition_line_id',
+  keyset: [{ expr: 'b.requisition_line_id', type: 'bigint' }],
+  pageSize: 500,
   primaryKey: ['Requisition ID', 'Requisition Line ID'],
   columns: [
     { header: 'Requisition ID', expr: 'b.requisition_id', cls: 'D' },
@@ -79,8 +81,11 @@ export const REQUISITION: BusinessView = {
     { header: 'Updated At', expr: ts('rl.updated_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'requisition_lines', restrict: 'rl.id::text = ANY($1)' },
-    { table: 'requisition_headers', restrict: 'rh.id::text = ANY($1)' },
+    // Every edit of a requisition DELETES its lines and inserts them again with new ids
+    // (requisition/routes.ts writeRequisitionLines), so `keyPart` matters here more than
+    // anywhere: without it each edit left the old lines on the sheet as duplicates.
+    { table: 'requisition_lines', restrict: 'rl.id::text = ANY($1)', keyPart: 1 },
+    { table: 'requisition_headers', restrict: 'rh.id::text = ANY($1)', keyPart: 0 },
     {
       table: 'requisition_issue_lines',
       restrict: 'rl.id IN (SELECT requisition_line_id FROM requisition_issue_lines WHERE id::text = ANY($1))',
@@ -155,6 +160,7 @@ export const REQUISITION_ISSUE: BusinessView = {
        LEFT JOIN lookups lk_dept    ON lk_dept.id    = rh.department_id
        LEFT JOIN lookups lk_machine ON lk_machine.id = rh.machine_id`,
   orderBy: 'ril.id',
+  keyset: [{ expr: 'ril.id', type: 'bigint' }],
   primaryKey: ['Issue ID', 'Issue Line ID'],
   columns: [
     { header: 'Issue ID', expr: 'ri.id', cls: 'D' },
@@ -177,8 +183,8 @@ export const REQUISITION_ISSUE: BusinessView = {
     { header: 'Created At', expr: ts('ril.created_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'requisition_issue_lines', restrict: 'ril.id::text = ANY($1)' },
-    { table: 'requisition_issues', restrict: 'ri.id::text = ANY($1)' },
+    { table: 'requisition_issue_lines', restrict: 'ril.id::text = ANY($1)', keyPart: 1 },
+    { table: 'requisition_issues', restrict: 'ri.id::text = ANY($1)', keyPart: 0 },
     { table: 'requisition_lines', restrict: 'ril.requisition_line_id::text = ANY($1)' },
     {
       table: 'requisition_headers',
@@ -235,6 +241,7 @@ export const STOCK_LEDGER: BusinessView = {
        JOIN items i ON i.id = sl.item_id
        LEFT JOIN lookups lk_uom ON lk_uom.id = sl.uom_id`,
   orderBy: 'sl.id',
+  keyset: [{ expr: 'sl.id', type: 'bigint' }],
   primaryKey: ['Stock Txn ID'],
   appendOnly: true,
   columns: [
@@ -257,7 +264,7 @@ export const STOCK_LEDGER: BusinessView = {
     { header: 'Created At', expr: ts('sl.created_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'stock_ledger', restrict: 'sl.id::text = ANY($1)' },
+    { table: 'stock_ledger', restrict: 'sl.id::text = ANY($1)', keyPart: 0 },
     { table: 'items', restrict: 'sl.item_id::text = ANY($1)', fanoutLimit: 200 },
   ],
   // No importTargets: the stock ledger is the ERP's own arithmetic. Historical

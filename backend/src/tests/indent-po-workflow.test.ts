@@ -61,6 +61,9 @@ beforeAll(async () => {
   closeDb = closeDatabase;
   await runMigrations({ silent: true });
   await seedSystem();
+  // This suite keeps the database an earlier suite left: the URS rule for new items (migration 148) is
+  // switched on by the URS suites, and is off unless a suite switches it on itself.
+  await (await import('../db/index.js')).query("DELETE FROM app_settings WHERE key = 'urs.required_for_new_items'");
   query = db.query as Q;
   app = await createApp();
 
@@ -255,7 +258,7 @@ describe('Indent Module Workflow (WP-IND)', () => {
     expect(res.body.error.message).toContain('Expected Date must be on or after the indent date');
   });
 
-  it('refuses items incompatible with selected indent type (ITEM_TYPE_MISMATCH)', async () => {
+  it('refuses items incompatible with selected indent type (ITEM_TYPE_MISMATCH, Item Master column L)', async () => {
     const res = await request(app)
       .post(api('/indents'))
       .set(auth(adminToken))
@@ -272,6 +275,8 @@ describe('Indent Module Workflow (WP-IND)', () => {
 
     expect(res.status).toBe(422);
     expect(res.body.error.message).toMatch(/not match the selected indent type/i);
+    expect(res.body.error.issues[0]).toMatchObject({ field: 'lines.0.itemId' });
+    expect(res.body.error.issues[0].message).toMatch(/Item Master column L/);
   });
 
   it('creates an indent with valid items, expected date and sets expected_date_required = true', async () => {
@@ -339,6 +344,10 @@ describe('Indent Module Workflow (WP-IND)', () => {
 });
 
 describe('Purchase Order Workflow (WP-PO)', () => {
+  beforeAll(async () => {
+    await query(`UPDATE app_settings SET value = '"NOT_REQUIRED"'::jsonb WHERE key = 'purchasing.indent_required'`);
+  });
+
   it('refuses PO creation without mandatory deliveryDate', async () => {
     const res = await request(app)
       .post(api('/purchase-orders'))

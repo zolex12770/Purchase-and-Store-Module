@@ -94,6 +94,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   query = db.query as Q;
   app = createApp();
   adminToken = (await signIn('10221', BOOTSTRAP_PASSWORD)).accessToken;
@@ -391,16 +393,22 @@ describe('the Viewer role', () => {
     const old = ['dashboard.view', 'item.view', 'supplier.view', 'lookup.view', 'indent.view', 'po.view', 'grn.view', 'requisition.view'];
     await setViewer(old);
     await seedSystem();
+    // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+    await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
     expect(await codesOf('VIEWER')).toEqual([...old].sort());
 
     // ... until an administrator trims it on the Roles screen; it stays trimmed,
     await setViewer(FOUR);
     await seedSystem();
+    // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+    await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
     expect(await codesOf('VIEWER')).toEqual(FOUR);
 
     // even of a right the catalogue default still lists.
     await setViewer(FOUR.filter((c) => c !== 'item.view'));
     await seedSystem();
+    // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+    await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
     expect(await codesOf('VIEWER')).toEqual(FOUR.filter((c) => c !== 'item.view'));
   });
 });

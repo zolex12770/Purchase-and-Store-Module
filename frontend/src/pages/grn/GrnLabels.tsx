@@ -11,18 +11,18 @@ import { useState } from 'react';
 import { useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation } from '@tanstack/react-query';
-import { Tag, Printer, Download, Eye, X, RotateCw } from 'lucide-react';
+import { Tag, Printer, Download, Eye, X, RotateCw, RotateCcw } from 'lucide-react';
 import { api, qs, downloadFile, fetchHtml, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import {
-  Button, Card, CardBody, Field, Input, SearchSelect, Modal,
+  Button, Card, CardBody, Field, Input, Select, SearchSelect, Modal,
   LoadingBlock, EmptyState, ErrorState, Badge,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
 import { useSupplierSearch } from '../../lib/masters';
-import { qty, formatDate, formatDateTime, text } from '../../lib/format';
+import { qty, formatDate, formatDateTime, text, DATE_PRESETS, datePresetKeyFor, type DatePresetKey } from '../../lib/format';
 
 interface LabelRow {
   id: number;
@@ -80,6 +80,8 @@ export default function GrnLabels() {
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [status, setStatus] = useState<StatusFilter>('');
+  const [sortBy, setSortBy] = useState('issuedAt');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [grnId, setGrnId] = useState<number | null>(() => {
     const v = searchParams.get('grnId');
     return v ? Number(v) : null;
@@ -114,8 +116,26 @@ export default function GrnLabels() {
     search: search || undefined, mlnNo: mlnNo || undefined,
     grnId: grnId ?? undefined, supplierId: supplierId ?? undefined,
     dateFrom: dateFrom || undefined, dateTo: dateTo || undefined,
+    sortBy: sortBy !== 'issuedAt' ? sortBy : undefined,
+    sortDir: sortDir !== 'desc' || sortBy !== 'issuedAt' ? sortDir : undefined,
     status: status || undefined, page, pageSize,
   });
+
+  const activeFilterCount =
+    Number(Boolean(search.trim())) + Number(Boolean(mlnNo.trim())) + Number(supplierId !== null)
+    + Number(Boolean(dateFrom || dateTo)) + Number(Boolean(status)) + Number(grnId !== null);
+
+  const clearAllFilters = () => {
+    setSearch('');
+    setMlnNo('');
+    setSupplierId(null);
+    setDateFrom('');
+    setDateTo('');
+    setStatus('');
+    setSortBy('issuedAt');
+    setSortDir('desc');
+    clearGrnFilter();
+  };
 
   const list = useQuery({
     queryKey: ['grn-labels', query],
@@ -225,7 +245,7 @@ export default function GrnLabels() {
         <CardBody>
           <div className="form-grid">
             <Field label="Search">
-              <Input value={search} placeholder="MLN, GRN no, item, supplier…"
+              <Input value={search} placeholder="MLN, GRN no, PO no, item, supplier…"
                      onChange={(e) => { setSearch(e.target.value); setPage(1); resetSelection(); }} />
             </Field>
             <Field label="MLN No.">
@@ -251,12 +271,59 @@ export default function GrnLabels() {
                 placeholder="All"
               />
             </Field>
+            <Field label="Date Preset">
+              <Select
+                value={datePresetKeyFor(dateFrom, dateTo)}
+                onChange={(e) => {
+                  const key = e.target.value as DatePresetKey;
+                  const preset = DATE_PRESETS.find((p) => p.key === key);
+                  if (preset && key !== 'CUSTOM') {
+                    const r = preset.getRange();
+                    setDateFrom(r.dateFrom);
+                    setDateTo(r.dateTo);
+                    setPage(1);
+                    resetSelection();
+                  }
+                }}
+                options={DATE_PRESETS.filter((p) => p.key !== 'CUSTOM').map((p) => ({ value: p.key, label: p.label }))}
+              />
+            </Field>
             <Field label="Date from">
               <Input type="date" value={dateFrom} onChange={(e) => { setDateFrom(e.target.value); setPage(1); resetSelection(); }} />
             </Field>
             <Field label="Date to">
               <Input type="date" value={dateTo} onChange={(e) => { setDateTo(e.target.value); setPage(1); resetSelection(); }} />
             </Field>
+            <Field label="Sort by">
+              <div className="row" style={{ gap: 6 }}>
+                <Select
+                  value={sortBy}
+                  onChange={(e) => { setSortBy(e.target.value); setPage(1); resetSelection(); }}
+                  options={[
+                    { value: 'issuedAt', label: 'Issued Date' },
+                    { value: 'grnDate', label: 'GRN Date' },
+                    { value: 'grnNo', label: 'GRN No' },
+                    { value: 'mlnNo', label: 'MLN No' },
+                    { value: 'itemCode', label: 'Item Code' },
+                    { value: 'printCount', label: 'Print Count' },
+                  ]}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => { setSortDir((d) => (d === 'asc' ? 'desc' : 'asc')); setPage(1); resetSelection(); }}
+                >
+                  {sortDir === 'asc' ? 'Asc' : 'Desc'}
+                </Button>
+              </div>
+            </Field>
+            {activeFilterCount > 0 && (
+              <Field label=" ">
+                <Button variant="ghost" size="sm" icon={<RotateCcw size={13} />} onClick={clearAllFilters}>
+                  Clear all ({activeFilterCount})
+                </Button>
+              </Field>
+            )}
           </div>
         </CardBody>
       </Card>
@@ -302,7 +369,7 @@ export default function GrnLabels() {
               message="Labels appear here automatically once a GRN is posted — nothing needs to be created manually."
             />
           ) : (
-            <div className="table-wrap" style={{ overflowX: 'auto' }}>
+            <div className="table-wrap" style={{ maxHeight: '68vh' }}>
               <table className="table">
                 <thead>
                   <tr>

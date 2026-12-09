@@ -73,9 +73,11 @@ export function QuarantineList({ filter, onFilterChange }: { filter: QuarantineF
   });
 
   // The reasons to filter by: those the server counts, when it does, and those on screen.
+  const metaReasons = Array.isArray(rows.data?.meta?.byReason) ? rows.data.meta.byReason : [];
+  const dataRows = Array.isArray(rows.data?.data) ? rows.data.data : [];
   const reasons = [...new Set([
-    ...(rows.data?.meta?.byReason ?? []).map((r) => r.reasonCode ?? ''),
-    ...(rows.data?.data ?? []).map((r) => r.reasonCode ?? ''),
+    ...metaReasons.map((r) => r?.reasonCode ?? ''),
+    ...dataRows.map((r) => r?.reasonCode ?? ''),
     filter.reason,
   ].filter(Boolean))].sort();
   const filtered = Boolean(filter.category || filter.reason) || filter.state !== 'pending';

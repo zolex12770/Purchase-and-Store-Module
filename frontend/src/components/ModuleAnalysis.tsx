@@ -207,7 +207,7 @@ export function ModuleAnalysis({
         <Card><CardBody><EmptyState title="No metrics available" message="You may not have analytics permission for this module." /></CardBody></Card>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: ageingBasis ? 'repeat(auto-fit, minmax(430px, 1fr))' : '1fr', gap: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: ageingBasis ? 'repeat(auto-fit, minmax(min(430px, 100%), 1fr))' : '1fr', gap: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
         <ChartFrame
           title="Trend over time"
           subtitle="Click a period to open the matching records"
@@ -273,7 +273,7 @@ export function ModuleAnalysis({
             ) : (breakdown.data?.data ?? []).length === 0 ? (
               <EmptyState title="No data for these filters" message="Widen the date range or clear some filters." />
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(390px, 1fr))', gap: 'var(--sp-5)' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(390px, 100%), 1fr))', gap: 'var(--sp-5)' }}>
                 <RankBarChart
                   data={breakdown.data!.data}
                   height={Math.max(270, breakdown.data!.data.length * 26)}

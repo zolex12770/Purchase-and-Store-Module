@@ -638,7 +638,7 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
           </Button>
         </div>
 
-        <div className="row" style={{ gap: 'var(--sp-2)' }}>
+        <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
           {canDecide && (
             <Button
               variant="secondary"
@@ -957,14 +957,14 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
               <div
                 className="row"
                 style={{
-                  justifyContent: 'space-between', alignItems: 'center',
+                  justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8,
                   padding: 'var(--sp-3) var(--sp-4)', borderTop: '1px solid var(--border)',
                 }}
               >
                 <span style={{ fontSize: 'var(--text-sm)', color: 'var(--text-muted)' }}>
                   Showing {((page - 1) * pageSize) + 1}–{Math.min(page * pageSize, meta.total)} of {meta.total} items
                 </span>
-                <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+                <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
                   <select
                     value={pageSize}
                     onChange={(e) => {
@@ -1117,13 +1117,12 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                 />
               </Field>
 
-              <Field label="Reason for this decision" required hint="Kept in the item’s decision history.">
+              <Field label="Reason for this decision (optional)" hint="Optional — kept in the item’s decision history when entered.">
                 <Textarea
-                  placeholder="State the commercial or technical justification..."
+                  placeholder="Optional — commercial or technical justification..."
                   rows={2}
                   value={editReason}
                   onChange={(e) => setEditReason(e.target.value)}
-                  required
                 />
               </Field>
 
@@ -1300,12 +1299,11 @@ export function StockMovementDecisionView({ onSelectCategory }: { onSelectCatego
                   </div>
                 )}
 
-                <Field label="Reason for this import" required hint="Kept in the decision history of every item it changes.">
+                <Field label="Reason for this import (optional)" hint="Optional — kept in the decision history of every item it changes when entered.">
                   <Input
                     value={importReason}
                     onChange={(e) => setImportReason(e.target.value)}
-                    placeholder="e.g. Monthly stock committee review"
-                    required
+                    placeholder="Optional — e.g. Monthly stock committee review"
                   />
                 </Field>
 

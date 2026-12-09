@@ -413,6 +413,12 @@ async function planTarget(
     .filter((col) => writableNow.has(col) && !target.pk.includes(col) && !sameValue(current[col], values[col] ?? ''));
   if (changed.length === 0) return mk('UNCHANGED');
 
+  // A GRN line removed by an amendment (migration 147) keeps its row with quantity 0 for its lot, inspection
+  // and ledger trail. As on the GRN screen, nothing may change it again or link it to another PO line.
+  if (target.table === 'grn_lines' && current.voided_at != null) {
+    return mk('INVALID', `GRN line ${rowKey} was removed from its GRN and can no longer be changed (would change: ${changed.join(', ')})`);
+  }
+
   // The sheet row carries the moment it was exported. If SQL moved on since,
   // the editor was not looking at the current row, so the edit is held back.
   const sqlUpdated = facts?.hasUpdatedAt ? Date.parse(normalise(current.updated_at)) : NaN;

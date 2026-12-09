@@ -116,7 +116,7 @@ export default function RequisitionAnalysis() {
     drill({ [breakdown.data?.meta.drilldownParam ?? activeDim.param]: [key] }, breakdown.data?.meta.drilldown);
   };
 
-  const ageingPoints: TrendPoint[] = (ageing.data ?? []).map((b) => ({
+  const ageingPoints: TrendPoint[] = (Array.isArray(ageing.data) ? ageing.data : []).map((b) => ({
     period: b.label, pendingQty: Number(b.pendingQty), documents: b.docCount,
   }));
 
@@ -125,7 +125,8 @@ export default function RequisitionAnalysis() {
     activeCount > 0 ? `${activeCount} filter(s)` : null,
   ].filter(Boolean).join(' · ');
 
-  const maxShare = Math.max(1, ...(breakdown.data?.data ?? []).map((r) => r.sharePct));
+  const breakdownRows = Array.isArray(breakdown.data?.data) ? breakdown.data.data : [];
+  const maxShare = Math.max(1, ...breakdownRows.map((r) => r.sharePct));
 
   return (
     <>
@@ -183,7 +184,7 @@ export default function RequisitionAnalysis() {
         <Card><CardBody><EmptyState title="No metrics available" message="You may not have requisition analytics permission." /></CardBody></Card>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(430px, 1fr))', gap: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(430px, 100%), 1fr))', gap: 'var(--sp-4)', marginTop: 'var(--sp-4)' }}>
         <ChartFrame
           title="Trend over time"
           subtitle="Requisitions raised, and quantity requested vs. issued"

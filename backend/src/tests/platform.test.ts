@@ -194,11 +194,17 @@ describe('the HOD role and the item search (C40, migration 034)', () => {
   };
 
   it('a HOD role holding requisition rights only is given item.view and lookup.view, and its holder can find and choose an item', async () => {
-    // The role as scripts/reconcile_all_department_hods_and_roles.ts created it on production.
-    const [hod] = await query<{ id: number }>(
-      `INSERT INTO roles (code, name, description, is_system, is_active)
-       VALUES ('HOD', 'HOD', 'Department Head: approves and decides material requisitions.', TRUE, TRUE) RETURNING id`,
-    );
+    // The role as scripts/reconcile_all_department_hods_and_roles.ts created it on production. The code
+    // catalogue (auth/permissions.ts) seeds an HOD role on a new database since 2026-12-01: reshape that
+    // one to the scripted state (requisition rights only) rather than add a second.
+    let [hod] = await query<{ id: number }>(`SELECT id FROM roles WHERE code = 'HOD'`);
+    if (!hod) {
+      [hod] = await query<{ id: number }>(
+        `INSERT INTO roles (code, name, description, is_system, is_active)
+         VALUES ('HOD', 'HOD', 'Department Head: approves and decides material requisitions.', TRUE, TRUE) RETURNING id`,
+      );
+    }
+    await query('DELETE FROM role_permissions WHERE role_id = $1', [hod!.id]);
     await query(
       `INSERT INTO role_permissions (role_id, permission_id)
        SELECT $1, id FROM permissions

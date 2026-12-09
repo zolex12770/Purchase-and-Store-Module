@@ -14,13 +14,18 @@
  *                            (source_key), not by row number. A movement that
  *                            disappears from the sheet is REVERSED with a reason,
  *                            never deleted; edits to its identity show as a
- *                            reversal plus a new movement.
+ *                            reversal plus a new movement. A row the ERP wrote
+ *                            (its "ERP-" marker, migration 080) is never
+ *                            imported: it confirms the ERP's own entry
+ *                            (erp-rows.ts).
  *        · per-item proof  → opening + inward − outward + adjustments vs the
  *                            sheet's live stock, stored on inventory_items
  *        · Purchase stock  → items.live_stock_qty follows the sheet total for
- *                            the code, in the Item Master's unit only; every
- *                            change is written to stock_ledger as SHEET_SYNC,
- *                            so the ledger explains each figure.
+ *                            the code, in the Item Master's unit only, plus the
+ *                            ERP movements the sheets do not show yet (never
+ *                            undone: erp-pending.ts); every change is written to
+ *                            stock_ledger as SHEET_SYNC, so the ledger explains
+ *                            each figure.
  *   4. Record a per-tab reconciliation report (inventory_sync_checkpoints).
  *
  * Safety valve: a tab whose new reading would reverse an unusually large share of
@@ -45,6 +50,11 @@ import {
   type QuarantineCandidate, type Row, type StockParse,
 } from './sheet-model.js';
 import { countsTowardsStock, toShortUom } from '../../domain/uom.js';
+import { auditIn, SYSTEM_ACTOR } from '../../core/audit.js';
+import { pendingErpMovements, describePending, pendingRemark, reconcileErpWithSheet, type ItemSheetScope } from './erp-pending.js';
+import { confirmErpRows, markedTotals, emptyErpRows, type ErpRowsSummary, type TabRead } from './erp-rows.js';
+import { markerColumn } from './writeback-model.js';
+import { inventorySpreadsheetId } from './sheet-targets.js';
 
 /* ── Result shapes ──────────────────────────────────────────────────────────── */
 
@@ -73,6 +83,8 @@ export interface TabSyncReport {
   message?: string;
   /** The columns whose header no longer reads as configured (the tab is then BLOCKED). */
   headerMismatches?: HeaderMismatch[];
+  /** Counted rows the ERP wrote (never imported as sheet movements). */
+  erpRows?: number;
 }
 
 export interface ItemMismatch {
@@ -81,6 +93,39 @@ export interface ItemMismatch {
   computed: number;
   difference: number;
   note: string;
+}
+
+/** An ERP movement the store typed into a register WITH its ERP number: counted once, by the sheet (erp-pending.ts). */
+export interface ErpOnSheet {
+  itemCode: string;
+  /** e.g. "ISS-20261201-0001 -100 typed as ISS-20261201-0001 (GENERAL, 2026-12-03)". */
+  documents: string;
+}
+
+/** A register row that only coincides with an ERP movement: the movement stays counted until a person decides. */
+export interface ErpPossibleDuplicate {
+  itemCode: string;
+  docNo: string;
+  qty: number;
+  /** The inventory sheet outbox entry waiting for the decision (Sync admin). */
+  outboxId: number;
+  /** e.g. "ISS0105801 (GENERAL, 2026-12-03)". */
+  candidates: string;
+}
+
+/** An item whose Purchase stock kept ERP movements the sheets do not show yet (erp-pending.ts). */
+export interface ErpKept {
+  itemCode: string;
+  /** The sheet total in the Item Master unit. */
+  sheetQty: number;
+  /** Net ERP movements not yet on the sheet. */
+  erpPending: number;
+  /** sheetQty + erpPending, held at zero. */
+  target: number;
+  /** How much this run moved the Purchase stock (0 when it already stood at the target). */
+  changedBy: number;
+  /** The documents, e.g. "ISS-20261201-0001 (REQUISITION_ISSUE) -100". */
+  documents: string;
 }
 
 /** A sheet figure left out of the Purchase stock because the sheet counts the code in another unit. */
@@ -105,7 +150,16 @@ export interface CategorySyncResult {
   tabs: TabSyncReport[];
   items: { inSheet: number; inserted: number; updated: number; noLongerInSheet: number; negativeInSheet: number; linkedToPurchaseItem: number };
   reconciliation: { checked: number; matched: number; mismatched: number; mismatches: ItemMismatch[] };
-  purchaseStock: { aligned: number; negativeHeldAtZero: string[]; categoryChanged: number; unitMismatches: UnitMismatch[] };
+  purchaseStock: {
+    aligned: number; negativeHeldAtZero: string[]; categoryChanged: number; unitMismatches: UnitMismatch[];
+    erpKept: ErpKept[];
+    /** ERP movements found on the sheet (store-typed), so not added again — listed for a person to check. */
+    erpOnSheet: ErpOnSheet[];
+    /** Register rows that only coincide with an ERP movement: listed for a person, never taken as the movement. */
+    possibleDuplicates: ErpPossibleDuplicate[];
+  };
+  /** Rows the ERP wrote into this workbook, as read (erp-rows.ts). */
+  erpRows: ErpRowsSummary;
   /** Totals kept for the screens that show a one-line toast. */
   totalRowsRead: number;
   validRecordsImported: number;
@@ -161,7 +215,7 @@ export interface CategoryRead {
 
 export { rangesFor };
 
-async function readCategory(cfg: CategorySheetConfig): Promise<CategoryRead> {
+export async function readCategory(cfg: CategorySheetConfig): Promise<CategoryRead> {
   const sheets = await getSheetsClient();
   const ranges = rangesFor(cfg);
   let lastErr: unknown;
@@ -295,10 +349,40 @@ async function applyStock(
     return false;
   }
 
+  // Never import Trading Material items into WIP inventory even if listed on the WIP stock tab.
+  const protectedTradingCodes = category === 'WIP'
+    ? new Set(
+      (await txQuery<{ code: string }>(
+        tx,
+        `SELECT DISTINCT upper(i.item_code) AS code
+           FROM items i
+           LEFT JOIN lookups it ON it.id = i.item_type_id
+           LEFT JOIN lookups idt ON idt.id = i.indent_type_id
+          WHERE i.deleted_at IS NULL
+            AND (
+              i.inventory_category = 'TRADING'
+              OR COALESCE(it.name, '') ~* '\\yTRADING\\y'
+              OR COALESCE(idt.name, '') ~* '\\yTRADING\\y'
+              OR EXISTS (
+                SELECT 1
+                  FROM grn_lines gl
+                  JOIN grn_headers gh ON gh.id = gl.grn_id
+                 WHERE gl.item_id = i.id
+                   AND COALESCE(gh.status, '') <> 'CANCELLED'
+                   AND gh.grn_no ~* '^Z[GI]?/TM/'
+              )
+            )`,
+      )).map((r) => r.code),
+    )
+    : new Set<string>();
+
   const inserts: object[] = [];
   const updates: object[] = [];
   let unchangedCount = 0;
   for (const s of stock.records) {
+    if (category === 'WIP' && protectedTradingCodes.has(s.codeKey)) {
+      continue;
+    }
     const row = {
       item_id: itemIdByCode.get(s.codeKey) ?? null,
       item_code: s.code,
@@ -628,15 +712,11 @@ async function applyQuarantine(
 
 /* ── Per-item proof and Purchase stock ──────────────────────────────────────── */
 
-async function reconcileCategory(
-  tx: Queryable,
-  cfg: CategorySheetConfig,
-  stock: StockParse,
-  candidates: QuarantineCandidate[],
-  result: CategorySyncResult,
-): Promise<void> {
-  const category = cfg.category;
-  const totals = new Map<string, { inward: number; outward: number; adjustment: number }>();
+type Totals = Map<string, { inward: number; outward: number; adjustment: number }>;
+
+/** In / out / adjustment per item code of the sheet movements imported for a category. */
+async function sheetMovementTotals(tx: Queryable, category: InventoryCategory): Promise<Totals> {
+  const totals: Totals = new Map();
   for (const t of await txQuery<{ code: string; inward: number; outward: number; adjustment: number }>(
     tx,
     `SELECT upper(item_code) AS code,
@@ -649,6 +729,50 @@ async function reconcileCategory(
       GROUP BY upper(item_code)`,
     [category],
   )) totals.set(t.code, { inward: Number(t.inward), outward: Number(t.outward), adjustment: Number(t.adjustment) });
+  return totals;
+}
+
+/** The sheet's movements plus the rows the ERP wrote: those are not imported, but the live stock counts them. */
+function withErpRows(sheet: Totals, erp: Totals): Totals {
+  const totals: Totals = new Map(sheet);
+  for (const [code, e] of erp) {
+    const t = totals.get(code) ?? { inward: 0, outward: 0, adjustment: 0 };
+    totals.set(code, { inward: t.inward + e.inward, outward: t.outward + e.outward, adjustment: t.adjustment + e.adjustment });
+  }
+  return totals;
+}
+
+/**
+ * Whether the sheet's live stock of a code includes the rows the ERP wrote: true when it equals
+ * opening + every counted row, false when it equals that without the ERP's rows (a live formula that
+ * leaves out a month, a range that stops short), null when neither (another gap: undecided).
+ * Owner rule (2-Dec-2026): a movement stops being added to the sheet figure only once the sheet
+ * demonstrably counts it, so the sync can never undo it.
+ */
+function erpRowsCounted(stock: StockParse, sheet: Totals, erp: Totals): (codeKey: string) => boolean | null {
+  const byCode = new Map(stock.records.map((s) => [s.codeKey, s]));
+  return (codeKey) => {
+    const s = byCode.get(codeKey);
+    const e = erp.get(codeKey);
+    if (!s || !e) return null;
+    const t = sheet.get(codeKey) ?? { inward: 0, outward: 0, adjustment: 0 };
+    const without = s.opening + t.inward - t.outward + t.adjustment;
+    const withErp = without + e.inward - e.outward + e.adjustment;
+    if (Math.abs(s.liveQty - withErp) < 0.001) return true;
+    if (Math.abs(s.liveQty - without) < 0.001) return false;
+    return null;
+  };
+}
+
+async function reconcileCategory(
+  tx: Queryable,
+  cfg: CategorySheetConfig,
+  stock: StockParse,
+  candidates: QuarantineCandidate[],
+  result: CategorySyncResult,
+  totals: Totals,
+): Promise<void> {
+  const category = cfg.category;
 
   const erpByCode = new Map<string, number>();
   for (const r of await txQuery<{ code: string; n: number }>(
@@ -773,8 +897,11 @@ async function reconcileCategory(
  * it is. An item with no Item Master unit follows its sheets when they all count the
  * code in one unit, as a single listing does (countsTowardsStock). Both cases are
  * reported (purchaseStock.unitMismatches, and the sheet row's recon note).
+ * ERP movements the sheets do not show yet are added to the sheet total, never
+ * undone (owner, 2026-12-01; erp-pending.ts): such a change carries a ledger
+ * remark naming the documents and is audited (purchaseStock.erpKept).
  * Each change is ledgered as SHEET_SYNC (difference from the current
- * figure), so the stock ledger explains it. A negative sheet total is held at zero
+ * figure), so the stock ledger explains it. A negative total is held at zero
  * (the Purchase stock cannot be negative) and reported.
  */
 async function alignPurchaseStock(
@@ -789,6 +916,7 @@ async function alignPurchaseStock(
   const rows = await txQuery<{
     id: string; item_code: string; current: number; inventory_category: string; uom_id: string | null;
     item_uom: string | null; category: string; sheet_uom: string | null; sheet_qty: number;
+    is_trading: boolean;
   }>(
     tx,
     `WITH sheet AS (
@@ -797,10 +925,22 @@ async function alignPurchaseStock(
         WHERE deleted_at IS NULL AND source_tab IS NOT NULL AND source_row_index IS NOT NULL
         GROUP BY upper(item_code), category, primary_uom)
      SELECT i.id, i.item_code, i.live_stock_qty::float8 AS current, i.inventory_category, i.uom_id,
-            u.code AS item_uom, s.category, s.primary_uom AS sheet_uom, s.qty::float8 AS sheet_qty
+            u.code AS item_uom, s.category, s.primary_uom AS sheet_uom, s.qty::float8 AS sheet_qty,
+            (
+              i.inventory_category = 'TRADING'
+              OR COALESCE(it.name, '') ~* '\\yTRADING\\y'
+              OR COALESCE(indt.name, '') ~* '\\yTRADING\\y'
+              OR EXISTS (
+                SELECT 1 FROM grn_lines gl
+                  JOIN grn_headers gh ON gh.id = gl.grn_id
+                 WHERE gl.item_id = i.id AND gh.status <> 'CANCELLED' AND gh.grn_no ILIKE 'ZG/TM/%'
+              )
+            ) AS is_trading
        FROM items i
        JOIN sheet s ON s.code = upper(i.item_code)
        LEFT JOIN lookups u ON u.id = i.uom_id
+       LEFT JOIN lookups it ON it.id = i.item_type_id
+       LEFT JOIN lookups indt ON indt.id = i.indent_type_id
       WHERE i.deleted_at IS NULL AND upper(i.item_code) = ANY($1::text[])
       ORDER BY i.id, s.category`,
     [codes],
@@ -812,11 +952,42 @@ async function alignPurchaseStock(
     listingsByItem.set(r.id, list);
   }
   const round4 = (n: number) => Math.round(n * 10000) / 10000;
-  const changes: Array<{ item_id: number; target: number; delta: number; uom_id: number | null }> = [];
+  // The workbooks that count each item in its Item Master unit (the same rule as the loop below): only their
+  // register rows can be a store-typed copy of an ERP movement.
+  const scopes: ItemSheetScope[] = [];
+  for (const listings of listingsByItem.values()) {
+    const r = listings[0];
+    const counted = listings.filter((l) => countsTowardsStock(r.item_uom, l.sheet_uom, listings.map((x) => x.sheet_uom)));
+    if (counted.length > 0) scopes.push({ itemId: Number(r.id), code: r.item_code, categories: counted.map((l) => l.category) });
+  }
+  // Owner rule (2026-12-01): ERP movements not confirmed on a sheet are kept, never undone. A store-typed copy
+  // counts only when it carries the ERP's document number; a mere coincidence waits for a person (erp-pending.ts).
+  const sheetMatch = await reconcileErpWithSheet(tx, scopes, result.runId);
+  const signed = (n: number) => (n > 0 ? `+${n}` : `-${Math.abs(n)}`);
+  for (const c of sheetMatch.confirmed) {
+    result.purchaseStock.erpOnSheet.push({
+      itemCode: c.itemCode,
+      documents: `${c.docNo} ${signed(c.qty)} typed as ${c.sheetRef ?? c.sheetTxnNo} (${c.category}, ${c.sheetDate})`,
+    });
+  }
+  for (const d of sheetMatch.possible) {
+    result.purchaseStock.possibleDuplicates.push({
+      itemCode: d.itemCode, docNo: d.docNo, qty: d.qty, outboxId: d.outboxId,
+      candidates: d.candidates.map((x) => `${x.sheetRef ?? x.txnNo} (${x.category}, ${x.sheetDate})`).join(', '),
+    });
+  }
+  const pending = await pendingErpMovements(tx, [...listingsByItem.keys()].map(Number));
+  const changes: Array<{ item_id: number; target: number; delta: number; uom_id: number | null; remarks: string | null }> = [];
   const categoryChanges: number[] = [];
   for (const listings of listingsByItem.values()) {
     const r = listings[0];
-    if (new Set(listings.map((l) => l.category)).size === 1 && r.category !== r.inventory_category) categoryChanges.push(Number(r.id));
+    if (
+      new Set(listings.map((l) => l.category)).size === 1
+      && r.category !== r.inventory_category
+      && !(r.category === 'WIP' && r.is_trading)
+    ) {
+      categoryChanges.push(Number(r.id));
+    }
     const counted = listings.filter((l) => countsTowardsStock(r.item_uom, l.sheet_uom, listings.map((x) => x.sheet_uom)));
     const leftOut = listings.filter((l) => !counted.includes(l));
     if (leftOut.length > 0) {
@@ -829,10 +1000,23 @@ async function alignPurchaseStock(
     }
     if (counted.length === 0) continue;
     const sheetQty = round4(counted.reduce((a, l) => a + Number(l.sheet_qty), 0));
-    const target = Math.max(0, sheetQty);
-    if (sheetQty < 0) result.purchaseStock.negativeHeldAtZero.push(r.item_code);
+    const erp = pending.get(Number(r.id));
+    const wanted = round4(sheetQty + (erp?.net ?? 0));
+    const target = Math.max(0, wanted);
+    if (wanted < 0) result.purchaseStock.negativeHeldAtZero.push(r.item_code);
     const delta = round4(target - Number(r.current));
-    if (Math.abs(delta) >= 0.0001) changes.push({ item_id: Number(r.id), target, delta, uom_id: r.uom_id ? Number(r.uom_id) : null });
+    if (erp) {
+      result.purchaseStock.erpKept.push({
+        itemCode: r.item_code, sheetQty, erpPending: erp.net, target, changedBy: Math.abs(delta) >= 0.0001 ? delta : 0,
+        documents: describePending(erp),
+      });
+    }
+    if (Math.abs(delta) >= 0.0001) {
+      changes.push({
+        item_id: Number(r.id), target, delta, uom_id: r.uom_id ? Number(r.uom_id) : null,
+        remarks: erp ? pendingRemark(sheetQty, erp, wanted, target) : null,
+      });
+    }
   }
   await jsonBatch(
     tx,
@@ -843,12 +1027,57 @@ async function alignPurchaseStock(
   await jsonBatch(
     tx,
     `INSERT INTO stock_ledger (item_id, txn_type, reference_type, reference_no, inward_qty, outward_qty, balance_qty,
-                               uom_id, location, txn_date, created_by)
+                               uom_id, location, txn_date, created_by, remarks)
      SELECT v.item_id, 'SHEET_SYNC', 'INVENTORY_SYNC', $2, GREATEST(v.delta, 0), GREATEST(-v.delta, 0), v.target,
-            v.uom_id, $3, CURRENT_DATE, $4
-       FROM jsonb_to_recordset($1::jsonb) AS v(item_id bigint, delta numeric, target numeric, uom_id bigint)`,
+            v.uom_id, $3, CURRENT_DATE, $4, v.remarks
+       FROM jsonb_to_recordset($1::jsonb) AS v(item_id bigint, delta numeric, target numeric, uom_id bigint, remarks text)`,
     changes, [result.runId, `${cfg.category} sheet: ${cfg.stock.tab}`, opts.userId ?? null],
   );
+  // Store-typed copies confirmed and coincidences parked by this run are audited (a parked entry once, when parked).
+  const newlyParked = sheetMatch.possible.filter((d) => d.isNew);
+  if (sheetMatch.confirmed.length > 0 || newlyParked.length > 0 || sheetMatch.released.length > 0) {
+    await auditIn(tx, {
+      actor: SYSTEM_ACTOR, action: 'SYNC', entity: 'inventory_sheet_writeback', entityLabel: `${cfg.category} sheet: ${cfg.stock.tab}`,
+      source: 'GOOGLE_SYNC',
+      after: { runId: result.runId, confirmed: sheetMatch.confirmed, possibleDuplicates: newlyParked, released: sheetMatch.released },
+      message: `Inventory sync ${result.runId} (${cfg.category}): ` +
+        (sheetMatch.released.length > 0
+          ? `${sheetMatch.released.length} ERP movement(s) whose register row is no longer on the sheet, counted by the ERP again: ` +
+            sheetMatch.released.slice(0, 10).map((c) => `${c.itemCode} ${c.docNo} ${signed(c.qty)}`).join('; ') + '. '
+          : '') +
+        (sheetMatch.confirmed.length > 0
+          ? `${sheetMatch.confirmed.length} ERP movement(s) found typed in a register with their ERP number, counted once by the sheet: ` +
+            sheetMatch.confirmed.slice(0, 10).map((c) => `${c.itemCode} ${c.docNo} ${signed(c.qty)}`).join('; ') + '. '
+          : '') +
+        (newlyParked.length > 0
+          ? `${newlyParked.length} ERP movement(s) with a same-quantity register row nearby, kept and waiting for a person to decide ` +
+            `(Sync admin > inventory workbooks): ` + newlyParked.slice(0, 10).map((d) => `${d.itemCode} ${d.docNo} ${signed(d.qty)}`).join('; ') + '.'
+          : ''),
+    });
+  }
+  // Every change that keeps ERP movements (the first run's restorations included) is audited.
+  const restored = result.purchaseStock.erpKept.filter((k) => k.changedBy !== 0);
+  if (restored.length > 0) {
+    // A manual run names who ran it (the Audit Log shows the name and employee ID, not the user id).
+    const who = opts.userId
+      ? (await txQuery<{ employee_id: string | null; employee_name: string | null }>(
+          tx, 'SELECT employee_id, employee_name FROM users WHERE id = $1', [opts.userId],
+        ))[0]
+      : undefined;
+    await auditIn(tx, {
+      actor: opts.userId ? { userId: opts.userId, employeeId: who?.employee_id ?? null, name: who?.employee_name ?? null } : SYSTEM_ACTOR,
+      action: 'SYNC', entity: 'inventory_sync', entityLabel: `${cfg.category} sheet: ${cfg.stock.tab}`,
+      source: 'GOOGLE_SYNC',
+      after: { runId: result.runId, items: restored.slice(0, 200) },
+      message: `Inventory sync ${result.runId} (${cfg.category}): ${restored.length} item(s) set to the sheet figure plus the ` +
+        `ERP movements the sheet does not show yet, instead of undoing them: ` +
+        restored.slice(0, 10).map((k) => {
+          const wanted = Math.round((k.sheetQty + k.erpPending) * 10000) / 10000;
+          return `${k.itemCode} ${k.sheetQty} ${k.erpPending > 0 ? '+' : '-'} ${Math.abs(k.erpPending)} = ${wanted}${wanted !== k.target ? ' (held at zero)' : ''}`;
+        }).join('; ') +
+        (restored.length > 10 ? `; and ${restored.length - 10} more` : '') + '.',
+    });
+  }
   if (categoryChanges.length > 0) {
     await tx.query(
       `UPDATE items SET inventory_category = $2, updated_at = now() WHERE id = ANY($1::bigint[])`,
@@ -887,7 +1116,16 @@ async function writeCheckpoints(
     report: {
       items: result.items,
       reconciliation: { ...result.reconciliation, mismatches: result.reconciliation.mismatches.slice(0, 20) },
-      purchaseStock: result.purchaseStock,
+      purchaseStock: {
+        ...result.purchaseStock,
+        erpKept: result.purchaseStock.erpKept.slice(0, 50),
+        erpKeptCount: result.purchaseStock.erpKept.length,
+        erpOnSheet: result.purchaseStock.erpOnSheet.slice(0, 50),
+        erpOnSheetCount: result.purchaseStock.erpOnSheet.length,
+        possibleDuplicates: result.purchaseStock.possibleDuplicates.slice(0, 50),
+        possibleDuplicatesCount: result.purchaseStock.possibleDuplicates.length,
+      },
+      erpRows: result.erpRows,
     },
   });
   await jsonBatch(
@@ -911,7 +1149,8 @@ function emptyResult(cfg: CategorySheetConfig, runId: string, dryRun: boolean): 
     status: 'SUCCESS', startedAt: new Date().toISOString(), durationMs: 0, tabs: [],
     items: { inSheet: 0, inserted: 0, updated: 0, noLongerInSheet: 0, negativeInSheet: 0, linkedToPurchaseItem: 0 },
     reconciliation: { checked: 0, matched: 0, mismatched: 0, mismatches: [] },
-    purchaseStock: { aligned: 0, negativeHeldAtZero: [], categoryChanged: 0, unitMismatches: [] },
+    purchaseStock: { aligned: 0, negativeHeldAtZero: [], categoryChanged: 0, unitMismatches: [], erpKept: [], erpOnSheet: [], possibleDuplicates: [] },
+    erpRows: emptyErpRows(),
     totalRowsRead: 0, validRecordsImported: 0, transactionsImported: 0, quarantinedRecords: 0,
   };
 }
@@ -928,6 +1167,21 @@ function tabReport(kind: TabSyncReport['kind'], tab: string, range: string, firs
  * from columns that may have moved, so the report keeps only how many rows were read.
  * Unlike the safety valve, "apply large changes" does not override this.
  */
+function allowClearedStockHeader(cfg: CategorySheetConfig, read: CategoryRead, mismatches: HeaderMismatch[]): boolean {
+  if (mismatches.length === 0 || !mismatches.every((m) => m.found === '')) return false;
+  const samples = read.stockMain.slice(1, 6).filter((r) => r && r.some((c) => c !== '' && c !== null && c !== undefined));
+  if (samples.length === 0) return false;
+  const s = cfg.stock;
+  return samples.every((r) => {
+    const code = r[s.codeCol];
+    const qty = r[s.qtyCol];
+    const weightOk = s.weightCol === undefined || typeof r[s.weightCol] === 'number';
+    const descOk = s.descCol === undefined || typeof r[s.descCol] === 'string';
+    const srOk = r[0] === '' || r[0] === null || r[0] === undefined || typeof r[0] === 'number';
+    return srOk && typeof code === 'string' && code.trim() !== '' && typeof qty === 'number' && weightOk && descOk;
+  });
+}
+
 function blockChangedLayout(report: TabSyncReport, mismatches: HeaderMismatch[], scope: string): void {
   if (mismatches.length === 0) return;
   Object.assign(report, {
@@ -939,7 +1193,7 @@ function blockChangedLayout(report: TabSyncReport, mismatches: HeaderMismatch[],
 }
 
 async function runCategory(category: InventoryCategory, opts: SyncOptions): Promise<CategorySyncResult> {
-  const cfg = INVENTORY_SHEETS[category];
+  let cfg = INVENTORY_SHEETS[category];
   const result = emptyResult(cfg, opts.runId ?? newRunId(), !!opts.dryRun);
   const started = Date.now();
 
@@ -956,7 +1210,12 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
   }
 
   let read: CategoryRead;
+  // An entry the ERP wrote before this instant must be on the sheet read now (erp-rows.ts).
+  const readAt = new Date();
   try {
+    // The live workbook, or the copy INVENTORY_SHEET_IDS names for it (a bench reading the test copies).
+    cfg = { ...cfg, spreadsheetId: inventorySpreadsheetId(category) };
+    result.spreadsheetId = cfg.spreadsheetId;
     read = await (opts.reader ?? readCategory)(cfg);
   } catch (err) {
     result.status = 'FAILED';
@@ -978,12 +1237,15 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
   const stock = parseStockTab(cfg.stock, read.stockMain, read.stockOpening, read.stockAdjustment);
   const stockCodes = new Set(stock.records.map((s) => s.codeKey));
   const countedMonths = new Set(financialYearMonths());
-  const movementParses = cfg.movements.map((m, i) => parseMovementTab(m, read.movements[i], { countedMonths, stockCodes }));
+  const movementParses = cfg.movements.map((m, i) =>
+    parseMovementTab(m, read.movements[i], { countedMonths, stockCodes, markerCol: markerColumn(category, m.tab) }));
   const adjustmentParse = parseAdjustmentTab(read.adjustments, { stockCodes });
   // Every tab's header row must still read as configured: with a column inserted, the
   // 'Inward FG ' rows were read with their item code as the quantity (found 2026-11-22).
+  const rawStockMismatches = stockHeaderMismatches(cfg.stock, read.stockMain, read.stockOpening, read.stockAdjustment);
+  const stockHeaderCleared = allowClearedStockHeader(cfg, read, rawStockMismatches);
   const layout = {
-    stock: stockHeaderMismatches(cfg.stock, read.stockMain, read.stockOpening, read.stockAdjustment),
+    stock: stockHeaderCleared ? [] : rawStockMismatches,
     movements: cfg.movements.map((m, i) => movementHeaderMismatches(m, read.movementHeaders?.[i] ?? [])),
     adjustment: adjustmentHeaderMismatches(cfg.adjustmentHeaders, read.adjustmentHeader ?? []),
   };
@@ -1004,6 +1266,7 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
       excluded: p.excluded, quarantined: p.quarantine.length,
       warnings: Object.keys(p.warnings).length ? p.warnings : undefined,
       firstRecord: describe(p.records[0]), lastRecord: describe(p.records[p.records.length - 1]),
+      erpRows: p.marked.length || undefined,
     });
     return r;
   });
@@ -1011,6 +1274,7 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
   Object.assign(adjustmentReport, {
     sourceRows: adjustmentParse.sourceRows, blankRows: adjustmentParse.blankRows, validRows: adjustmentParse.records.length,
     excluded: adjustmentParse.excluded, quarantined: adjustmentParse.quarantine.length,
+    erpRows: adjustmentParse.marked.length || undefined,
     firstRecord: describe(adjustmentParse.records[0]), lastRecord: describe(adjustmentParse.records[adjustmentParse.records.length - 1]),
   });
   blockChangedLayout(stockReport, layout.stock, 'from this tab or the other tabs of this sheet');
@@ -1045,11 +1309,23 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
         await applyMovements(tx, cfg, { tab: ADJUSTMENT_TAB.tab, slug: ADJUSTMENT_TAB.slug, txnType: ADJUSTMENT_TAB.txnType, kind: 'ADJUSTMENT' },
           adjustmentParse, itemIdByCode, adjustmentReport, result, opts);
       }
+      // Rows the ERP wrote confirm its own entries; edited or unknown ones are quarantined (migration 080).
+      const erpTabs: TabRead[] = [
+        ...cfg.movements.map((m, i) => ({ tab: m.tab, kind: 'MOVEMENT' as const, parse: movementParses[i], applied: !layoutChanged.has(m.tab) })),
+        { tab: ADJUSTMENT_TAB.tab, kind: 'ADJUSTMENT' as const, parse: adjustmentParse, applied: !layoutChanged.has(ADJUSTMENT_TAB.tab) },
+      ];
+      const sheetTotals = await sheetMovementTotals(tx, category);
+      const erpTotals = markedTotals(erpTabs);
+      const erp = await confirmErpRows(tx, category, cfg.spreadsheetId, erpTabs, {
+        readAt, runId: result.runId, counted: erpRowsCounted(stock, sheetTotals, erpTotals),
+      });
+      result.erpRows = erp.summary;
+      const candidates = [...allCandidates, ...erp.quarantine];
       // Its open quarantine entries stay open too: they are not "no longer in the sheet".
       result.quarantinedRecords = await applyQuarantine(
-        tx, category, result.tabs.map((t) => t.tab).filter((t) => !layoutChanged.has(t)), allCandidates, result.runId,
+        tx, category, result.tabs.map((t) => t.tab).filter((t) => !layoutChanged.has(t)), candidates, result.runId,
       );
-      await reconcileCategory(tx, cfg, stock, allCandidates, result);
+      await reconcileCategory(tx, cfg, stock, candidates, result, withErpRows(sheetTotals, erpTotals));
       await alignPurchaseStock(tx, cfg, stock, result, opts);
     }
     result.validRecordsImported = result.tabs.reduce((a, t) => a + (t.kind === 'STOCK' ? 0 : t.validRows), 0);
@@ -1129,6 +1405,14 @@ async function exclusive<T>(scope: string, runId: string, fn: () => Promise<T>, 
   } finally {
     activeRun = null;
   }
+}
+
+/**
+ * Runs `fn` while no inventory sync runs, and keeps one from starting meanwhile: the inventory sheet
+ * write-back (migration 080) never appends rows while the sync reads and applies the same workbooks.
+ */
+export function runInventoryExclusive<T>(scope: string, fn: () => Promise<T>): Promise<T> {
+  return exclusive(scope, newRunId(), fn, () => false);
 }
 
 /** One run id for every category of a run; an automatic run never applies large changes. */

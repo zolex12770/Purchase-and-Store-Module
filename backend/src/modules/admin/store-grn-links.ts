@@ -54,7 +54,9 @@ import { txQuery, type Queryable } from '../../db/index.js';
 import { dec, toAmount, toQty } from '../../domain/money.js';
 import { BusinessRuleError, ConflictError, NotFoundError, ServerError } from '../../core/errors.js';
 import { auditIn, type AuditActor } from '../../core/audit.js';
-import { recomputePoStatuses, resolveColumns, type ColumnMap } from '../google-sync/engine.js';
+import { parseSheetDateOrNull, recomputePoStatuses, resolveColumns, withImplicitColumns, type ColumnMap } from '../google-sync/engine.js';
+import { choosePoForGrn, fyKey, planFinancialYears } from '../google-sync/fy-rules.js';
+import { tryFinancialYearOf } from '../../domain/financial-year.js';
 
 /** The business sheet's tab the store GRNs were imported from. */
 export const STORE_GRN_TAB = 'GRN';
@@ -97,7 +99,9 @@ export const HOLD_REASONS = {
   SEVERAL_PO_LINES: 'The PO the tab names has more than one line for this item.',
   SUPPLIER_MISMATCH: "The PO the tab names is another supplier's, and the two supplier records are not confirmed as one company (sameSupplierPairs).",
   PO_AFTER_RECEIPT: `The PO the tab names is dated more than ${PO_AFTER_RECEIPT_DAYS} days after the GRN.`,
-  OVER_RECEIPT: 'With every receipt the tab assigns to that PO line, it would receive more than it ordered.',
+  // p8 (owner 3-Dec-2026): a receipt above the PO quantity is ALLOWED: it is linked and listed in
+  // overReceiptWarnings. This reason only describes holds recorded before that change.
+  OVER_RECEIPT: 'With every receipt the tab assigns to that PO line, it would receive more than it ordered (held before 3-Dec-2026; now linked with a warning).',
   GRN_PARTLY_HELD: 'Another line of its GRN is held, and a GRN is linked whole or not at all.',
 } as const;
 export type HoldReason = keyof typeof HOLD_REASONS;
@@ -123,6 +127,18 @@ export interface TabRow {
   itemDescription: string;
   /** The 'Po No' cell as written; '' and '-' name no PO. */
   poNo: string;
+  /** p8: the FY of the row's GRN (its GRN Date; fy-rules.ts planFinancialYears) and its 'P.o Date' cell. */
+  grnFy?: string | null;
+  grnDate?: string | null;
+  poDateRaw?: string;
+}
+
+/** p8: a PO line the tab's receipts take past its ordered quantity: linked all the same (owner 3-Dec-2026), listed as a WARNING. */
+export interface OverReceiptWarning {
+  severity: 'WARNING';
+  poNo: string; poLineId: number; lineNo: number; itemCode: string;
+  poQty: string; receivedQty: string; proposedQty: string; wouldReceive: string; receipts: number; grnLineIds: number[];
+  message: string;
 }
 
 interface LineRef {
@@ -210,8 +226,10 @@ export interface LinkPlan {
   supplierPairs: SupplierPair[];
   /** The reviewer's choices as applied; exclusions naming no unlinked POSTED line are listed apart. */
   review: { excludeGrnLineIds: number[]; excludedNotUnlinked: number[]; sameSupplierPairs: SupplierPairRef[] };
-  /** PO lines whose receipts were all held back as an over-receipt. */
+  /** PO lines the tab's receipts take past their ordered quantity (linked with a warning since p8). */
   overReceivedPoLines: number;
+  /** p8: each such PO line (WARNING): the receipts are linked, the excess is visible for review. */
+  overReceiptWarnings: OverReceiptWarning[];
   totals: {
     unlinkedLines: number;
     linkable: number;
@@ -301,6 +319,7 @@ function tabRowsOf(grid: string[][], columns: ColumnMap[]): { rows: TabRow[]; co
     const row: TabRow = {
       row: i + 2, grnNo: cell(r, 'grn_no'), itemCode: cell(r, 'item_code'),
       itemDescription: cell(r, 'item_description'), poNo: cell(r, 'po_no'),
+      grnDate: parseSheetDateOrNull(cell(r, 'date')), poDateRaw: cell(r, 'po_date'),
     };
     if (row.grnNo && row.itemCode) rows.push(row);
   });
@@ -308,10 +327,10 @@ function tabRowsOf(grid: string[][], columns: ColumnMap[]): { rows: TabRow[]; co
 }
 
 type GrnLineRow = {
-  id: number; grn_id: number; grn_no: string; grn_date: string; supplier_id: number; supplier_code: string; supplier_name: string;
+  id: number; grn_id: number; grn_no: string; grn_date: string; financial_year: string; supplier_id: number; supplier_code: string; supplier_name: string;
   item_id: number; item_code: string; item_description: string; grn_qty: string;
 };
-type PoHeaderRow = { id: number; po_no: string; key: string; status: string; po_date: string; supplier_id: number; supplier_name: string };
+type PoHeaderRow = { id: number; po_no: string; key: string; status: string; po_date: string; supplier_id: number; supplier_name: string; financial_year: string };
 type PoLineRow = {
   po_line_id: number; po_id: number; line_no: number; item_id: number; item_code: string; item_description: string;
   po_qty: string; received_qty: string; is_closed: boolean;
@@ -367,17 +386,30 @@ export async function planStoreGrnLinks(
   if (!mapping) {
     throw BusinessRuleError(`The Google sync has no column mapping for the ${STORE_GRN_TAB} tab, so the tab cannot be read. Nothing was linked.`);
   }
-  const tab = tabRowsOf(grid, Array.isArray(mapping.column_map) ? mapping.column_map : []);
+  // p8: the GRN tab's implicit 'P.o Date' (rule R2) is read as the sync reads it.
+  const tab = tabRowsOf(grid, withImplicitColumns('grns', Array.isArray(mapping.column_map) ? mapping.column_map : []));
+  // p8: GRN numbers restart every 1 April: each tab row is the GRN of (FY of its GRN Date, number).
+  {
+    const erpFys = new Map<string, Set<string>>();
+    for (const g of await run<{ no: string; fy: string }>('SELECT upper(grn_no) AS no, financial_year AS fy FROM grn_headers', [])) {
+      const s = erpFys.get(g.no) ?? new Set<string>();
+      s.add(g.fy);
+      erpFys.set(g.no, s);
+    }
+    const plan = planFinancialYears(tab.rows.map((r) => ({ no: U(r.grnNo), date: r.grnDate ?? null })), erpFys);
+    tab.rows.forEach((r, i) => { r.grnFy = plan.fy[i] ?? null; });
+  }
   const review = normaliseReview(opts);
   const excluded = new Set(review.excluded);
   const confirmedSame = new Set(review.pairs.map((p) => pairKey(p.grnSupplierId, p.poSupplierId)));
 
   // 1. The receipts without a PO, with their GRN's supplier and date.
   const lines = await run<GrnLineRow>(
-    `SELECT gl.id, gl.grn_id, gh.grn_no, to_char(gh.grn_date, 'YYYY-MM-DD') AS grn_date, gh.supplier_id, s.supplier_code, s.supplier_name,
+    `SELECT gl.id, gl.grn_id, gh.grn_no, to_char(gh.grn_date, 'YYYY-MM-DD') AS grn_date, gh.financial_year, gh.supplier_id, s.supplier_code, s.supplier_name,
             gl.item_id, gl.item_code, gl.item_description, gl.grn_qty::text AS grn_qty
        FROM grn_lines gl JOIN grn_headers gh ON gh.id = gl.grn_id JOIN suppliers s ON s.id = gh.supplier_id
-      WHERE gl.po_line_id IS NULL AND gh.status = 'POSTED'
+      -- a line removed from its GRN (migration 147) is not a receipt: never matched nor linked
+      WHERE gl.po_line_id IS NULL AND gh.status = 'POSTED' AND gl.voided_at IS NULL
       ORDER BY gl.id${opts.lock ? ' FOR UPDATE OF gl' : ''}`,
     [],
   );
@@ -401,8 +433,9 @@ export async function planStoreGrnLinks(
   }
   const resolved = (r: TabRow) => byCode.get(U(r.itemCode)) ?? byText.get(L(r.itemDescription || r.itemCode)) ?? null;
 
+  // p8: keyed '<FY>|<GRN NO>' (fyKey): a row describes the GRN of its own FY only.
   const rowsByGrn = new Map<string, TabRow[]>();
-  for (const r of tab.rows) addTo(rowsByGrn, U(r.grnNo), r);
+  for (const r of tab.rows) addTo(rowsByGrn, fyKey(r.grnFy, U(r.grnNo)), r);
   // The engine's GRN-tab match of a row to an ERP line of the same GRN number.
   const rowNamesLine = (r: TabRow, l: GrnLineRow) =>
     resolved(r) === Number(l.item_id) || U(l.item_code) === U(r.itemCode) || L(l.item_description) === L(r.itemCode)
@@ -416,7 +449,7 @@ export async function planStoreGrnLinks(
   // 3. What the tab says about each line.
   const named: Array<{ ref: LineRef; line: GrnLineRow; rows: TabRow[]; poKey: string; poNo: string }> = [];
   for (const l of lines) {
-    const rows = (rowsByGrn.get(U(l.grn_no)) ?? []).filter((r) => rowNamesLine(r, l));
+    const rows = (rowsByGrn.get(fyKey(l.financial_year, U(l.grn_no))) ?? []).filter((r) => rowNamesLine(r, l));
     const ref: LineRef = {
       grnLineId: Number(l.id), grnId: Number(l.grn_id), grnNo: l.grn_no, itemCode: l.item_code,
       grnQty: toQty(l.grn_qty), tabRows: rows.map((r) => r.row),
@@ -454,7 +487,8 @@ export async function planStoreGrnLinks(
 
   // 4. The POs named, with their supplier and date, and their lines with what they have received so far.
   const poHeaders = named.length === 0 ? [] : await run<PoHeaderRow>(
-    `SELECT h.id, h.po_no, upper(trim(h.po_no)) AS key, h.status, to_char(h.po_date, 'YYYY-MM-DD') AS po_date, h.supplier_id, s.supplier_name
+    `SELECT h.id, h.po_no, upper(trim(h.po_no)) AS key, h.status, to_char(h.po_date, 'YYYY-MM-DD') AS po_date, h.supplier_id, s.supplier_name,
+            h.financial_year
        FROM purchase_order_headers h JOIN suppliers s ON s.id = h.supplier_id
       WHERE upper(trim(h.po_no)) = ANY($1::text[]) ORDER BY h.id`,
     [[...new Set(named.map((n) => n.poKey))]],
@@ -481,14 +515,28 @@ export async function planStoreGrnLinks(
   const supplierPairs = new Map<string, SupplierPair>();
   const placeholderLines = new Set<number>();
   for (const n of named) {
-    const found = posByKey.get(n.poKey) ?? [];
+    let found = posByKey.get(n.poKey) ?? [];
     if (found.length === 0) {
       hold(n.ref, 'PO_NOT_IN_ERP', `The tab names ${n.poNo}, which is not in the ERP.`, { poNos: [n.poNo] });
       continue;
     }
     if (found.length > 1) {
-      hold(n.ref, 'SEVERAL_POS', `The tab names ${n.poNo}, which matches ${found.map((h) => h.po_no).join(', ')} in the ERP.`, { poNos: [n.poNo] });
-      continue;
+      // p8 rule R2 (fy-rules.ts choosePoForGrn) BEFORE SEVERAL_POS: the number names the PO of the
+      // FY its rows' 'P.o Date' gives, else the latest dated no later than the GRN + 30 days that holds the item.
+      const poDates = [...new Set(n.rows.map((r) => r.poDateRaw ?? '').filter(Boolean))];
+      const poDateFys = [...new Set(poDates.map((d) => tryFinancialYearOf(parseSheetDateOrNull(d))).filter((f): f is string => f !== null))];
+      const ids = new Set([Number(n.line.item_id), ...n.rows.map(resolved).filter((id): id is number => id !== null)]);
+      const codes = new Set([n.line.item_code, ...n.rows.map((r) => r.itemCode)].map(U).filter(Boolean));
+      const choice = choosePoForGrn(found.map((h) => ({
+        id: Number(h.id), poNo: h.po_no, fy: h.financial_year, poDate: h.po_date,
+        holdsItem: (linesByPo.get(Number(h.id)) ?? []).some((pl) => ids.has(Number(pl.item_id)) || codes.has(U(pl.item_code))),
+      })), poDates[0] ?? null, poDateFys.length === 1 ? poDateFys[0]! : null, n.line.grn_date);
+      if (!('po' in choice)) {
+        hold(n.ref, 'SEVERAL_POS', `The tab names ${n.poNo}, which matches ${found.map((h) => `${h.po_no} (FY ${h.financial_year})`).join(', ')} in the ERP`
+          + `${'message' in choice ? `; it ${choice.message}` : '.'}`, { poNos: [n.poNo] });
+        continue;
+      }
+      found = found.filter((h) => Number(h.id) === choice.po.id);
     }
     const header = found[0]!;
     // The statuses assertGrnReceiptAllowed refuses: a link to a short-closed PO went
@@ -567,23 +615,24 @@ export async function planStoreGrnLinks(
   const linkable: PlannedLink[] = [];
   const checked: Array<[number, string, string]> = [];
   let overReceivedPoLines = 0;
+  const overReceiptWarnings: OverReceiptWarning[] = [];
   for (const [poLineId, group] of byPoLine) {
     const { header, poLine } = group[0]!;
     const proposed = group.reduce((s, c) => s.plus(dec(c.ref.grnQty)), dec(0));
     const would = dec(poLine.received_qty).plus(proposed);
     checked.push([poLineId, toQty(poLine.po_qty), toQty(poLine.received_qty)]);
     if (would.greaterThan(dec(poLine.po_qty).plus(OVER_RECEIPT_TOLERANCE))) {
+      // p8 (owner 3-Dec-2026): GRN qty > PO qty is allowed. The receipts are linked; the excess
+      // is listed as a WARNING (it used to hold every receipt of the line as OVER_RECEIPT).
       overReceivedPoLines += 1;
-      const figures = {
-        poNo: header.po_no, poLineId, lineNo: Number(poLine.line_no), poQty: toQty(poLine.po_qty),
-        receivedQty: toQty(poLine.received_qty), proposedQty: toQty(proposed), wouldReceive: toQty(would), receipts: group.length,
-      };
-      for (const c of group) {
-        hold(c.ref, 'OVER_RECEIPT', `${header.po_no} line ${figures.lineNo} (${poLine.item_code}) ordered ${figures.poQty} and has received `
-          + `${figures.receivedQty}; the ${group.length} receipt(s) the tab assigns to it total ${figures.proposedQty}, which would make ${figures.wouldReceive}.`,
-        { poNos: [header.po_no], poLine: figures });
-      }
-      continue;
+      overReceiptWarnings.push({
+        severity: 'WARNING', poNo: header.po_no, poLineId, lineNo: Number(poLine.line_no), itemCode: poLine.item_code,
+        poQty: toQty(poLine.po_qty), receivedQty: toQty(poLine.received_qty), proposedQty: toQty(proposed), wouldReceive: toQty(would),
+        receipts: group.length, grnLineIds: group.map((c) => c.ref.grnLineId),
+        message: `${header.po_no} line ${Number(poLine.line_no)} (${poLine.item_code}) ordered ${toQty(poLine.po_qty)} and has received `
+          + `${toQty(poLine.received_qty)}; the ${group.length} receipt(s) the tab assigns to it total ${toQty(proposed)}, which makes `
+          + `${toQty(would)}: more than ordered, linked as received (GRN quantity above the PO quantity is allowed).`,
+      });
     }
     for (const c of group) {
       linkable.push({ ...c.ref, poId: Number(header.id), poNo: header.po_no, poLineId, poLineNo: Number(poLine.line_no) });
@@ -625,7 +674,8 @@ export async function planStoreGrnLinks(
     `SELECT gh.id AS grn_id, gh.po_id AS header_po_id, hp.po_no AS header_po_no, pol.po_id
        FROM grn_headers gh
        LEFT JOIN purchase_order_headers hp ON hp.id = gh.po_id
-       LEFT JOIN grn_lines gl ON gl.grn_id = gh.id AND gl.po_line_id IS NOT NULL
+       -- as updatePostedGrn: a line removed from its GRN (migration 147) names no PO for the header
+       LEFT JOIN grn_lines gl ON gl.grn_id = gh.id AND gl.po_line_id IS NOT NULL AND gl.voided_at IS NULL
        LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
       WHERE gh.id = ANY($1::bigint[])${opts.lock ? ' FOR UPDATE OF gh' : ''}`,
     [grnIds],
@@ -717,6 +767,7 @@ export async function planStoreGrnLinks(
       sameSupplierPairs: review.pairs,
     },
     overReceivedPoLines,
+    overReceiptWarnings: overReceiptWarnings.filter((w) => links.some((l) => l.poLineId === w.poLineId)),
     totals: {
       unlinkedLines: lines.length,
       linkable: links.length,
@@ -760,6 +811,7 @@ export function describeLinkPlan(plan: LinkPlan) {
     review: plan.review,
     totals: plan.totals,
     overReceivedPoLines: plan.overReceivedPoLines,
+    overReceiptWarnings: plan.overReceiptWarnings,
     reasons: HOLD_REASONS,
     poStatusCounts: plan.poStatusCounts,
     statusTransitions: statusTransitions(plan),
@@ -968,15 +1020,18 @@ export async function applyStoreGrnLinks(
   // more than it ordered, no linked GRN is left with a line on no PO line or with a
   // header other than its lines' one PO, and every affected PO carries the status the
   // dry run showed.
+  // p8: a PO line the plan listed as an allowed over-receipt (overReceiptWarnings) is expected above its quantity.
+  const warned = new Set(plan.overReceiptWarnings.map((w) => w.poLineId));
   const over = await run<{ po_no: string; line_no: number; po_qty: string; received_qty: string }>(
     `SELECT po_no, line_no, po_qty::text AS po_qty, received_qty::text AS received_qty FROM v_po_line_balance
       WHERE po_line_id = ANY($1::bigint[]) AND received_qty > po_qty + $2::numeric`,
-    [[...new Set(plan.links.map((l) => l.poLineId))], OVER_RECEIPT_TOLERANCE.toString()],
+    [[...new Set(plan.links.map((l) => l.poLineId))].filter((id) => !warned.has(id)), OVER_RECEIPT_TOLERANCE.toString()],
   );
   const partial = await run<{ grn_no: string }>(
     `SELECT gh.grn_no
        FROM grn_headers gh
-       JOIN grn_lines gl ON gl.grn_id = gh.id
+       -- a line removed from its GRN (migration 147) is neither left unlinked nor names the header PO
+       JOIN grn_lines gl ON gl.grn_id = gh.id AND gl.voided_at IS NULL
        LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
       WHERE gh.id = ANY($1::bigint[])
       GROUP BY gh.id, gh.grn_no, gh.po_id
@@ -1241,8 +1296,9 @@ async function latestLinkEntries(run: Run): Promise<Map<number, { kind: string; 
 export async function undoneLineIds(run: Run): Promise<number[]> {
   const ids = [...await latestLinkEntries(run)].filter(([, e]) => e.kind === 'undo').map(([id]) => id);
   if (ids.length === 0) return [];
+  // A line removed from its GRN (migration 147) is never linked (planStoreGrnLinks step 1): nothing to keep out.
   const rows = await run<{ id: number }>(
-    'SELECT id FROM grn_lines WHERE id = ANY($1::bigint[]) AND po_line_id IS NULL ORDER BY id', [ids],
+    'SELECT id FROM grn_lines WHERE id = ANY($1::bigint[]) AND po_line_id IS NULL AND voided_at IS NULL ORDER BY id', [ids],
   );
   return rows.map((r) => Number(r.id));
 }

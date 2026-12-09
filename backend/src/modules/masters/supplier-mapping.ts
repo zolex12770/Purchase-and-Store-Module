@@ -33,7 +33,9 @@ import {
   EXCEPTION_ASSESSMENTS, EXCEPTION_REASONS, EXCEPTION_STATUSES,
   type ExceptionAssessment, type ExceptionReason,
 } from '../google-sync/supplier-resolver.js';
-import { normalizeDocNo, resolveColumns, type ColumnMap } from '../google-sync/engine.js';
+import { normalizeDocNo, parseSheetDateOrNull, resolveColumns, withImplicitColumns, type ColumnMap } from '../google-sync/engine.js';
+import { choosePoForGrn, fyKey, planFinancialYears } from '../google-sync/fy-rules.js';
+import { currentFinancialYear, tryFinancialYearOf } from '../../domain/financial-year.js';
 
 /* ── Shared vocabulary ──────────────────────────────────────────────────────────────────────── */
 
@@ -154,7 +156,8 @@ export async function registerGrnSupplier(tx: Queryable, grnId: number, actorUse
       `SELECT DISTINCT p.po_no, p.supplier_id FROM grn_lines gl
          JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
          JOIN purchase_order_headers p ON p.id = pol.po_id
-        WHERE gl.grn_id = $1 ORDER BY p.po_no`,
+        -- a line removed from its GRN (migration 147) was not received against its PO
+        WHERE gl.grn_id = $1 AND gl.voided_at IS NULL ORDER BY p.po_no`,
       [grnId],
     );
     await recordSupplierException(tx, {
@@ -293,7 +296,18 @@ const evidenceMatchKind = (k: MatchKind): Evidence['matchKind'] | undefined =>
 
 /* ── Sheet reading for the scan ─────────────────────────────────────────────────────────────── */
 
-interface TabRow { row: number; name: string; docNo: string; poNo: string; code: string; gst: string; address: string; city: string; state: string }
+interface TabRow {
+  row: number; name: string; docNo: string; poNo: string; code: string; gst: string; address: string; city: string; state: string;
+  /** p8: the row's document date (no fallback) and its document's FY (planFinancialYears; null = not known). */
+  date: string | null; fy: string | null;
+  /** p8, GRN tab: the row's 'P.o Date' as written, and its FY (rule R2). */
+  poDateRaw: string; poFy: string | null;
+}
+/**
+ * byDoc: document rows by fyKey(FY, number) (p8: numbers restart every 1 April); the Supplier
+ * Master tab's rows by name. byPo: GRN tab rows by the PO number they name (FY by the P.o Date
+ * is on each row).
+ */
 interface TabData { sheet: string; rows: TabRow[]; byDoc: Map<string, TabRow[]>; byPo: Map<string, TabRow[]> }
 
 async function columnMapOf(sheet: string): Promise<ColumnMap[] | null> {
@@ -303,8 +317,14 @@ async function columnMapOf(sheet: string): Promise<ColumnMap[] | null> {
   return row?.column_map ?? null;
 }
 
-async function readTab(reader: SheetReader, sheet: string, docField: string | null): Promise<TabData> {
-  const columns = await columnMapOf(sheet);
+async function readTab(
+  reader: SheetReader, sheet: string, docField: string | null,
+  /** p8: number (normalised) -> the FYs the ERP holds it in, for rows with a blank date. */
+  erpFys: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
+): Promise<TabData> {
+  const mapped = await columnMapOf(sheet);
+  // The GRN tab's 'P.o Date' (the FY of the PO a row names) is read as the sync reads it.
+  const columns = mapped && docField === 'grn_no' ? withImplicitColumns('grns', mapped) : mapped;
   if (!columns) throw new Error(`the ERP has no column mapping for the ${sheet} tab (restart the backend so it is seeded)`);
   const grid = await reader(sheet);
   const header = (grid[0] ?? []).map((c) => String(c ?? '').trim());
@@ -328,12 +348,29 @@ async function readTab(reader: SheetReader, sheet: string, docField: string | nu
       address: cell(cells, 'address'),
       city: cell(cells, 'city'),
       state: cell(cells, 'state'),
+      date: docField ? parseSheetDateOrNull(cell(cells, 'date')) : null,
+      fy: null,
+      poDateRaw: docField === 'grn_no' ? cell(cells, 'po_date') : '',
+      poFy: null,
     };
+    row.poFy = tryFinancialYearOf(parseSheetDateOrNull(row.poDateRaw));
     if (!row.name && !row.docNo) return;
     data.rows.push(row);
-    if (row.docNo) (data.byDoc.get(row.docNo) ?? data.byDoc.set(row.docNo, []).get(row.docNo)!).push(row);
-    if (row.poNo && row.poNo !== '-') (data.byPo.get(row.poNo) ?? data.byPo.set(row.poNo, []).get(row.poNo)!).push(row);
   });
+  if (docField) {
+    // p8: the FY of each row's document, as the sync decides it (a tab without a date column:
+    // every such document was dated the day it was synced, so this FY).
+    const plan = planFinancialYears(data.rows.map((r) => ({ no: r.docNo, date: r.date })), erpFys,
+      index.has('date') ? null : currentFinancialYear());
+    data.rows.forEach((r, i) => { r.fy = plan.fy[i] ?? null; });
+  }
+  for (const row of data.rows) {
+    if (row.docNo) {
+      const k = fyKey(row.fy, row.docNo);
+      (data.byDoc.get(k) ?? data.byDoc.set(k, []).get(k)!).push(row);
+    }
+    if (row.poNo && row.poNo !== '-') (data.byPo.get(row.poNo) ?? data.byPo.set(row.poNo, []).get(row.poNo)!).push(row);
+  }
   return data;
 }
 
@@ -359,6 +396,9 @@ interface DocFact {
   sourceValue: string | null;
   /** GRN: the POs it receives against (header po_id and its lines). */
   poIds: number[];
+  /** p8: the document's financial year, and its date ('YYYY-MM-DD'). */
+  fy: string;
+  date: string;
 }
 
 interface OpenRow {
@@ -438,7 +478,7 @@ function classifyUnverified(
   let sourceRef: Record<string, unknown> = {};
 
   const ownTab = doc.type === 'PO' ? ctx.poTab : ctx.grnTab;
-  const ownRows = ownTab?.byDoc.get(normalizeDocNo(doc.no)) ?? [];
+  const ownRows = ownTab?.byDoc.get(fyKey(doc.fy, normalizeDocNo(doc.no))) ?? [];
   if (ownTab) {
     const names = namesOf(ownRows);
     sourceRef = { sheet: ownTab.sheet, rows: ownRows.map((r) => r.row), readAt: ctx.readAt };
@@ -512,7 +552,7 @@ function classifyUnverified(
     }
     // Store GRN tab rows naming this PO.
     if (ctx.grnTab) {
-      for (const n of namesOf(ctx.grnTab.byPo.get(normalizeDocNo(doc.no)) ?? [])) {
+      for (const n of namesOf(rowsNamingPo(ctx.grnTab, doc, ctx))) {
         const m = idx.match(n.name);
         const e: Evidence = {
           source: 'GRN_TAB', ref: GRN_TAB, row: n.rows[0], rows: n.rows, value: n.name,
@@ -574,17 +614,35 @@ function listedEvidence(r: TabRow): Evidence {
   };
 }
 
+/**
+ * p8: the ERP PO a GRN tab row names, by rule R2 (google-sync/fy-rules.ts): its number, the FY
+ * of its 'P.o Date' and the row's GRN date choose among the ERP POs of that number (one per FY).
+ * Null when the ERP holds none, or the row does not tell which.
+ */
+function poOfTabRow(r: TabRow, ctx: ScanContext): number | null {
+  if (!r.poNo || r.poNo === '-') return null;
+  const cands = (ctx.poIdsByNo.get(r.poNo) ?? []).map((id) => ctx.pos.get(id)!)
+    .map((p) => ({ id: p.id, poNo: p.no, fy: p.fy, poDate: p.date, holdsItem: true }));
+  const c = choosePoForGrn(cands, r.poDateRaw || null, r.poFy, r.date);
+  return 'po' in c ? c.po.id : null;
+}
+
+/** p8: the GRN tab rows that name this PO (its number, and its FY by rule R2). */
+function rowsNamingPo(tab: TabData, po: DocFact, ctx: ScanContext): TabRow[] {
+  return (tab.byPo.get(normalizeDocNo(po.no)) ?? []).filter((r) => poOfTabRow(r, ctx) === po.id);
+}
+
 /** The single ERP PO the GRN tab rows name in their Po No column, if exactly one. */
 function tabNamedPo(rows: TabRow[], ctx: ScanContext): number[] {
-  const named = [...new Set(rows.map((r) => r.poNo).filter((p) => p && p !== '-'))];
-  if (named.length !== 1) return [];
-  const id = ctx.poIdByNo.get(named[0]!);
-  return id ? [id] : [];
+  const named = [...new Set(rows.filter((r) => r.poNo && r.poNo !== '-').map((r) => poOfTabRow(r, ctx)))];
+  if (named.length !== 1 || named[0] == null) return [];
+  return [named[0]];
 }
 
 interface ScanContext {
   pos: Map<number, DocFact>;
-  poIdByNo: Map<string, number>;
+  /** p8: normalised PO number -> the ERP POs of that number (one per financial year). */
+  poIdsByNo: Map<string, number[]>;
   grnsOfPo: Map<number, DocFact[]>;
   poTab?: TabData;
   grnTab?: TabData;
@@ -618,7 +676,7 @@ function classifyVerified(doc: DocFact, idx: MasterIndex, ctx: ScanContext): Fin
   }
   const tab = doc.type === 'PO' ? ctx.poTab : ctx.grnTab;
   if (tab) {
-    const rows = tab.byDoc.get(normalizeDocNo(doc.no)) ?? [];
+    const rows = tab.byDoc.get(fyKey(doc.fy, normalizeDocNo(doc.no))) ?? [];
     const names = namesOf(rows);
     if (names.length === 1) {
       const n = names[0]!;
@@ -666,40 +724,56 @@ export async function buildFindings(reader: SheetReader | null): Promise<{
     gst: s.gst_no ?? '',
   })));
 
-  const poRows = await query<{ id: number; po_no: string; supplier_id: number; status: string; supplier_source_value: string | null }>(
-    'SELECT id, po_no, supplier_id, status, supplier_source_value FROM purchase_order_headers',
+  const poRows = await query<{ id: number; po_no: string; supplier_id: number; status: string; supplier_source_value: string | null; financial_year: string; po_date: string }>(
+    `SELECT id, po_no, supplier_id, status, supplier_source_value, financial_year, to_char(po_date, 'YYYY-MM-DD') AS po_date FROM purchase_order_headers`,
   );
-  const grnRows = await query<{ id: number; grn_no: string; supplier_id: number; status: string; po_id: number | null; supplier_source_value: string | null }>(
-    'SELECT id, grn_no, supplier_id, status, po_id, supplier_source_value FROM grn_headers',
+  const grnRows = await query<{ id: number; grn_no: string; supplier_id: number; status: string; po_id: number | null; supplier_source_value: string | null; financial_year: string; grn_date: string }>(
+    `SELECT id, grn_no, supplier_id, status, po_id, supplier_source_value, financial_year, to_char(grn_date, 'YYYY-MM-DD') AS grn_date FROM grn_headers`,
   );
+  // A line removed from its GRN (migration 147) no longer ties the GRN to that PO (evidence, grnsOfPo).
   const links = await query<{ grn_id: number; po_id: number }>(
-    `SELECT DISTINCT gl.grn_id, pol.po_id FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id`,
+    `SELECT DISTINCT gl.grn_id, pol.po_id FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+      WHERE gl.voided_at IS NULL`,
   );
   const poLinks = new Map<number, Set<number>>();
   for (const g of grnRows) if (g.po_id != null) (poLinks.get(Number(g.id)) ?? poLinks.set(Number(g.id), new Set()).get(Number(g.id))!).add(Number(g.po_id));
   for (const l of links) (poLinks.get(Number(l.grn_id)) ?? poLinks.set(Number(l.grn_id), new Set()).get(Number(l.grn_id))!).add(Number(l.po_id));
 
   const pos = new Map<number, DocFact>();
-  const poIdByNo = new Map<string, number>();
+  const poIdsByNo = new Map<string, number[]>();
   for (const p of poRows) {
-    const d: DocFact = { type: 'PO', id: Number(p.id), no: p.po_no, supplierId: Number(p.supplier_id), status: p.status, sourceValue: p.supplier_source_value, poIds: [] };
+    const d: DocFact = {
+      type: 'PO', id: Number(p.id), no: p.po_no, supplierId: Number(p.supplier_id), status: p.status, sourceValue: p.supplier_source_value, poIds: [],
+      fy: p.financial_year, date: p.po_date,
+    };
     pos.set(d.id, d);
-    poIdByNo.set(normalizeDocNo(p.po_no), d.id);
+    const k = normalizeDocNo(p.po_no);
+    (poIdsByNo.get(k) ?? poIdsByNo.set(k, []).get(k)!).push(d.id);
   }
   const grns: DocFact[] = grnRows.map((g) => ({
     type: 'GRN', id: Number(g.id), no: g.grn_no, supplierId: Number(g.supplier_id), status: g.status,
     sourceValue: g.supplier_source_value, poIds: [...(poLinks.get(Number(g.id)) ?? [])].sort((a, b) => a - b),
+    fy: g.financial_year, date: g.grn_date,
   }));
+  /** p8: number -> the FYs the ERP holds it in (a tab row with a blank date takes the only one). */
+  const fysOf = (docs: Iterable<DocFact>) => {
+    const m = new Map<string, Set<string>>();
+    for (const d of docs) {
+      const k = normalizeDocNo(d.no);
+      (m.get(k) ?? m.set(k, new Set()).get(k)!).add(d.fy);
+    }
+    return m;
+  };
   const grnsOfPo = new Map<number, DocFact[]>();
   for (const g of grns) for (const pid of g.poIds) (grnsOfPo.get(pid) ?? grnsOfPo.set(pid, []).get(pid)!).push(g);
 
-  const ctx: ScanContext = { pos, poIdByNo, grnsOfPo, readAt: new Date().toISOString() };
+  const ctx: ScanContext = { pos, poIdsByNo, grnsOfPo, readAt: new Date().toISOString() };
   const tabsRead: string[] = [];
   const errors: string[] = [];
   if (reader) {
-    const attempt = async (sheet: string, field: string | null): Promise<TabData | undefined> => {
+    const attempt = async (sheet: string, field: string | null, erpFys?: Map<string, Set<string>>): Promise<TabData | undefined> => {
       try {
-        const t = await readTab(reader, sheet, field);
+        const t = await readTab(reader, sheet, field, erpFys);
         tabsRead.push(sheet);
         return t;
       } catch (err) {
@@ -707,8 +781,8 @@ export async function buildFindings(reader: SheetReader | null): Promise<{
         return undefined;
       }
     };
-    ctx.poTab = await attempt(PO_TAB, 'po_no');
-    ctx.grnTab = await attempt(GRN_TAB, 'grn_no');
+    ctx.poTab = await attempt(PO_TAB, 'po_no', fysOf(pos.values()));
+    ctx.grnTab = await attempt(GRN_TAB, 'grn_no', fysOf(grns));
     const st = await attempt(SUPPLIER_TAB, null);
     if (st) {
       // The Supplier Master tab is looked up by name.
@@ -967,7 +1041,7 @@ export async function getException(id: number) {
          FROM grn_headers g JOIN suppliers s ON s.id = g.supplier_id
         WHERE g.po_id = $1
            OR EXISTS (SELECT 1 FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
-                       WHERE gl.grn_id = g.id AND pol.po_id = $1)
+                       WHERE gl.grn_id = g.id AND pol.po_id = $1 AND gl.voided_at IS NULL) -- a removed line (migration 147) links nothing
         ORDER BY g.grn_date, g.id`,
       [r.po_id],
     )
@@ -978,7 +1052,8 @@ export async function getException(id: number) {
               (SELECT x.id FROM supplier_mapping_exceptions x WHERE x.po_id = p.id AND x.status = 'OPEN') AS open_exception_id
          FROM purchase_order_headers p JOIN suppliers s ON s.id = p.supplier_id
         WHERE p.id = (SELECT po_id FROM grn_headers WHERE id = $1)
-           OR p.id IN (SELECT pol.po_id FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id WHERE gl.grn_id = $1)
+           OR p.id IN (SELECT pol.po_id FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+                        WHERE gl.grn_id = $1 AND gl.voided_at IS NULL) -- a removed line (migration 147) links nothing
         ORDER BY p.po_no`,
       [r.grn_id],
     )
@@ -1058,27 +1133,28 @@ async function lockDocument(tx: Queryable, type: DocumentType, id: number): Prom
 
 interface Follower { id: number; grn_no: string; supplier_id: number; status: string }
 
-/** The GRNs of a PO: header po_id, or a line received against one of its lines. */
+/** The GRNs of a PO: header po_id, or a line received against one of its lines (a removed line, migration 147, is not). */
 async function grnsOfPo(tx: Queryable, poId: number): Promise<Follower[]> {
   return (await txQuery<Follower>(
     tx,
     `SELECT g.id, g.grn_no, g.supplier_id, g.status FROM grn_headers g
       WHERE g.po_id = $1
          OR EXISTS (SELECT 1 FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
-                     WHERE gl.grn_id = g.id AND pol.po_id = $1)
+                     WHERE gl.grn_id = g.id AND pol.po_id = $1 AND gl.voided_at IS NULL)
       ORDER BY g.id`,
     [poId],
   )).map((g) => ({ ...g, id: Number(g.id), supplier_id: Number(g.supplier_id) }));
 }
 
-/** The POs a GRN receives against (header po_id and its lines), with their suppliers. */
+/** The POs a GRN receives against (header po_id and its lines, a removed line excepted: migration 147), with their suppliers. */
 async function posOfGrn(tx: Queryable, grnId: number): Promise<{ id: number; po_no: string; supplier_id: number; verification_status: Verification; supplier_code: string; supplier_name: string }[]> {
   return (await txQuery<{ id: number; po_no: string; supplier_id: number; verification_status: Verification; supplier_code: string; supplier_name: string }>(
     tx,
     `SELECT DISTINCT p.id, p.po_no, p.supplier_id, s.verification_status, s.supplier_code, s.supplier_name
        FROM purchase_order_headers p JOIN suppliers s ON s.id = p.supplier_id
       WHERE p.id = (SELECT po_id FROM grn_headers WHERE id = $1)
-         OR p.id IN (SELECT pol.po_id FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id WHERE gl.grn_id = $1)
+         OR p.id IN (SELECT pol.po_id FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+                      WHERE gl.grn_id = $1 AND gl.voided_at IS NULL)
       ORDER BY p.po_no`,
     [grnId],
   )).map((p) => ({ ...p, id: Number(p.id), supplier_id: Number(p.supplier_id) }));
@@ -1638,12 +1714,13 @@ const DOC_SUPPLIER = `(
   UNION ALL
   SELECT 'GRN', g.id, g.grn_no, g.supplier_id FROM grn_headers g)`;
 
+// A line removed from its GRN (migration 147) no longer pairs the GRN with that PO.
 const GRN_PO = `(
   SELECT g.id AS grn_id, g.grn_no, g.supplier_id AS grn_supplier, p.id AS po_id, p.po_no, p.supplier_id AS po_supplier
     FROM grn_headers g JOIN purchase_order_headers p ON p.id = g.po_id
   UNION
   SELECT g.id, g.grn_no, g.supplier_id, p.id, p.po_no, p.supplier_id
-    FROM grn_headers g JOIN grn_lines gl ON gl.grn_id = g.id
+    FROM grn_headers g JOIN grn_lines gl ON gl.grn_id = g.id AND gl.voided_at IS NULL
     JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
     JOIN purchase_order_headers p ON p.id = pol.po_id)`;
 

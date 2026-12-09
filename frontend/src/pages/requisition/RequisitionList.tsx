@@ -16,15 +16,19 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Plus, CheckCircle2, XCircle, RotateCcw, PackageCheck, Printer, Download, ExternalLink } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
-import { useDownload } from '../../lib/useDownload';
+import { useDownload, listExportPath } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
+import { canPermanentlyDelete } from '../../lib/permanentDelete';
 import { mayApproveRequisition, mayDecideRequisition } from '../../lib/requisitionAccess';
-import { useFilters, type FilterState } from '../../lib/useFilters';
+import { useFilters, filterIdentity, type FilterState } from '../../lib/useFilters';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge, ConfirmDialog, Select } from '../../components/ui';
+import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
+import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
 import { RequisitionSubRow } from '../../components/DocumentSubRows';
 import { StatTile } from '../../components/KpiCard';
 import { qty, formatDate, count, text } from '../../lib/format';
@@ -40,6 +44,9 @@ interface RequisitionRow {
   employee_code: string;
   requester_user_id: number | null;
   hod_user_id: number | null;
+  created_by?: number | null;
+  /** Server: the signed-in viewer may approve / reject / return this row (owner rule 2026-12-01). */
+  viewer_may_decide?: boolean;
   department_name: string | null;
   hod_name: string | null;
   machine_name: string | null;
@@ -70,6 +77,7 @@ interface DashboardSummary {
   totalIssuedQty: string;
   totalPendingQty: string;
   totalExcessQty: string;
+  byUom?: UomTotalRow[];
 }
 
 const STATUS_TABS = [
@@ -80,6 +88,8 @@ const STATUS_TABS = [
   { key: 'RETURNED', label: 'Returned' },
   { key: 'PARTIALLY_ISSUED', label: 'Partially Issued' },
   { key: 'FULLY_ISSUED', label: 'Fully Issued' },
+  // p3-invsync: complete with a short-closed line (docs/CLOSE_LOGIC_REQUISITION.md)
+  { key: 'CLOSED', label: 'Closed' },
   { key: 'REJECTED', label: 'Rejected' },
   { key: 'CANCELLED', label: 'Cancelled' },
 ];
@@ -99,13 +109,15 @@ export type RequisitionScope = 'mine' | 'hod-pending' | 'store-queue' | undefine
 const SCOPE_META: Record<string, { title: string; subtitle: string; empty: string }> = {
   '': { title: 'Requisition', subtitle: 'Material requests, their HOD approval status and store issue progress', empty: 'No requisitions match the current filters.' },
   mine: { title: 'My Requisitions', subtitle: 'Requisitions you have raised, and their approval / issue status', empty: 'You have not raised any requisitions yet.' },
-  'hod-pending': { title: 'Requisitions Waiting for Approval', subtitle: 'Requisitions from your department awaiting your decision', empty: 'Nothing is waiting on your approval right now.' },
+  'hod-pending': { title: 'Requisitions Waiting for Approval', subtitle: 'Requisitions from every department awaiting an HOD decision', empty: 'Nothing is waiting on your approval right now.' },
   'store-queue': { title: 'Material to Issue', subtitle: 'HOD-approved requisitions ready for material issue', empty: 'No approved requisitions are awaiting issue right now.' },
 };
 
 export default function RequisitionList({ scope }: { scope?: RequisitionScope }) {
   const navigate = useNavigate();
   const { can, user, isSuperAdmin } = useAuth();
+  // p7-del: Admin / Super Admin see the permanent delete (lib/permanentDelete.ts).
+  const isAdmin = canPermanentlyDelete(can);
   const viewer = { id: user?.id, isSuperAdmin };
   const toast = useToast();
   const download = useDownload();
@@ -114,6 +126,7 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
 
   const [action, setAction] = useState<{ row: RequisitionRow; kind: 'approve' | 'reject' | 'return' } | null>(null);
   const [reason, setReason] = useState('');
+  const [softCopy, setSoftCopy] = useState<{ id: number; docNo: string } | null>(null);
 
   const meta = SCOPE_META[scope ?? ''] ?? SCOPE_META[''];
   const showStatusTabs = scope === undefined || scope === 'mine';
@@ -128,21 +141,25 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
     status: filters.status, hodStatus: filters.hodStatus, storeStatus: filters.storeStatus,
     dateFrom: filters.dateFrom, dateTo: filters.dateTo,
     departmentId: filters.departmentId, costCentreId: filters.costCentreId, machineId: filters.machineId,
-    itemId: filters.itemId,
+    itemId: filters.itemId, uomId: filters.uomId,
     userId: filters.userId,
-    requesterId: filters.userId || filters.requesterId,
+    requesterUserId: filters.requesterUserId,
+    requesterId: filters.requesterUserId || filters.requesterId,
     hodId: filters.hodId,
     view: scope,
     // A KPI card's scope (Total Requisitions, the quantity totals): every one but cancelled.
     excludeCancelled: filters.excludeCancelled,
+    // Owner, 2-Dec (common filters): requisition number.
+    docNo: filters.docNo,
   });
 
   const summaryQuery = qs({
     dateFrom: filters.dateFrom, dateTo: filters.dateTo,
     departmentId: filters.departmentId, costCentreId: filters.costCentreId, machineId: filters.machineId,
-    itemId: filters.itemId,
+    itemId: filters.itemId, uomId: filters.uomId,
     userId: filters.userId,
-    requesterId: filters.userId || filters.requesterId,
+    requesterUserId: filters.requesterUserId,
+    requesterId: filters.requesterUserId || filters.requesterId,
     hodId: filters.hodId,
   });
 
@@ -157,6 +174,7 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
         totalIssuedQty: number;
         totalPendingQty: number;
         totalExcessQty: number;
+        byUom?: UomTotalRow[];
       };
     }>(`/requisitions${query}`),
   });
@@ -244,12 +262,12 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
       ),
     },
     {
-      key: 'actions', header: '', align: 'right', locked: true, width: '120px',
+      key: 'actions', header: '', align: 'right', locked: true, width: isAdmin ? '152px' : '120px',
       render: (r) => (
         <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
-          {/* Only this requisition's HOD (or a Super Admin) decides it; every employee
-              holds requisition.approve, so the permission alone offered the decision on
-              every pending row, and the server refused it (403). */}
+          {/* Any approver decides a requisition someone else raised; their own only an HOD, Admin or
+              Super Admin (the server says which rows: viewer_may_decide). Every employee holds
+              requisition.approve, so the permission alone would offer decisions the server refuses. */}
           {r.status === 'PENDING_APPROVAL' && can('requisition.approve') && mayDecideRequisition(r, viewer) && (
             <>
               {mayApproveRequisition(r, viewer) && (
@@ -270,6 +288,10 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
               <PackageCheck size={14} style={{ color: 'var(--success-600)' }} />
             </Button>
           )}
+          <Button variant="ghost" size="sm" title="Preview / Print / Download PDF" onClick={() => setSoftCopy({ id: r.id, docNo: r.requisition_no })}>
+            <Printer size={13} />
+          </Button>
+          <PermanentDeleteButton type="requisition" id={r.id} docNo={r.requisition_no} invalidate={[['requisitions']]} size="sm" />
           <Button variant="ghost" size="sm" title="Open Requisition" onClick={() => navigate(`/requisitions/${r.id}`)}>
             <ExternalLink size={13} />
           </Button>
@@ -314,19 +336,19 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
           <StatTile label="Awaiting Store Issue" value={String(dashboard.data.awaitingStoreIssue)} tone="info" onClick={() => navigate('/requisitions/store-queue')} />
           <StatTile label="Partially Issued" value={String(dashboard.data.partiallyIssued)} tone="warning" onClick={() => goFiltered({ status: ['PARTIALLY_ISSUED'] })} />
           <StatTile label="Fully Issued" value={String(dashboard.data.fullyIssued)} tone="success" onClick={() => goFiltered({ status: ['FULLY_ISSUED'] })} />
-          <StatTile label="Total Requested Qty" value={qty(dashboard.data.totalRequestedQty)} />
-          <StatTile label="Total Issued Qty" value={qty(dashboard.data.totalIssuedQty)} tone="success" />
-          <StatTile label="Current Pending Qty" value={qty(dashboard.data.totalPendingQty)} tone={Number(dashboard.data.totalPendingQty) > 0 ? 'warning' : 'default'} />
-          <StatTile label="Over-Issued Qty" value={qty(dashboard.data.totalExcessQty)} tone={Number(dashboard.data.totalExcessQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Total Requested Qty" value={dashboard.data.byUom?.length ? formatUomTotals(dashboard.data.byUom, 'requestedQty') : qty(dashboard.data.totalRequestedQty)} sub={formatUomTooltip(dashboard.data.byUom, 'requestedQty')} />
+          <StatTile label="Total Issued Qty" value={dashboard.data.byUom?.length ? formatUomTotals(dashboard.data.byUom, 'issuedQty') : qty(dashboard.data.totalIssuedQty)} sub={formatUomTooltip(dashboard.data.byUom, 'issuedQty')} tone="success" />
+          <StatTile label="Current Pending Qty" value={dashboard.data.byUom?.length && Number(dashboard.data.totalPendingQty) > 0 ? formatUomTotals(dashboard.data.byUom, 'pendingQty') : qty(dashboard.data.totalPendingQty)} sub={formatUomTooltip(dashboard.data.byUom, 'pendingQty')} tone={Number(dashboard.data.totalPendingQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Over-Issued Qty" value={dashboard.data.byUom?.length && Number(dashboard.data.totalExcessQty) > 0 ? formatUomTotals(dashboard.data.byUom, 'excessQty') : qty(dashboard.data.totalExcessQty)} sub={formatUomTooltip(dashboard.data.byUom, 'excessQty')} tone={Number(dashboard.data.totalExcessQty) > 0 ? 'warning' : 'default'} />
         </div>
       ) : list.data?.meta.totals ? (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
           <StatTile label="Requisitions" value={count(list.data.meta.totals.requisitionCount)} />
           <StatTile label="Line Items" value={count(list.data.meta.totals.lineCount)} />
-          <StatTile label="Requested Qty" value={qty(list.data.meta.totals.totalRequestedQty)} />
-          <StatTile label="Issued Qty" value={qty(list.data.meta.totals.totalIssuedQty)} tone="success" />
-          <StatTile label="Pending Qty" value={qty(list.data.meta.totals.totalPendingQty)} tone={list.data.meta.totals.totalPendingQty > 0 ? 'warning' : 'default'} />
-          <StatTile label="Over-Issued Qty" value={qty(list.data.meta.totals.totalExcessQty)} tone={list.data.meta.totals.totalExcessQty > 0 ? 'warning' : 'default'} />
+          <StatTile label="Requested Qty" value={list.data.meta.totals.byUom?.length ? formatUomTotals(list.data.meta.totals.byUom, 'requestedQty') : qty(list.data.meta.totals.totalRequestedQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'requestedQty')} />
+          <StatTile label="Issued Qty" value={list.data.meta.totals.byUom?.length ? formatUomTotals(list.data.meta.totals.byUom, 'issuedQty') : qty(list.data.meta.totals.totalIssuedQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'issuedQty')} tone="success" />
+          <StatTile label="Pending Qty" value={list.data.meta.totals.byUom?.length && list.data.meta.totals.totalPendingQty > 0 ? formatUomTotals(list.data.meta.totals.byUom, 'pendingQty') : qty(list.data.meta.totals.totalPendingQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'pendingQty')} tone={list.data.meta.totals.totalPendingQty > 0 ? 'warning' : 'default'} />
+          <StatTile label="Over-Issued Qty" value={list.data.meta.totals.byUom?.length && list.data.meta.totals.totalExcessQty > 0 ? formatUomTotals(list.data.meta.totals.byUom, 'excessQty') : qty(list.data.meta.totals.totalExcessQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'excessQty')} tone={list.data.meta.totals.totalExcessQty > 0 ? 'warning' : 'default'} />
         </div>
       ) : null}
 
@@ -342,7 +364,8 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
-        show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'machine', 'item']}
+        show={['dateRange', 'docNo', 'user', 'requester', 'hod', 'department', 'costCentre', 'machine', 'item', 'uom']}
+        labels={{ docNo: 'Requisition no' }}
       >
         <Select
           className="input-sm" style={{ width: 150, height: 30 }}
@@ -383,7 +406,10 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/requisitions/${r.id}`)}
         renderSubRow={(r) => <RequisitionSubRow requisitionId={r.id} />}
-        onExport={can('requisition.export') ? (format) => void download(`/io/export/requisition-lines?format=${format}${query.replace('?', '&')}`, `requisition-lines.${format}`) : undefined}
+        selectable={can('requisition.export')}
+        selectionResetKey={`${scope ?? 'all'}|${filterIdentity(filters)}`}
+        exportFormats={['xlsx', 'pdf', 'csv']}
+        onExport={can('requisition.export') ? (format, ids) => void download(listExportPath('requisition-lines', format, query, ids), `requisition-lines.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle="No requisitions found"
         emptyMessage={activeCount > 0 ? 'No requisitions match the current filters.' : meta.empty}
@@ -421,6 +447,14 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
             </>
           )
         }
+      />
+
+      <DocumentSoftCopyModal
+        kind="requisition"
+        id={softCopy?.id ?? null}
+        docNo={softCopy?.docNo ?? ''}
+        open={softCopy !== null}
+        onClose={() => setSoftCopy(null)}
       />
     </>
   );

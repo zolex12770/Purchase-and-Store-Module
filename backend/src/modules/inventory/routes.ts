@@ -17,7 +17,7 @@ import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder, getD
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery, parsedQuery,
   listQuerySchema, offsetOf, idParam, csvIdArray, toKolkataStartOfDay, toKolkataEndOfDay,
-  EXPORT_ROW_CAP, refuseTruncatedExport,
+  EXPORT_ROW_CAP, refuseTruncatedExport, attachmentDisposition,
 } from '../../core/http.js';
 import { NotFoundError, ValidationError, BusinessRuleError, ConflictError, AuthorizationError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
@@ -32,7 +32,10 @@ import { OPEN_QC_STATUSES } from '../../domain/qc.js';
 import { syncCategoryFromSheet, syncAllInventoryCategories, activeInventorySync, type CategorySyncResult } from './sync-engine.js';
 import { EXCLUSION_TEXT } from './sheet-model.js';
 import directIssueRoutes from './direct-issue.routes.js';
+import { erpPendingByListing, liveInventoryItemsSql, describeListingPending } from './live-stock.js';
+import { tableXlsx, XLSX_TABLE_CAP } from '../../core/xlsx-table.js';
 import { movementDecisionRouter } from './movement-decision.routes.js';
+import { totalsByUom } from '../../domain/pending.js';
 
 const router = Router();
 router.use('/direct-issues', directIssueRoutes);
@@ -66,7 +69,8 @@ const VALUATION_BASIS_SQL = `CASE WHEN COALESCE(i.standard_rate, 0) > 0 THEN 'ST
     BELOW_REORDER (2026-10-17 E2E review of T1, C06 follow-up). The requisition's own pending
     (v_requisition_line_balance.pending_qty) is counted the same way; its issued and excess
     figures keep the over-issue. */
-const OPEN_LINE_BALANCE_SQL = 'GREATEST(0, rl.requested_qty - COALESCE(v.issued_qty, 0))';
+// p3-invsync: a short-closed line (migration 069) holds no stock any more.
+const OPEN_LINE_BALANCE_SQL = 'CASE WHEN rl.short_closed_at IS NOT NULL THEN 0 ELSE GREATEST(0, rl.requested_qty - COALESCE(v.issued_qty, 0)) END';
 
 /** req.allocated_qty: the stock the open requisitions hold, per item. One copy for the
     Overview counts, the register, its export and the stock scan, which each kept their own
@@ -144,12 +148,214 @@ router.get(
   }),
 );
 
+/* ── GET /inventory/mln-lots — MLN / Lot Register ─────────────────────────── */
+
+const mlnLotsQuerySchema = listQuerySchema.extend({
+  category: z.enum(['ALL', 'GENERAL', 'RM', 'FG', 'TRADING', 'WIP']).default('ALL'),
+  status: z.enum(['ALL', 'IN_STOCK', 'EXHAUSTED']).default('ALL'),
+  itemId: csvIdArray,
+  itemCode: z.string().trim().max(80).optional(),
+  mlnNo: z.string().trim().max(80).optional(),
+  batchNo: z.string().trim().max(120).optional(),
+  location: z.string().trim().max(120).optional(),
+  supplierId: csvIdArray,
+  qcStatus: z.string().trim().max(40).optional(),
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
+  fromDate: dateStr.optional(),
+  toDate: dateStr.optional(),
+  sortBy: z.enum(['grnDate', 'mlnNo', 'grnNo', 'itemCode', 'supplierName', 'receivedQty', 'issuedQty', 'balanceQty']).optional(),
+  sortDir: z.enum(['asc', 'desc']).default('desc'),
+});
+
+const MLN_BASE_FROM = `
+  FROM grn_line_mlns m
+  JOIN grn_lines gl ON gl.id = m.grn_line_id AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not a receipt: its lot holds 0
+  JOIN grn_headers gh ON gh.id = m.grn_id
+  JOIN suppliers s ON s.id = gh.supplier_id
+  LEFT JOIN items i ON i.id = m.item_id
+  LEFT JOIN lookups u ON u.id = m.uom_id
+  LEFT JOIN (
+    SELECT mln_no, SUM(outward_qty - inward_qty) AS issued_qty
+      FROM stock_ledger
+     WHERE mln_no IS NOT NULL AND mln_no <> ''
+       AND txn_type NOT IN ('GRN_INWARD', 'GRN_REVERSAL')
+     GROUP BY mln_no
+  ) outward ON outward.mln_no = m.mln_no`;
+
+function mlnLotsFilter(q: z.infer<typeof mlnLotsQuerySchema>): SqlBuilder {
+  const b = new SqlBuilder();
+  b.addRaw("gh.status <> 'CANCELLED'");
+  if (q.category && q.category !== 'ALL') {
+    b.add('i.inventory_category = ?', q.category);
+  }
+  b.addIn('m.item_id', q.itemId);
+  b.addIn('gh.supplier_id', q.supplierId);
+  if (q.itemCode) b.add('upper(gl.item_code) LIKE ?', `${q.itemCode.toUpperCase()}%`);
+  if (q.mlnNo) b.add('upper(m.mln_no) LIKE ?', `${q.mlnNo.toUpperCase()}%`);
+  if (q.batchNo) b.add("COALESCE(m.batch_no, gl.batch_no, '') ILIKE ?", `%${q.batchNo}%`);
+  if (q.location) b.add("COALESCE(m.location, gl.receipt_location, '') ILIKE ?", `%${q.location}%`);
+  if (q.qcStatus) b.add('gh.qc_status = ?', q.qcStatus);
+
+  const dFrom = q.dateFrom || q.fromDate;
+  const dTo = q.dateTo || q.toDate;
+  if (dFrom) b.add('gh.grn_date >= ?', dFrom);
+  if (dTo) b.add('gh.grn_date <= ?', dTo);
+
+  if (q.status === 'IN_STOCK') {
+    b.addRaw('(m.qty - COALESCE(outward.issued_qty, 0)) > 0');
+  } else if (q.status === 'EXHAUSTED') {
+    b.addRaw('(m.qty - COALESCE(outward.issued_qty, 0)) <= 0');
+  }
+
+  if (q.search) {
+    const p = b.push(`%${q.search.toLowerCase()}%`);
+    b.addRaw(
+      `(lower(m.mln_no) LIKE ${p} OR lower(gh.grn_no) LIKE ${p} OR lower(gl.item_code) LIKE ${p} ` +
+      `OR lower(gl.item_description) LIKE ${p} OR lower(s.supplier_name) LIKE ${p} ` +
+      `OR lower(COALESCE(m.batch_no, gl.batch_no, '')) LIKE ${p} OR lower(COALESCE(m.location, gl.receipt_location, '')) LIKE ${p})`,
+    );
+  }
+  return b;
+}
+
+router.get(
+  '/mln-lots',
+  requireAnyPermission('inventory.view', 'auto_indent.view'),
+  validateQuery(mlnLotsQuerySchema),
+  asyncHandler(async (_req, res) => {
+    const q = parsedQuery<z.infer<typeof mlnLotsQuerySchema>>(res);
+    const b = mlnLotsFilter(q);
+
+    const countSql = `SELECT COUNT(*)::int AS count,
+        COALESCE(SUM(m.qty), 0)::numeric(18, 4) AS total_received_qty,
+        COALESCE(SUM(COALESCE(outward.issued_qty, 0)), 0)::numeric(18, 4) AS total_issued_qty,
+        COALESCE(SUM(m.qty - COALESCE(outward.issued_qty, 0)), 0)::numeric(18, 4) AS total_balance_qty
+        ${MLN_BASE_FROM}
+        ${b.where()}`;
+
+    const totalRow = await queryOne<{
+      count: number;
+      total_received_qty: string;
+      total_issued_qty: string;
+      total_balance_qty: string;
+    }>(countSql, b.params);
+    const total = totalRow?.count || 0;
+
+    const limitP = b.push(q.pageSize);
+    const offsetP = b.push(offsetOf(q));
+    const MLN_SORT: Record<NonNullable<typeof q.sortBy>, string> = {
+      grnDate: 'gh.grn_date',
+      mlnNo: 'm.mln_no',
+      grnNo: 'gh.grn_no',
+      itemCode: 'gl.item_code',
+      supplierName: 's.supplier_name',
+      receivedQty: 'm.qty',
+      issuedQty: 'COALESCE(outward.issued_qty, 0)',
+      balanceQty: '(m.qty - COALESCE(outward.issued_qty, 0))',
+    };
+    const mlnOrder = `${MLN_SORT[q.sortBy ?? 'grnDate']} ${q.sortDir === 'asc' ? 'ASC' : 'DESC'}`;
+
+    const rows = await query(
+      `SELECT m.id, m.mln_no, m.grn_id, gh.grn_no, gh.financial_year AS grn_financial_year, gh.grn_date, m.item_id, gl.item_code, gl.item_description,
+              COALESCE(u.code, '') AS uom_code,
+              m.qty AS received_qty,
+              COALESCE(outward.issued_qty, 0) AS issued_qty,
+              (m.qty - COALESCE(outward.issued_qty, 0)) AS balance_qty,
+              COALESCE(m.location, gl.receipt_location, '') AS location,
+              COALESCE(m.batch_no, gl.batch_no, '') AS batch_no,
+              s.supplier_name,
+              gh.qc_status,
+              gh.status AS grn_status,
+              i.inventory_category AS category
+         ${MLN_BASE_FROM}
+         ${b.where()}
+        ORDER BY ${mlnOrder}, m.id DESC
+        LIMIT ${limitP} OFFSET ${offsetP}`,
+      b.params,
+    );
+
+    sendPage(res, rows, total, q.page, q.pageSize, {
+      summary: {
+        totalMlns: total,
+        totalReceivedQty: Number(totalRow?.total_received_qty ?? 0),
+        totalIssuedQty: Number(totalRow?.total_issued_qty ?? 0),
+        totalBalanceQty: Number(totalRow?.total_balance_qty ?? 0),
+      },
+    });
+  }),
+);
+
+router.get(
+  '/mln-lots/export',
+  requirePermission('inventory.export'),
+  validateQuery(mlnLotsQuerySchema),
+  asyncHandler(async (req, res) => {
+    const q = parsedQuery<z.infer<typeof mlnLotsQuerySchema>>(res);
+    const b = mlnLotsFilter(q);
+    const lim = b.push(XLSX_TABLE_CAP);
+
+    const rows = await query<Record<string, unknown>>(
+      `SELECT m.mln_no, gh.grn_no, gh.grn_date, gl.item_code, gl.item_description,
+              COALESCE(u.code, '') AS uom_code,
+              m.qty AS received_qty,
+              COALESCE(outward.issued_qty, 0) AS issued_qty,
+              (m.qty - COALESCE(outward.issued_qty, 0)) AS balance_qty,
+              COALESCE(m.location, gl.receipt_location, '') AS location,
+              COALESCE(m.batch_no, gl.batch_no, '') AS batch_no,
+              s.supplier_name,
+              gh.qc_status
+         ${MLN_BASE_FROM}
+         ${b.where()}
+        ORDER BY gh.grn_date DESC, m.id DESC
+        LIMIT ${lim}`,
+      b.params,
+    );
+
+    const filters = Object.entries({ ...q, page: undefined, pageSize: undefined, sortDir: undefined })
+      .filter(([, v]) => v !== undefined && v !== '' && v !== null)
+      .map(([k, v]) => `${k}: ${String(v)}`);
+
+    const buf = await tableXlsx({
+      title: 'MLN / Lot Register',
+      filters,
+      generatedBy: req.user?.employeeName ?? '',
+      total: rows.length,
+      columns: [
+        { key: 'mln_no', label: 'MLN / Lot No.', width: 16 },
+        { key: 'grn_no', label: 'GRN No.', width: 16 },
+        { key: 'grn_date', label: 'Inward Date', width: 12, type: 'date' },
+        { key: 'item_code', label: 'Item Code', width: 16 },
+        { key: 'item_description', label: 'Description', width: 30 },
+        { key: 'uom_code', label: 'UOM', width: 8 },
+        { key: 'received_qty', label: 'Received Qty', width: 14, type: 'qty' },
+        { key: 'issued_qty', label: 'Issued Qty', width: 14, type: 'qty' },
+        { key: 'balance_qty', label: 'Balance Qty', width: 14, type: 'qty' },
+        { key: 'location', label: 'Location', width: 16 },
+        { key: 'batch_no', label: 'Batch No.', width: 16 },
+        { key: 'supplier_name', label: 'Supplier', width: 25 },
+        { key: 'qc_status', label: 'QC Status', width: 14 },
+      ],
+      rows,
+    });
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="mln_lot_register_${new Date().toISOString().slice(0, 10)}.xlsx"`);
+    res.status(200).send(buf);
+  }),
+);
+
 /* ── GET /inventory/overview ────────────────────────────────────────────────── */
+
+const overviewQuerySchema = z.object({ uomId: csvIdArray });
 
 router.get(
   '/overview',
   requireAnyPermission('inventory.view', 'auto_indent.view'),
+  validateQuery(overviewQuerySchema),
   asyncHandler(async (_req, res) => {
+    const q = parsedQuery<z.infer<typeof overviewQuerySchema>>(res);
+    const uomIds = q.uomId?.length ? q.uomId : null;
     // 1. Overall stock health stats. The four stock-status tiles count the register's own
     // status (STOCK_STATUS_SQL), one per item. They kept their own conditions, and Excess Stock
     // counted every item above its max stock, also one the register reads as CRITICAL or
@@ -175,14 +381,17 @@ router.get(
             ${REQUISITION_ALLOCATION_JOIN}
             ${SHEET_RATE_JOIN}
            WHERE i.deleted_at IS NULL AND i.is_active = TRUE
+             ${uomIds ? 'AND i.uom_id = ANY($1::bigint[])' : ''}
         ) t
     `;
-    const stats = await queryOne<Record<string, unknown>>(statsSql);
+    const stats = await queryOne<Record<string, unknown>>(statsSql, uomIds ? [uomIds] : []);
 
+    // p7-inv: the workbooks' live stock plus the ERP movements the sheets do not show yet (live-stock.ts).
+    const liveItems = await liveInventoryItemsSql();
     // 2. Unit Breakdown (no mixed units)
     const unitsSummary = await query<{ primary_uom: string; item_count: number; total_qty: string }>(
       `SELECT primary_uom, COUNT(*)::int AS item_count, COALESCE(SUM(live_stock_qty), 0)::numeric(18, 4) AS total_qty
-         FROM inventory_items
+         FROM ${liveItems} ii
         WHERE deleted_at IS NULL
         GROUP BY primary_uom
         ORDER BY item_count DESC`,
@@ -196,7 +405,9 @@ router.get(
         COUNT(CASE WHEN ii.source_spreadsheet_id IS NOT NULL THEN 1 END)::int AS sheet_items_count,
         COUNT(CASE WHEN ii.source_spreadsheet_id IS NULL THEN 1 END)::int AS unsynced_items_count,
         COALESCE(SUM(ii.live_stock_qty), 0)::numeric(18, 4) AS stock_qty,
-        COALESCE(SUM(CASE WHEN ii.source_spreadsheet_id IS NOT NULL THEN ii.live_stock_qty ELSE 0 END), 0)::numeric(18, 4) AS sheet_stock_qty,
+        COALESCE(SUM(CASE WHEN ii.source_spreadsheet_id IS NOT NULL THEN ii.sheet_live_stock_qty ELSE 0 END), 0)::numeric(18, 4) AS sheet_stock_qty,
+        COALESCE(SUM(ii.erp_pending_qty), 0)::numeric(18, 4) AS erp_pending_qty,
+        COUNT(CASE WHEN ii.erp_pending_qty <> 0 THEN 1 END)::int AS erp_pending_items,
         COALESCE(SUM(ii.live_weight_kg), 0)::numeric(18, 4) AS total_weight_kg,
         ROUND(COALESCE(SUM(ii.live_weight_kg), 0) / 1000, 2)::numeric(18, 2) AS weight_ton,
         COALESCE(SUM(ii.live_stock_qty * COALESCE(ii.unit_price, 0)), 0)::numeric(18, 2) AS valuation,
@@ -205,7 +416,7 @@ router.get(
         COUNT(CASE WHEN ii.live_stock_qty < 0 OR ii.available_qty < ii.min_stock_level OR (ii.min_stock_level > 0 AND ii.available_qty = 0) THEN 1 END)::int AS critical_count,
         COUNT(CASE WHEN ii.available_qty <= ii.reorder_point AND ii.reorder_point > 0 AND NOT (ii.available_qty < ii.min_stock_level) THEN 1 END)::int AS below_reorder_count,
         COALESCE(q.quarantined_count, 0)::int AS quarantined_count
-      FROM inventory_items ii
+      FROM ${liveItems} ii
       LEFT JOIN (
         SELECT category, COUNT(*)::int AS quarantined_count
         FROM inventory_quarantine
@@ -220,8 +431,9 @@ router.get(
 
     // 4. Pipeline activity
     const indentsSummary = await queryOne<{ count: string; qty: string }>(
-      `SELECT COUNT(DISTINCT indent_id)::int AS count, COALESCE(SUM(pending_qty), 0)::numeric(18, 4) AS qty
-         FROM v_indent_line_balance WHERE indent_status IN ('APPROVED', 'PENDING_APPROVAL')`,
+      `SELECT COUNT(DISTINCT indent_id)::int AS count, COALESCE(SUM(open_pending_qty), 0)::numeric(18, 4) AS qty
+         FROM v_indent_line_balance WHERE open_pending_qty > 0${uomIds ? ' AND uom_id = ANY($1::bigint[])' : ''}`,
+      uomIds ? [uomIds] : [],
     );
     // 'Pipeline POs (Awaiting GRN)': orders a supplier still has to deliver against, the
     // Pending PO list's rule (open_pending_qty, migration 031), so the card counts the
@@ -229,7 +441,8 @@ router.get(
     // seen and no GRN can receive (2026-10-17 E2E run, S5-D8).
     const posSummary = await queryOne<{ count: string; qty: string }>(
       `SELECT COUNT(DISTINCT po_id)::int AS count, COALESCE(SUM(open_pending_qty), 0)::numeric(18, 4) AS qty
-         FROM v_po_line_balance WHERE open_pending_qty > 0`,
+         FROM v_po_line_balance WHERE open_pending_qty > 0${uomIds ? ' AND uom_id = ANY($1::bigint[])' : ''}`,
+      uomIds ? [uomIds] : [],
     );
     // The open requisitions' balance as the requisition list totals it, each line at zero or
     // more: an over-issued line took its excess off the other lines' balance (C06 follow-up).
@@ -238,19 +451,29 @@ router.get(
          FROM requisition_lines rl
          JOIN requisition_headers rh ON rh.id = rl.requisition_id
          JOIN v_requisition_line_balance v ON v.requisition_line_id = rl.id
-        WHERE rh.status IN ('APPROVED', 'PARTIALLY_ISSUED')`,
+        WHERE rh.status IN ('APPROVED', 'PARTIALLY_ISSUED')${uomIds ? ' AND rl.uom_id = ANY($1::bigint[])' : ''}`,
+      uomIds ? [uomIds] : [],
     );
 
     // 5. Today's movement. The one-time opening alignment is a book entry dated the day it
     // is applied (on the 2026-10-16 snapshot 6,557 rows, 13.7M in and 13.2M out), not
     // stock that moved that day.
+    const todayWhere = `WHERE txn_date = zolex_ist_today() AND reference_type <> 'OPENING_ALIGNMENT'${uomIds ? ' AND uom_id = ANY($1::bigint[])' : ''}`;
+    const todayParams = uomIds ? [uomIds] : [];
     const todayMovements = await queryOne<{ inward_qty: string; outward_qty: string; txns_count: string }>(
       `SELECT
          COALESCE(SUM(inward_qty), 0)::numeric(18, 4) AS inward_qty,
          COALESCE(SUM(outward_qty), 0)::numeric(18, 4) AS outward_qty,
          COUNT(*)::int AS txns_count
         FROM stock_ledger
-       WHERE txn_date = CURRENT_DATE AND reference_type <> 'OPENING_ALIGNMENT'`,
+       ${todayWhere}`,
+      todayParams,
+    );
+    const todayByUom = await totalsByUom(
+      'uom_id',
+      { inwardQty: 'inward_qty', outwardQty: 'outward_qty' },
+      `FROM stock_ledger ${todayWhere}`,
+      todayParams,
     );
 
     // 6. Quarantine & Unsynced Discrepancies
@@ -295,6 +518,8 @@ router.get(
         pendingRequisitionsQty: Number(reqsSummary?.qty ?? 0),
         todayInwardQty: Number(todayMovements?.inward_qty ?? 0),
         todayOutwardQty: Number(todayMovements?.outward_qty ?? 0),
+        todayInwardByUom: todayByUom.filter((u) => Number(u.inwardQty) > 0).map((u) => ({ uomId: u.uomId, uom: u.uom, qty: String(u.inwardQty) })),
+        todayOutwardByUom: todayByUom.filter((u) => Number(u.outwardQty) > 0).map((u) => ({ uomId: u.uomId, uom: u.uom, qty: String(u.outwardQty) })),
         todayTxnsCount: Number(todayMovements?.txns_count ?? 0),
         quarantinedCount: Number(quarantineSummary?.count ?? 0),
         unsyncedCount: Number(unsyncedSummary?.count ?? 0),
@@ -323,8 +548,19 @@ const stockQuerySchema = listQuerySchema.extend({
   mainGroupId: csvIdArray,
   subMainGroupId: csvIdArray,
   itemId: csvIdArray,
+  uomId: csvIdArray,
   hodId: csvIdArray,
-  stockStatus: z.enum(['ALL', 'NORMAL', 'BELOW_REORDER', 'CRITICAL', 'EXCESS']).default('ALL'),
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
+  fromDate: dateStr.optional(),
+  toDate: dateStr.optional(),
+  // p3-invsync: AVAILABLE / ZERO_STOCK / NEGATIVE_STOCK filter on the live quantity itself.
+  stockStatus: z.enum(['ALL', 'NORMAL', 'BELOW_REORDER', 'CRITICAL', 'EXCESS', 'AVAILABLE', 'ZERO_STOCK', 'NEGATIVE_STOCK']).default('ALL'),
+  sortBy: z.enum([
+    'stockStatus', 'itemCode', 'itemDescription', 'category', 'department',
+    'liveStock', 'availableStock', 'valuation', 'pendingIndent', 'pendingPo',
+  ]).optional(),
+  sortDir: z.enum(['asc', 'desc']).default('asc'),
 });
 
 /** The register's item filter (all but the stock status, which the list applies around its
@@ -341,6 +577,18 @@ function stockItemFilter(q: z.infer<typeof stockQuerySchema>): SqlBuilder {
   b.addIn('i.main_group_id', q.mainGroupId);
   b.addIn('i.sub_main_group_id', q.subMainGroupId);
   b.addIn('i.id', q.itemId);
+  b.addIn('i.uom_id', q.uomId);
+  const dFrom = q.dateFrom || q.fromDate;
+  const dTo = q.dateTo || q.toDate;
+  if (dFrom) {
+    b.add('i.updated_at::date >= ?', dFrom);
+  }
+  if (dTo) {
+    b.add('i.updated_at::date <= ?', dTo);
+  }
+  if (q.stockStatus === 'AVAILABLE') b.addRaw('COALESCE(i.live_stock_qty, 0) > 0');
+  else if (q.stockStatus === 'ZERO_STOCK') b.addRaw('COALESCE(i.live_stock_qty, 0) = 0');
+  else if (q.stockStatus === 'NEGATIVE_STOCK') b.addRaw('COALESCE(i.live_stock_qty, 0) < 0');
   if (q.hodId && q.hodId.length > 0) {
     const p = b.push(q.hodId);
     b.addRaw(`EXISTS (SELECT 1 FROM lookups d WHERE d.id = i.department_id AND (d.extra->>'hodUserId')::bigint = ANY(${p}))`);
@@ -372,15 +620,13 @@ router.get(
       LEFT JOIN lookups smg ON smg.id = i.sub_main_group_id
       ${REQUISITION_ALLOCATION_JOIN}
       LEFT JOIN (
-        SELECT item_id, SUM(pending_qty) AS pending_indent_qty
+        SELECT item_id, SUM(open_pending_qty) AS pending_indent_qty
           FROM v_indent_line_balance
-         WHERE indent_status IN ('APPROVED', 'PENDING_APPROVAL')
+         WHERE open_pending_qty > 0
          GROUP BY item_id
       ) ind ON ind.item_id = i.id
-      -- The register's Pending POs is supply in the pipeline, drafts included, as Pending
-      -- Indents counts indents still awaiting approval: a draft PO already holds its
-      -- indents' quantity (v_indent_line_balance), so leaving it out here would drop that
-      -- quantity from both columns, and the stock scan would suggest ordering it again.
+      -- The register's Pending POs is supply in the pipeline (draft + open + partially received;
+      -- never cancelled, short-closed or closed), matching what a draft PO already holds from its indents.
       LEFT JOIN (
         SELECT item_id, SUM(pending_grn_qty) AS pending_po_qty
           FROM v_po_line_balance
@@ -469,6 +715,28 @@ router.get(
     const limit = b.push(q.pageSize);
     const offset = b.push(offsetOf(q));
 
+    const STOCK_SORT: Record<string, string> = {
+      itemCode: 't.item_code',
+      itemDescription: 't.item_description',
+      category: 't.category',
+      department: 't.department_name',
+      liveStock: 't.live_stock_qty',
+      availableStock: 't.available_stock_qty',
+      valuation: 't.stock_valuation',
+      pendingIndent: 't.pending_indent_qty',
+      pendingPo: 't.pending_po_qty',
+    };
+    const dir = q.sortDir === 'desc' ? 'DESC' : 'ASC';
+    const stockOrderSql = q.sortBy && q.sortBy !== 'stockStatus' && STOCK_SORT[q.sortBy]
+      ? `${STOCK_SORT[q.sortBy]} ${dir}, t.item_code ASC`
+      : `CASE t.stock_status
+          WHEN 'CRITICAL' THEN 1
+          WHEN 'BELOW_REORDER' THEN 2
+          WHEN 'EXCESS' THEN 3
+          ELSE 4
+        END ${dir},
+        t.item_code ASC`;
+
     const selectSql = `
       SELECT t.* FROM (
         SELECT i.id AS item_id,
@@ -509,14 +777,7 @@ router.get(
         ${b.where()}
       ) t
       ${statusFilter}
-      ORDER BY
-        CASE t.stock_status
-          WHEN 'CRITICAL' THEN 1
-          WHEN 'BELOW_REORDER' THEN 2
-          WHEN 'EXCESS' THEN 3
-          ELSE 4
-        END,
-        t.item_code ASC
+      ORDER BY ${stockOrderSql}
       LIMIT ${limit} OFFSET ${offset}
     `;
 
@@ -576,7 +837,7 @@ router.get(
     const q = parsedQuery<z.infer<typeof stockQuerySchema>>(res);
     // The list's own filter (the CSV ignored hodId and stockStatus).
     const b = stockItemFilter(q);
-    if (q.stockStatus !== 'ALL') {
+    if (['NORMAL', 'BELOW_REORDER', 'CRITICAL', 'EXCESS'].includes(q.stockStatus)) {
       b.addRaw(`(${STOCK_STATUS_SQL}) = ${b.push(q.stockStatus)}`);
     }
 
@@ -665,9 +926,25 @@ router.get(
 const ledgerQuerySchema = listQuerySchema.extend({
   category: z.enum(['ALL', 'GENERAL', 'RM', 'FG', 'TRADING', 'WIP']).default('ALL'),
   itemId: csvIdArray,
+  uomId: csvIdArray,
   txnType: z.string().optional(),
   fromDate: dateStr.optional(),
   toDate: dateStr.optional(),
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
+  // p3-invsync: advanced filters, each on what the ledger row holds (its MLN, supplier, PO line, location, who posted it).
+  itemCode: z.string().trim().max(80).optional(),
+  referenceNo: z.string().trim().max(80).optional(),
+  referenceType: z.string().trim().max(40).optional(),
+  mln: z.string().trim().max(80).optional(),
+  supplier: z.string().trim().max(120).optional(),
+  poNo: z.string().trim().max(80).optional(),
+  indentNo: z.string().trim().max(80).optional(),
+  direction: z.enum(['IN', 'OUT']).optional(),
+  location: z.string().trim().max(120).optional(),
+  employee: z.string().trim().max(120).optional(),
+  sortBy: z.enum(['txnDate', 'itemCode', 'txnType', 'referenceNo', 'inwardQty', 'outwardQty', 'balanceQty']).optional(),
+  sortDir: z.enum(['asc', 'desc']).default('desc'),
 });
 
 /** The movement ledger's filter, shared by the list and its export. */
@@ -677,14 +954,44 @@ function ledgerFilter(q: z.infer<typeof ledgerQuerySchema>): SqlBuilder {
     b.add('i.inventory_category = ?', q.category);
   }
   b.addIn('sl.item_id', q.itemId);
+  b.addIn('sl.uom_id', q.uomId);
   if (q.txnType) {
     b.add('sl.txn_type = ?', q.txnType);
   }
-  if (q.fromDate) {
-    b.add('sl.txn_date >= ?', q.fromDate);
+  const dFrom = q.dateFrom || q.fromDate;
+  const dTo = q.dateTo || q.toDate;
+  if (dFrom) {
+    b.add('sl.txn_date >= ?', dFrom);
   }
-  if (q.toDate) {
-    b.add('sl.txn_date <= ?', q.toDate);
+  if (dTo) {
+    b.add('sl.txn_date <= ?', dTo);
+  }
+  // p3-invsync
+  if (q.itemCode) b.add('upper(i.item_code) LIKE ?', `${q.itemCode.toUpperCase()}%`);
+  if (q.referenceNo) b.add("upper(COALESCE(sl.reference_no, '')) LIKE ?", `${q.referenceNo.toUpperCase()}%`);
+  if (q.referenceType) b.add('sl.reference_type = ?', q.referenceType);
+  if (q.mln) b.add("upper(COALESCE(sl.mln_no, '')) LIKE ?", `${q.mln.toUpperCase()}%`);
+  if (q.direction === 'IN') b.addRaw('sl.inward_qty > 0');
+  else if (q.direction === 'OUT') b.addRaw('sl.outward_qty > 0');
+  if (q.location) b.add('sl.location ILIKE ?', `%${q.location}%`);
+  if (q.supplier) {
+    const p = b.push(`%${q.supplier}%`);
+    b.addRaw(`EXISTS (SELECT 1 FROM suppliers s WHERE s.id = sl.supplier_id AND s.supplier_name ILIKE ${p})`);
+  }
+  if (q.poNo) {
+    const p = b.push(`${q.poNo.toUpperCase()}%`);
+    b.addRaw(`EXISTS (SELECT 1 FROM purchase_order_lines pl JOIN purchase_order_headers ph ON ph.id = pl.po_id
+                       WHERE pl.id = sl.po_line_id AND upper(ph.po_no) LIKE ${p})`);
+  }
+  if (q.indentNo) {
+    // The indents a receipt's PO line was raised from (po_indent_sources, indexed on po_line_id).
+    const p = b.push(`${q.indentNo.toUpperCase()}%`);
+    b.addRaw(`EXISTS (SELECT 1 FROM po_indent_sources pis JOIN purchase_indent_headers ih ON ih.id = pis.indent_id
+                       WHERE pis.po_line_id = sl.po_line_id AND upper(ih.indent_no) LIKE ${p})`);
+  }
+  if (q.employee) {
+    const p = b.push(`%${q.employee}%`);
+    b.addRaw(`EXISTS (SELECT 1 FROM users ue WHERE ue.id = sl.created_by AND (ue.employee_name ILIKE ${p} OR ue.employee_id ILIKE ${p}))`);
   }
   if (q.search) {
     const p = b.push(`%${q.search.toLowerCase()}%`);
@@ -728,15 +1035,34 @@ router.get(
     const limit = b.push(q.pageSize);
     const offset = b.push(offsetOf(q));
 
+    const LEDGER_SORT: Record<NonNullable<typeof q.sortBy>, string> = {
+      txnDate: 'sl.txn_date',
+      itemCode: 'i.item_code',
+      txnType: 'sl.txn_type',
+      referenceNo: "COALESCE(sl.reference_no, '')",
+      inwardQty: 'sl.inward_qty',
+      outwardQty: 'sl.outward_qty',
+      balanceQty: 'sl.balance_qty',
+    };
+    const ledgerDir = q.sortDir === 'asc' ? 'ASC' : 'DESC';
+    const ledgerOrder = q.sortBy && q.sortBy !== 'txnDate'
+      ? `${LEDGER_SORT[q.sortBy]} ${ledgerDir}, sl.id DESC`
+      : q.sortBy === 'txnDate'
+        ? `sl.txn_date ${ledgerDir}, sl.id ${ledgerDir}`
+        : `sl.id ${ledgerDir}`;
+
     const selectSql = `
       SELECT sl.id, sl.item_id, i.item_code, i.item_description, i.inventory_category AS category,
              COALESCE(u.code, '') AS uom_code,
              sl.txn_type, sl.reference_type, sl.reference_id, sl.reference_no,
+             -- p8: a GRN reference's financial year (GRN numbers restart every 1 April).
+             CASE WHEN sl.reference_type = 'GRN'
+                  THEN (SELECT rg.financial_year FROM grn_headers rg WHERE rg.id = sl.reference_id) END AS reference_financial_year,
              sl.inward_qty, sl.outward_qty, sl.balance_qty, sl.txn_date,
              sl.created_at, usr.employee_name AS created_by_name
        ${baseFrom}
        ${b.where()}
-       ORDER BY sl.id DESC
+       ORDER BY ${ledgerOrder}
        LIMIT ${limit} OFFSET ${offset}
     `;
 
@@ -820,6 +1146,8 @@ const adjustmentQuerySchema = listQuerySchema.extend({
   itemId: csvIdArray,
   fromDate: dateStr.optional(),
   toDate: dateStr.optional(),
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
 });
 
 router.get(
@@ -834,11 +1162,13 @@ router.get(
       b.add('sa.category = ?', q.category);
     }
     b.addIn('sa.item_id', q.itemId);
-    if (q.fromDate) {
-      b.add('sa.adjustment_date >= ?', q.fromDate);
+    const dFrom = q.dateFrom || q.fromDate;
+    const dTo = q.dateTo || q.toDate;
+    if (dFrom) {
+      b.add('sa.adjustment_date >= ?', dFrom);
     }
-    if (q.toDate) {
-      b.add('sa.adjustment_date <= ?', q.toDate);
+    if (dTo) {
+      b.add('sa.adjustment_date <= ?', dTo);
     }
     if (q.search) {
       const p = b.push(`%${q.search.toLowerCase()}%`);
@@ -916,7 +1246,7 @@ const createAdjustmentSchema = z.object({
   expectedSystemQty: z.union([z.number(), z.string()])
     .refine((v) => v !== '' && Number.isFinite(Number(v)), 'The book stock shown must be a number.')
     .optional(),
-  reason: z.string().trim().min(2, 'Reason is mandatory for stock adjustments.').max(500),
+  reason: z.string().trim().max(500).optional().default(''),
   findings: z.string().trim().max(1000).default(''),
   remarks: z.string().trim().max(1000).default(''),
   adjustmentDate: dateStr.default(() => dateStamp(new Date())),
@@ -937,7 +1267,7 @@ const createAdjustmentSchema = z.object({
    adjustment row stays, marked with who reversed it, when and why. */
 
 const reverseSchema = z.object({
-  reason: z.string().trim().min(5, 'Give the reason (at least 5 characters).').max(500),
+  reason: z.string().trim().max(500).optional().default(''),
 });
 
 router.post(
@@ -956,7 +1286,7 @@ router.post(
       if (adj.reversed_at) throw BusinessRuleError(`Adjustment ${adj.adjustment_no} is already reversed.`);
       const item = await txQueryOne<{ uom_id: number | null }>(tx, 'SELECT uom_id FROM items WHERE id = $1', [adj.item_id]);
       const r = await reverseStockAdjustment(tx, { item_id: adj.item_id, uom_id: item?.uom_id ?? null }, adj.adjustment_qty,
-        { adjustmentId: adj.id, adjustmentNo: adj.adjustment_no, date: dateStamp(new Date()), userId: req.user!.id });
+        { adjustmentId: adj.id, adjustmentNo: adj.adjustment_no, date: dateStamp(new Date()), userId: req.user!.id, reason });
       await tx.query(
         'UPDATE stock_adjustments SET reversed_at = now(), reversed_by = $2, reversal_reason = $3 WHERE id = $1',
         [id, req.user!.id, reason],
@@ -1173,12 +1503,37 @@ router.post(
    window still sums OPEN_LINE_BALANCE_SQL, the stock figures' own line balance,
    so the two cannot part again. */
 
+/** p3-invsync: the queue's filters (all optional; without them the queue is unchanged). */
+const requisitionQueueSchema = z.object({
+  requisitionNo: z.string().trim().max(80).optional(),
+  itemCode: z.string().trim().max(80).optional(),
+  requester: z.string().trim().max(120).optional(),
+  department: z.string().trim().max(120).optional(),
+  category: z.enum(['GENERAL', 'RM', 'FG', 'TRADING', 'WIP']).optional(),
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
+  stock: z.enum(['AVAILABLE', 'SHORT']).optional(),
+});
+
 router.get(
   '/requisition-queue',
   requireAnyPermission('inventory.view', 'requisition.issue', 'auto_indent.view'),
-  asyncHandler(async (_req, res) => {
+  asyncHandler(async (req, res) => {
+    const f = requisitionQueueSchema.parse(req.query);
+    const b = new SqlBuilder();
+    // Applied around the queue, not inside it: each line's available stock is computed in queue order
+    // over EVERY open line, and a filter inside would leave earlier claims on the same item out of it.
+    if (f.requisitionNo) b.add('upper(q.requisition_no) LIKE ?', `${f.requisitionNo.toUpperCase()}%`);
+    if (f.itemCode) b.add('upper(q.item_code) LIKE ?', `${f.itemCode.toUpperCase()}%`);
+    if (f.requester) {
+      b.add("(COALESCE(q.requester_name, '') || ' ' || COALESCE(q.employee_name, '') || ' ' || COALESCE(q.employee_code, '')) ILIKE ?", `%${f.requester}%`);
+    }
+    if (f.department) b.add('q.department_name ILIKE ?', `%${f.department}%`);
+    b.add('q.category = ?', f.category);
+    b.add('q.requisition_date >= ?', f.dateFrom);
+    b.add('q.requisition_date <= ?', f.dateTo);
     const rows = await query<Record<string, unknown>>(
-      `SELECT h.id AS requisition_id,
+      `SELECT * FROM (SELECT h.id AS requisition_id,
               h.requisition_no,
               h.requisition_date,
               h.department_id,
@@ -1186,6 +1541,8 @@ router.get(
               h.cost_centre_id,
               COALESCE(cc.name, '') AS cost_centre_name,
               u.employee_name AS requester_name,
+              h.employee_name,
+              h.employee_code,
               h.status,
               'APPROVED' AS hod_status,
               rl.id AS requisition_line_id,
@@ -1214,10 +1571,17 @@ router.get(
          LEFT JOIN v_requisition_line_balance v ON v.requisition_line_id = rl.id
         WHERE h.status IN ('APPROVED', 'PARTIALLY_ISSUED')
           AND (rl.requested_qty - COALESCE(v.issued_qty, 0)) > 0
-        ORDER BY h.requisition_date ASC, h.id ASC, rl.line_no ASC`,
+          AND rl.short_closed_at IS NULL
+      ) q ${b.where()}
+        ORDER BY q.requisition_date ASC, q.requisition_id ASC, q.line_no ASC`,
+      b.params,
     );
 
-    sendOk(res, rows.map((r) => ({ ...r, uom_code: toShortUom(r.uom_code as string) })));
+    // The stock filter reads the queue-order availability computed above (it depends on the rows before).
+    const out = f.stock === 'AVAILABLE' ? rows.filter((r) => Number(r.available_stock_qty) >= Number(r.balance_to_issue))
+      : f.stock === 'SHORT' ? rows.filter((r) => Number(r.available_stock_qty) < Number(r.balance_to_issue))
+        : rows;
+    sendOk(res, out.map((r) => ({ ...r, uom_code: toShortUom(r.uom_code as string) })));
   }),
 );
 
@@ -1412,6 +1776,7 @@ const autoIndentListSchema = listQuerySchema.extend({
   departmentId: csvIdArray,
   costCentreId: csvIdArray,
   itemId: csvIdArray,
+  uomId: csvIdArray,
   hodId: csvIdArray,
   userId: csvIdArray,
   dateFrom: dateStr.optional(),
@@ -1621,7 +1986,7 @@ router.post(
 router.post(
   '/auto-indents/:id/reject',
   requirePermission('auto_indent.approve'),
-  validateBody(z.object({ reason: z.string().trim().min(1, 'Rejection reason is required.').max(500) })),
+  validateBody(z.object({ reason: z.string().trim().max(500).optional().default('') })),
   asyncHandler(async (req, res) => {
     const id = idParam(req);
     const { reason } = req.body as { reason: string };
@@ -1709,9 +2074,10 @@ router.post(
       );
       if (!item) throw NotFoundError('Item');
 
-      // Issue indent number
+      // Issue indent number: in the series of the item's Item Master column-L Indent Type, which the
+      // indent also carries (directive 2-Dec-2026); SS when that type names no series. One item, one series.
       const when = new Date();
-      const indentNo = await nextDocumentNumber(tx, 'INDENT', when);
+      const indentNo = await nextDocumentNumber(tx, 'INDENT', when, { typeId: item.indent_type_id });
       const dateStrVal = dateStamp(when);
       const timeStrVal = timeStamp();
 
@@ -1809,10 +2175,19 @@ const CAT_STATUS_SQL = `CASE
         END`;
 
 const categoryListSchema = listQuerySchema.extend({
-  status: z.enum(['ALL', 'NORMAL', 'BELOW_REORDER', 'CRITICAL', 'EXCESS', 'ZERO_STOCK', 'POSITIVE_STOCK']).default('ALL'),
+  status: z.enum(['ALL', 'NORMAL', 'BELOW_REORDER', 'CRITICAL', 'EXCESS', 'ZERO_STOCK', 'POSITIVE_STOCK', 'NEGATIVE_STOCK']).default('ALL'),
   source: z.enum(['ALL', 'LIVE_SHEET', 'ERP_ONLY']).default('ALL'),
   mainGroup: z.string().trim().optional(),
   recon: z.enum(['MATCHED', 'MISMATCH', 'NOT_IN_SHEET', 'ERP_ONLY']).optional(),
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
+  fromDate: dateStr.optional(),
+  toDate: dateStr.optional(),
+  // p3-invsync: advanced filters (each only where the register holds the data)
+  itemCode: z.string().trim().max(80).optional(),
+  uom: z.string().trim().max(40).optional(),
+  rack: z.string().trim().max(80).optional(),
+  qcHold: z.enum(['true', 'false']).optional(),
 });
 
 /** The category register's WHERE clause, shared by the list and its export (the export
@@ -1824,16 +2199,27 @@ function categoryItemFilter(category: string, q: z.infer<typeof categoryListSche
     const s = b.push(`%${q.search}%`);
     whereClause += ` AND (ii.item_code ILIKE ${s} OR ii.item_description ILIKE ${s} OR ii.rack_id ILIKE ${s})`;
   }
+  const dFrom = q.dateFrom || q.fromDate;
+  const dTo = q.dateTo || q.toDate;
+  if (dFrom) whereClause += ` AND COALESCE(ii.last_sync_at::date, ii.updated_at::date, ii.created_at::date) >= ${b.push(dFrom)}`;
+  if (dTo) whereClause += ` AND COALESCE(ii.last_sync_at::date, ii.updated_at::date, ii.created_at::date) <= ${b.push(dTo)}`;
   if (q.source === 'LIVE_SHEET') whereClause += ' AND ii.source_spreadsheet_id IS NOT NULL';
   else if (q.source === 'ERP_ONLY') whereClause += ' AND ii.source_spreadsheet_id IS NULL';
   if (q.mainGroup) whereClause += ` AND ii.main_group = ${b.push(q.mainGroup)}`;
   if (q.recon) whereClause += ` AND ii.recon_status = ${b.push(q.recon)}`;
+  // p3-invsync
+  if (q.itemCode) whereClause += ` AND upper(ii.item_code) LIKE ${b.push(`${q.itemCode.toUpperCase()}%`)}`;
+  if (q.uom) whereClause += ` AND upper(COALESCE(ii.primary_uom, '')) = ${b.push(q.uom.toUpperCase())}`;
+  if (q.rack) whereClause += ` AND ii.rack_id ILIKE ${b.push(`%${q.rack}%`)}`;
+  if (q.qcHold === 'true') whereClause += ' AND COALESCE(ii.qc_hold_qty, 0) > 0';
+  else if (q.qcHold === 'false') whereClause += ' AND COALESCE(ii.qc_hold_qty, 0) = 0';
   if (q.status === 'CRITICAL') whereClause += ` AND ${CAT_CRITICAL}`;
   else if (q.status === 'BELOW_REORDER') whereClause += ` AND NOT ${CAT_CRITICAL} AND ${CAT_BELOW}`;
   else if (q.status === 'EXCESS') whereClause += ` AND NOT ${CAT_CRITICAL} AND NOT ${CAT_BELOW} AND ${CAT_EXCESS}`;
   else if (q.status === 'NORMAL') whereClause += ` AND NOT ${CAT_CRITICAL} AND NOT ${CAT_BELOW} AND NOT ${CAT_EXCESS}`;
   else if (q.status === 'ZERO_STOCK') whereClause += ' AND ii.live_stock_qty = 0';
   else if (q.status === 'POSITIVE_STOCK') whereClause += ' AND ii.live_stock_qty > 0';
+  else if (q.status === 'NEGATIVE_STOCK') whereClause += ' AND ii.live_stock_qty < 0';
   return { b, whereClause };
 }
 
@@ -1850,9 +2236,27 @@ router.get(
 
     const q = categoryListSchema.parse(req.query);
     const { b, whereClause } = categoryItemFilter(category, q);
+    // p7-inv: live stock = the workbook's figure + ERP movements the sheet does not show yet (live-stock.ts).
+    const pending = await erpPendingByListing(await getDatabase());
+    const liveItems = await liveInventoryItemsSql(undefined, pending);
 
-    const countSql = `SELECT COUNT(*)::int AS count FROM inventory_items ii WHERE ${whereClause}`;
-    const totalRow = await queryOne<{ count: number }>(countSql, b.params);
+    // p3-invsync: the totals of everything the filters match (not just the page), in the same query as the count.
+    const countSql = `SELECT COUNT(*)::int AS count,
+        COALESCE(SUM(ii.live_stock_qty), 0)::numeric(18, 4) AS total_qty,
+        COALESCE(SUM(ii.available_qty), 0)::numeric(18, 4) AS total_available,
+        COALESCE(SUM(ROUND(ii.live_stock_qty * COALESCE(ii.unit_price, 0), 2)), 0)::numeric(18, 2) AS total_value,
+        COUNT(*) FILTER (WHERE ii.live_stock_qty < 0)::int AS negative_count,
+        COUNT(*) FILTER (WHERE ii.live_stock_qty = 0)::int AS zero_count,
+        COUNT(DISTINCT upper(COALESCE(ii.primary_uom, '')))::int AS uom_count,
+        MIN(ii.primary_uom) AS one_uom,
+        COALESCE(SUM(ii.sheet_live_stock_qty), 0)::numeric(18, 4) AS sheet_total_qty,
+        COALESCE(SUM(ii.erp_pending_qty), 0)::numeric(18, 4) AS erp_pending_qty
+      FROM ${liveItems} ii WHERE ${whereClause}`;
+    const totalRow = await queryOne<{
+      count: number; total_qty: string; total_available: string; total_value: string;
+      negative_count: number; zero_count: number; uom_count: number; one_uom: string | null;
+      sheet_total_qty: string; erp_pending_qty: string;
+    }>(countSql, b.params);
     const total = totalRow?.count || 0;
 
     const sortCol = q.sortBy === 'item_code' ? 'ii.item_code'
@@ -1878,6 +2282,8 @@ router.get(
         ii.opening_stock_qty,
         ii.opening_weight_kg,
         ii.live_stock_qty,
+        ii.sheet_live_stock_qty,
+        ii.erp_pending_qty,
         ii.live_weight_kg,
         ii.allocated_qty,
         ii.available_qty,
@@ -1897,14 +2303,29 @@ router.get(
         ii.recon_status,
         ii.recon_note,
         ${CAT_STATUS_SQL} AS stock_status
-      FROM inventory_items ii
+      FROM ${liveItems} ii
       WHERE ${whereClause}
       ORDER BY ${sortCol} ${sortDir}
       LIMIT ${limitParam} OFFSET ${offsetParam}
     `;
 
-    const rows = await query<any>(rowsSql, b.params);
-    sendPage(res, rows, total, q.page, q.pageSize);
+    const rows = (await query<any>(rowsSql, b.params))
+      .map((r) => ({ ...r, erp_pending_docs: describeListingPending(pending.get(Number(r.id))) }));
+    sendPage(res, rows, total, q.page, q.pageSize, {
+      summary: {
+        items: total,
+        totalQty: Number(totalRow?.total_qty ?? 0),
+        totalAvailable: Number(totalRow?.total_available ?? 0),
+        totalValue: Number(totalRow?.total_value ?? 0),
+        negativeItems: totalRow?.negative_count ?? 0,
+        zeroItems: totalRow?.zero_count ?? 0,
+        // A quantity total means something only in one unit.
+        uom: totalRow && totalRow.uom_count === 1 ? totalRow.one_uom : null,
+        // p7-inv: the workbooks' own figure and the ERP movements they do not show yet (totalQty = both).
+        sheetTotalQty: Number(totalRow?.sheet_total_qty ?? 0),
+        erpPendingQty: Number(totalRow?.erp_pending_qty ?? 0),
+      },
+    });
   }),
 );
 
@@ -1919,6 +2340,8 @@ router.get(
       throw ValidationError(`Invalid inventory category "${req.params.category}".`);
     }
     const category = parseCat.data;
+    // p7-inv: live stock = the workbook's figure + ERP movements the sheet does not show yet (live-stock.ts).
+    const liveItems = await liveInventoryItemsSql();
 
     const sql = `
       SELECT
@@ -1927,7 +2350,9 @@ router.get(
         COUNT(CASE WHEN source_row_index IS NOT NULL THEN 1 END)::int AS sheet_items_count,
         COUNT(CASE WHEN source_spreadsheet_id IS NULL THEN 1 END)::int AS unsynced_items_count,
         COALESCE(SUM(live_stock_qty), 0)::numeric(18, 4) AS total_stock_qty,
-        COALESCE(SUM(CASE WHEN source_row_index IS NOT NULL THEN live_stock_qty ELSE 0 END), 0)::numeric(18, 4) AS sheet_stock_qty,
+        COALESCE(SUM(CASE WHEN source_row_index IS NOT NULL THEN sheet_live_stock_qty ELSE 0 END), 0)::numeric(18, 4) AS sheet_stock_qty,
+        COALESCE(SUM(erp_pending_qty), 0)::numeric(18, 4) AS erp_pending_qty,
+        COUNT(CASE WHEN erp_pending_qty <> 0 THEN 1 END)::int AS erp_pending_items,
         COALESCE(SUM(live_weight_kg), 0)::numeric(18, 4) AS total_weight_kg,
         COALESCE(SUM(live_stock_qty * COALESCE(unit_price, 0)), 0)::numeric(18, 2) AS total_valuation,
         COUNT(CASE WHEN live_stock_qty = 0 THEN 1 END)::int AS zero_stock_count,
@@ -1937,7 +2362,7 @@ router.get(
         COUNT(CASE WHEN allocated_qty > 0 THEN 1 END)::int AS reserved_items_count,
         COALESCE(SUM(allocated_qty), 0)::numeric(18, 4) AS total_allocated_qty,
         MAX(last_sync_at) AS last_sync_at
-      FROM inventory_items
+      FROM ${liveItems} ii
       WHERE category = $1 AND deleted_at IS NULL
     `;
 
@@ -1996,7 +2421,7 @@ router.get(
     // Main groups breakdown
     const mainGroups = await query<{ main_group: string; count: number; total_qty: string }>(
       `SELECT main_group, COUNT(*)::int AS count, COALESCE(SUM(live_stock_qty), 0)::numeric(18, 4) AS total_qty
-       FROM inventory_items
+       FROM ${liveItems} ii
        WHERE category = $1 AND deleted_at IS NULL AND main_group IS NOT NULL AND main_group <> ''
        GROUP BY main_group
        ORDER BY count DESC
@@ -2012,6 +2437,8 @@ router.get(
         unsyncedItemsCount: stats?.unsynced_items_count || 0,
         totalStockQty: Number(stats?.total_stock_qty || 0),
         sheetStockQty: Number(stats?.sheet_stock_qty || 0),
+        erpPendingQty: Number(stats?.erp_pending_qty || 0),
+        erpPendingItems: stats?.erp_pending_items || 0,
         totalWeightKg: Number(stats?.total_weight_kg || 0),
         totalWeightTon: Number((Number(stats?.total_weight_kg || 0) / 1000).toFixed(2)),
         totalValuation: Number(stats?.total_valuation || 0),
@@ -2065,6 +2492,7 @@ router.get(
     const category = parseCat.data;
     const q = categoryListSchema.parse(req.query);
     const { b, whereClause } = categoryItemFilter(category, q);
+    const liveItems = await liveInventoryItemsSql();
 
     const rows = await query<any>(
       `SELECT
@@ -2074,6 +2502,8 @@ router.get(
          ii.primary_uom,
          ii.rack_id,
          ii.live_stock_qty,
+         ii.sheet_live_stock_qty,
+         ii.erp_pending_qty,
          ii.live_weight_kg,
          ii.weight_per_1000pc_kg,
          ii.unit_price,
@@ -2083,7 +2513,7 @@ router.get(
          ii.source_tab,
          ii.source_row_index,
          ii.last_sync_at
-       FROM inventory_items ii
+       FROM ${liveItems} ii
        WHERE ${whereClause}
        ORDER BY ii.item_code ASC`,
       b.params,
@@ -2092,7 +2522,9 @@ router.get(
     const headers = [
       'Item Code', 'Description', 'Main Group', 'UOM', 'Rack ID',
       'Live Stock Qty', 'Live Weight (Kg)', '1000pc Wt (Kg)', 'Unit Rate (Rs)',
-      'Valuation (Rs)', 'Stock Status', 'Data Source', 'Source Tab', 'Source Row', 'Last Sync At'
+      'Valuation (Rs)', 'Stock Status', 'Data Source', 'Source Tab', 'Source Row', 'Last Sync At',
+      // p7-inv: Live Stock Qty = the sheet's figure + the ERP movements the sheet does not show yet.
+      'Sheet Live Stock Qty', 'ERP Movements Not On Sheet',
     ];
 
     const lines = [headers.join(',')];
@@ -2113,6 +2545,8 @@ router.get(
         csvText(r.source_tab),
         r.source_row_index || '',
         r.last_sync_at ? new Date(r.last_sync_at).toISOString() : '',
+        r.sheet_live_stock_qty ?? 0,
+        r.erp_pending_qty ?? 0,
       ].join(','));
     }
 
@@ -2133,6 +2567,8 @@ router.get(
       status: z.enum(['PENDING', 'RESOLVED', 'IGNORED', 'ALL']).default('PENDING'),
       reasonCode: z.string().trim().max(40).optional(),
       sourceTab: z.string().trim().max(120).optional(),
+      sortBy: z.enum(['category', 'sourceTab', 'reasonCode', 'status', 'lastSeenAt', 'sourceRow']).optional(),
+      sortDir: z.enum(['asc', 'desc']).default('asc'),
     }).parse(req.query);
 
     const b = new SqlBuilder();
@@ -2170,12 +2606,24 @@ router.get(
     const limitParam = b.push(q.pageSize);
     const offsetParam = b.push(offsetOf(q));
 
+    const Q_SORT: Record<string, string> = {
+      category: 'category',
+      sourceTab: 'source_tab',
+      reasonCode: "COALESCE(reason_code, '')",
+      status: 'resolution_status',
+      lastSeenAt: 'last_seen_at',
+      sourceRow: 'source_row_index',
+    };
+    const qOrder = q.sortBy && Q_SORT[q.sortBy]
+      ? `${Q_SORT[q.sortBy]} ${q.sortDir === 'desc' ? 'DESC' : 'ASC'}, id`
+      : 'category, source_tab, source_row_index, id';
+
     const rowsSql = `
       SELECT id, category, source_tab, source_row_index, raw_data, quarantine_reason, reason_code,
              resolution_status, resolution_note, created_at, last_seen_at, resolved_at
       FROM inventory_quarantine
       WHERE ${whereClause}
-      ORDER BY category, source_tab, source_row_index, id
+      ORDER BY ${qOrder}
       LIMIT ${limitParam} OFFSET ${offsetParam}
     `;
 
@@ -2202,29 +2650,40 @@ router.get(
 );
 
 // 3. GET /inventory/categories/:category/transactions - Category Movement Ledger
-router.get(
-  '/categories/:category/transactions',
-  requirePermission('inventory.view'),
-  asyncHandler(async (req, res) => {
-    const rawCategory = (req.params.category || '').toUpperCase();
-    const parseCat = categoryParam.safeParse(rawCategory);
-    if (!parseCat.success) {
-      throw ValidationError(`Invalid inventory category "${req.params.category}".`);
-    }
-    const category = parseCat.data;
+/** The movement list's query; its export takes exactly the same (p3-invsync). */
+const categoryTxnSchema = listQuerySchema.extend({
+  direction: z.enum(['IN', 'OUT', 'ADJUST']).optional(),
+  txnType: z.string().trim().optional(),
+  itemCode: z.string().trim().optional(),
+  sourceTab: z.string().trim().optional(),
+  dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  fromDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  toDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  // POSTED by default — the entries that make up stock (and what the cards count).
+  status: z.enum(['POSTED', 'REVERSED', 'ALL']).default('POSTED'),
+  origin: z.enum(['SHEET', 'ERP']).optional(),
+  // p3-invsync: advanced filters. The sheet rows carry the GRN / issue / challan number in
+  // reference_doc_no and the supplier, PO number and movement type in their notes
+  // ("Supplier: X | PO: Z/RM/00276 | Type: Cutting Issue"), so those filters read the notes.
+  referenceNo: z.string().trim().max(80).optional(),
+  poNo: z.string().trim().max(80).optional(),
+  supplier: z.string().trim().max(120).optional(),
+  movementType: z.string().trim().max(80).optional(),
+  location: z.string().trim().max(120).optional(),
+  uom: z.string().trim().max(40).optional(),
+  createdBy: z.string().trim().max(120).optional(),
+});
+type CategoryTxnQuery = z.infer<typeof categoryTxnSchema>;
 
-    const q = listQuerySchema.extend({
-      direction: z.enum(['IN', 'OUT', 'ADJUST']).optional(),
-      txnType: z.string().trim().optional(),
-      itemCode: z.string().trim().optional(),
-      sourceTab: z.string().trim().optional(),
-      dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-      dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-      // POSTED by default — the entries that make up stock (and what the cards count).
-      status: z.enum(['POSTED', 'REVERSED', 'ALL']).default('POSTED'),
-      origin: z.enum(['SHEET', 'ERP']).optional(),
-    }).parse(req.query);
+function parseCategory(raw: string | undefined) {
+  const parseCat = categoryParam.safeParse((raw || '').toUpperCase());
+  if (!parseCat.success) throw ValidationError(`Invalid inventory category "${raw}".`);
+  return parseCat.data;
+}
 
+/** The WHERE clause of the movement list, its totals and its export (one definition). */
+function categoryTxnFilter(category: string, q: CategoryTxnQuery): { b: SqlBuilder; whereClause: string } {
     const b = new SqlBuilder();
     const catP = b.push(category);
     let whereClause = `category = ${catP}`;
@@ -2253,17 +2712,52 @@ router.get(
       const tt = b.push(q.txnType);
       whereClause += ` AND txn_type = ${tt}`;
     }
-    if (q.dateFrom) {
-      const df = b.push(q.dateFrom);
+    const dFrom = q.dateFrom || q.fromDate;
+    const dTo = q.dateTo || q.toDate;
+    if (dFrom) {
+      const df = b.push(dFrom);
       whereClause += ` AND txn_date >= ${df}::date`;
     }
-    if (q.dateTo) {
-      const dt = b.push(q.dateTo);
+    if (dTo) {
+      const dt = b.push(dTo);
       whereClause += ` AND txn_date <= ${dt}::date`;
     }
+    // p3-invsync
+    if (q.referenceNo) whereClause += ` AND upper(COALESCE(reference_doc_no, '')) LIKE ${b.push(`${q.referenceNo.toUpperCase()}%`)}`;
+    if (q.poNo) whereClause += ` AND notes ILIKE ${b.push(`%PO: ${q.poNo}%`)}`;
+    if (q.supplier) whereClause += ` AND notes ILIKE ${b.push(`%Supplier: %${q.supplier}%`)}`;
+    if (q.movementType) whereClause += ` AND notes ILIKE ${b.push(`%Type: ${q.movementType}%`)}`;
+    if (q.location) {
+      const lp = b.push(`%${q.location}%`);
+      whereClause += ` AND (from_location ILIKE ${lp} OR to_location ILIKE ${lp} OR department ILIKE ${lp})`;
+    }
+    if (q.uom) whereClause += ` AND upper(COALESCE(uom, '')) = ${b.push(q.uom.toUpperCase())}`;
+    if (q.createdBy) whereClause += ` AND created_by_name ILIKE ${b.push(`%${q.createdBy}%`)}`;
+    return { b, whereClause };
+}
 
-    const countSql = `SELECT COUNT(*)::int AS count FROM inventory_transactions WHERE ${whereClause}`;
-    const totalRow = await queryOne<{ count: number }>(countSql, b.params);
+router.get(
+  '/categories/:category/transactions',
+  requirePermission('inventory.view'),
+  asyncHandler(async (req, res) => {
+    const category = parseCategory(req.params.category);
+    const q = categoryTxnSchema.parse(req.query);
+    const { b, whereClause } = categoryTxnFilter(category, q);
+
+    // p3-invsync: the totals of everything the filters match, with the count, in one query.
+    const countSql = `SELECT COUNT(*)::int AS count,
+        COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'), 0)::numeric(18, 4) AS in_qty,
+        COALESCE(SUM(quantity) FILTER (WHERE direction = 'OUT'), 0)::numeric(18, 4) AS out_qty,
+        COALESCE(SUM(quantity), 0)::numeric(18, 4) AS total_qty,
+        COALESCE(SUM(weight_kg), 0)::numeric(18, 4) AS total_weight,
+        COALESCE(SUM(amount), 0)::numeric(18, 2) AS total_amount,
+        COUNT(DISTINCT upper(COALESCE(uom, '')))::int AS uom_count,
+        MIN(uom) AS one_uom
+      FROM inventory_transactions WHERE ${whereClause}`;
+    const totalRow = await queryOne<{
+      count: number; in_qty: string; out_qty: string; total_qty: string; total_weight: string; total_amount: string;
+      uom_count: number; one_uom: string | null;
+    }>(countSql, b.params);
     const total = totalRow?.count || 0;
 
     const limitP = b.push(q.pageSize);
@@ -2285,7 +2779,102 @@ router.get(
     `;
 
     const rows = await query<any>(rowsSql, b.params);
-    sendPage(res, rows, total, q.page, q.pageSize);
+    sendPage(res, rows, total, q.page, q.pageSize, {
+      summary: {
+        movements: total,
+        inQty: Number(totalRow?.in_qty ?? 0),
+        outQty: Number(totalRow?.out_qty ?? 0),
+        totalQty: Number(totalRow?.total_qty ?? 0),
+        totalWeightKg: Number(totalRow?.total_weight ?? 0),
+        totalAmount: Number(totalRow?.total_amount ?? 0),
+        uom: totalRow && totalRow.uom_count === 1 ? totalRow.one_uom : null,
+      },
+    });
+  }),
+);
+
+// 3a. p3-invsync: the choices of the movement filters, read from the tab's own rows (bounded).
+router.get(
+  '/categories/:category/transactions/facets',
+  requirePermission('inventory.view'),
+  asyncHandler(async (req, res) => {
+    const category = parseCategory(req.params.category);
+    const q = categoryTxnSchema.parse(req.query);
+    const base = { direction: q.direction, sourceTab: q.sourceTab, origin: q.origin, txnType: q.txnType, status: q.status };
+    const { b, whereClause } = categoryTxnFilter(category, { ...base, page: 1, pageSize: 1, sortDir: 'desc' } as CategoryTxnQuery);
+    const types = await query<{ value: string; n: number }>(
+      `SELECT txn_type AS value, COUNT(*)::int AS n FROM inventory_transactions WHERE ${whereClause} GROUP BY 1 ORDER BY 2 DESC LIMIT 30`, b.params);
+    const movementTypes = await query<{ value: string; n: number }>(
+      `SELECT btrim(substring(notes from 'Type: ([^|]+)')) AS value, COUNT(*)::int AS n FROM inventory_transactions
+        WHERE ${whereClause} AND notes LIKE '%Type: %' GROUP BY 1 ORDER BY 2 DESC LIMIT 40`, b.params);
+    const uoms = await query<{ value: string; n: number }>(
+      `SELECT uom AS value, COUNT(*)::int AS n FROM inventory_transactions WHERE ${whereClause} AND uom IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 30`, b.params);
+    const locations = await query<{ value: string; n: number }>(
+      `SELECT COALESCE(NULLIF(to_location, ''), NULLIF(department, '')) AS value, COUNT(*)::int AS n FROM inventory_transactions
+        WHERE ${whereClause} AND COALESCE(NULLIF(to_location, ''), NULLIF(department, '')) IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 60`, b.params);
+    sendOk(res, { txnTypes: types, movementTypes: movementTypes.filter((m) => m.value), uoms, locations });
+  }),
+);
+
+// 3b. p3-invsync: the movements the filters match, as Excel (same filters as the list).
+router.get(
+  '/categories/:category/transactions/export',
+  requirePermission('inventory.export'),
+  asyncHandler(async (req, res) => {
+    const category = parseCategory(req.params.category);
+    const q = categoryTxnSchema.parse(req.query);
+    const { b, whereClause } = categoryTxnFilter(category, q);
+    const counted = await queryOne<{ n: number; in_qty: string; out_qty: string; weight: string; amount: string }>(
+      `SELECT COUNT(*)::int AS n, COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'), 0) AS in_qty,
+              COALESCE(SUM(quantity) FILTER (WHERE direction = 'OUT'), 0) AS out_qty,
+              COALESCE(SUM(weight_kg), 0) AS weight, COALESCE(SUM(amount), 0) AS amount
+         FROM inventory_transactions WHERE ${whereClause}`, b.params,
+    );
+    const lim = b.push(XLSX_TABLE_CAP);
+    const rows = await query<Record<string, unknown>>(
+      `SELECT txn_date, txn_no, txn_type, direction, item_code, quantity, uom, weight_kg, rate, amount, balance_qty_after,
+              reference_doc_no, from_location, to_location, department, notes, origin, status, created_by_name, source_tab
+         FROM inventory_transactions WHERE ${whereClause}
+        ORDER BY txn_date DESC, source_row_index DESC NULLS FIRST, id DESC LIMIT ${lim}`,
+      b.params,
+    );
+    const filters = Object.entries({ ...q, page: undefined, pageSize: undefined, sortDir: undefined })
+      .filter(([, v]) => v !== undefined && v !== '' && v !== null)
+      .map(([k, v]) => `${k}: ${String(v)}`);
+    const buf = await tableXlsx({
+      title: `${category} stock movements`,
+      filters: [`Category: ${category}`, ...filters],
+      generatedBy: req.user?.employeeName ?? '',
+      total: counted?.n ?? rows.length,
+      rows: rows.map((r) => ({ ...r, in_qty: r.direction === 'IN' ? r.quantity : null, out_qty: r.direction === 'OUT' ? r.quantity : null })),
+      columns: [
+        { key: 'txn_date', label: 'Date', type: 'date', width: 12 },
+        { key: 'reference_doc_no', label: 'Document No', width: 18 },
+        { key: 'txn_type', label: 'Type', width: 20 },
+        { key: 'item_code', label: 'Item Code', width: 16 },
+        { key: 'in_qty', label: 'Inward Qty', type: 'qty', width: 12 },
+        { key: 'out_qty', label: 'Outward Qty', type: 'qty', width: 12 },
+        { key: 'uom', label: 'UOM', width: 8 },
+        { key: 'weight_kg', label: 'Weight (Kg)', type: 'qty', width: 12 },
+        { key: 'amount', label: 'Amount (Rs)', type: 'money', width: 14 },
+        { key: 'balance_qty_after', label: 'Balance After', type: 'qty', width: 12 },
+        { key: 'from_location', label: 'From', width: 16 },
+        { key: 'to_location', label: 'To', width: 22 },
+        { key: 'department', label: 'Department', width: 18 },
+        { key: 'notes', label: 'Details', width: 50 },
+        { key: 'origin', label: 'Origin', width: 8 },
+        { key: 'status', label: 'Status', width: 10 },
+        { key: 'created_by_name', label: 'Entered By', width: 18 },
+        { key: 'txn_no', label: 'Txn No', width: 22 },
+      ],
+      totals: {
+        in_qty: Number(counted?.in_qty ?? 0), out_qty: Number(counted?.out_qty ?? 0),
+        weight_kg: Number(counted?.weight ?? 0), amount: Number(counted?.amount ?? 0),
+      },
+    });
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="inventory_${category.toLowerCase()}_movements_${new Date().toISOString().slice(0, 10)}.xlsx"`);
+    res.status(200).send(buf);
   }),
 );
 
@@ -2363,6 +2952,12 @@ async function runSync(
   const body = syncBody.parse(req.body ?? {});
   if (body.applyLargeChanges && !req.user!.roles.includes('SUPER_ADMIN')) {
     throw AuthorizationError('Only a Super Admin can apply a sync that the safety check stopped.');
+  }
+  // p2-sec: while Live Sync (google_sync.enabled) is OFF a manual run is refused with 409, as the
+  // business-sheet run is, instead of answering 200 with a FAILED result and auditing it as a run.
+  const live = await queryOne<{ value: unknown }>("SELECT value FROM app_settings WHERE key = 'google_sync.enabled'");
+  if (!(live?.value === true || live?.value === 'true')) {
+    throw ConflictError('Google Sheets Live Sync is switched OFF, so the inventory sync does not run. Switch Live Sync ON first. Nothing was changed.');
   }
   const opts = { dryRun: body.dryRun, applyLargeChanges: body.applyLargeChanges, userId: req.user!.id };
   let results: CategorySyncResult[];

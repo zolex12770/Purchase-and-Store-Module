@@ -17,12 +17,15 @@ import { useMemo, useState } from 'react';
 import { SearchSelect, Button, type Option } from './ui';
 import { useDebounced } from './simple';
 import { Maximize2 } from 'lucide-react';
-import { useItemSearch, useSupplierSearch, masterSearchEmptyText, type ItemOption, type SupplierOption } from '../lib/masters';
+import {
+  useItemSearch, useSupplierSearch, useEmployees, uniqueEmployees, employeeLabel, masterSearchEmptyText, isUnclassifiedUnder,
+  type ItemOption, type SupplierOption, type EmployeeOption,
+} from '../lib/masters';
 import { ItemPickerDialog } from './ItemPickerDialog';
 
 export function ItemSelect({
   value, onChange, selectedCode, selectedDescription, placeholder = 'Type item code or name…',
-  disabled, invalid, excludeIds, indentTypeId,
+  disabled, invalid, excludeIds, indentTypeId, allowUnclassified = false, includeUnclassified = false,
 }: {
   value: number | null;
   onChange: (id: number | null, item: ItemOption | null) => void;
@@ -34,24 +37,36 @@ export function ItemSelect({
   invalid?: boolean;
   /** Items to leave out of the results — e.g. ones already on the document. */
   excludeIds?: ReadonlySet<number>;
-  /** Optional Indent Type to filter compatible items */
+  /** Only the items Item Master column L files under this Indent Type. */
   indentTypeId?: number | null;
+  /** indent.item_type_rule allows items column L does not classify: the enlarged picker offers its toggle. */
+  allowUnclassified?: boolean;
+  /** List those unclassified items too, after the type's own (badged "Unclassified"). */
+  includeUnclassified?: boolean;
 }) {
   const [term, setTerm] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
   const settled = useDebounced(term.trim(), 250);
-  const { data, isFetching, error } = useItemSearch(settled, true, indentTypeId);
+  const { data, isFetching, error } = useItemSearch(settled, true, indentTypeId, 250, 0, allowUnclassified && includeUnclassified);
 
   const options = useMemo<Option[]>(
     () => (data ?? [])
       .filter((it) => !excludeIds?.has(it.id) || it.id === value)
-      .map((it) => ({
-        value: it.id,
-        label: it.item_code,
-        sublabel: it.item_description,
-        meta: [it.uom_code, it.live_stock_qty != null ? `Stock: ${Number(it.live_stock_qty).toFixed(1)}` : null].filter(Boolean).join(' · ') || undefined,
-      })),
-    [data, excludeIds, value],
+      .map((it) => {
+        const distinctName = it.item_name && it.item_name.trim() && it.item_name.trim().toLowerCase() !== it.item_description.trim().toLowerCase()
+          ? it.item_name.trim()
+          : '';
+        return {
+          value: it.id,
+          label: it.item_code,
+          sublabel: distinctName ? `${distinctName} — ${it.item_description}` : it.item_description,
+          meta: [
+            isUnclassifiedUnder(it, indentTypeId) ? 'Unclassified' : null,
+            it.uom_code, it.live_stock_qty != null ? `Stock: ${Number(it.live_stock_qty).toFixed(1)}` : null,
+          ].filter(Boolean).join(' · ') || undefined,
+        };
+      }),
+    [data, excludeIds, value, indentTypeId],
   );
 
   return (
@@ -89,6 +104,8 @@ export function ItemSelect({
           onClose={() => setPickerOpen(false)}
           selectedId={value}
           indentTypeId={indentTypeId}
+          allowUnclassified={allowUnclassified}
+          initialUnclassified={includeUnclassified}
           excludeIds={excludeIds}
           onSelect={(it) => {
             onChange(it.id, it);
@@ -100,7 +117,7 @@ export function ItemSelect({
 }
 
 export function SupplierSelect({
-  value, onChange, selectedName, placeholder = 'Type supplier name…', disabled, invalid,
+  value, onChange, selectedName, placeholder = 'Type supplier name…', disabled, invalid, verifiedOnly = false,
 }: {
   value: number | null;
   onChange: (id: number | null, supplier: SupplierOption | null) => void;
@@ -109,15 +126,21 @@ export function SupplierSelect({
   placeholder?: string;
   disabled?: boolean;
   invalid?: boolean;
+  verifiedOnly?: boolean;
 }) {
   const [term, setTerm] = useState('');
   const settled = useDebounced(term.trim(), 250);
-  const { data, isFetching, error } = useSupplierSearch(settled);
+  const { data, isFetching, error } = useSupplierSearch(settled, true, verifiedOnly);
 
   const options = useMemo<Option[]>(
     () => (data ?? []).map((s) => ({
       value: s.id, label: s.supplier_name,
-      sublabel: [s.supplier_code, s.city, s.state].filter(Boolean).join(' · '),
+      sublabel: [
+        s.supplier_code,
+        s.city,
+        s.state,
+        s.verification_status && s.verification_status !== 'VERIFIED' ? `(${s.verification_status.toLowerCase()})` : null,
+      ].filter(Boolean).join(' · '),
     })),
     [data],
   );
@@ -137,6 +160,50 @@ export function SupplierSelect({
         if (v === null) { onChange(null, null); return; }
         const id = Number(v);
         onChange(id, (data ?? []).find((s) => s.id === id) ?? null);
+      }}
+    />
+  );
+}
+
+/**
+ * The ONE Employee / Requested By list every module uses (Indent, PO, GRN, Requisition, Issue, Job Work...).
+ * Source: GET /lookups/employees through useEmployees (lib/masters.ts): each person once, active employees
+ * only, shown as "Name (Employee ID)" so two people with one name never read as a duplicate. A saved value
+ * that is no longer in the active list (left the company, or a name imported from a sheet) is still shown
+ * exactly as saved via `selectedName`; it is never silently replaced or cleared.
+ */
+export function requesterOptions(users: readonly EmployeeOption[] | undefined): Option[] {
+  return uniqueEmployees(users).map((u) => ({
+    value: u.id, label: employeeLabel(u), sublabel: u.departmentName ?? undefined,
+  }));
+}
+
+export function RequesterSelect({
+  value, onChange, selectedName, placeholder = 'Type employee name or ID…', disabled, invalid,
+}: {
+  value: number | null;
+  onChange: (userId: number | null, user: EmployeeOption | null) => void;
+  /** The saved requester's own name (e.g. from the record), so it shows even when not in the active list. */
+  selectedName?: string | null;
+  placeholder?: string;
+  disabled?: boolean;
+  invalid?: boolean;
+}) {
+  const { data, isLoading, error } = useEmployees();
+  const options = useMemo(() => requesterOptions(data), [data]);
+  return (
+    <SearchSelect
+      value={value}
+      options={options}
+      selectedOption={value != null && selectedName ? { value, label: selectedName } : null}
+      placeholder={placeholder}
+      disabled={disabled}
+      invalid={invalid}
+      emptyText={error ? 'The employee list could not be loaded.' : isLoading ? 'Loading employees…' : 'No employee matches'}
+      onChange={(v) => {
+        if (v === null) { onChange(null, null); return; }
+        const id = Number(v);
+        onChange(id, (data ?? []).find((u) => u.id === id) ?? null);
       }}
     />
   );

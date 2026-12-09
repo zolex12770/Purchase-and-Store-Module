@@ -34,6 +34,8 @@ const fake = vi.hoisted(() => {
   const state = {
     authOptions: [] as Array<Record<string, unknown>>,
     requests: [] as Array<Record<string, unknown>>,
+    // p2-sec: run once when the sheet is read, before the key file is opened.
+    onBatchGet: null as null | (() => void),
   };
   class FakeGoogleAuth {
     constructor(readonly options: Record<string, unknown>) {
@@ -46,6 +48,9 @@ const fake = vi.hoisted(() => {
         // A permanent refusal, so the sync does not retry: it proves the read was attempted.
         batchGet: async (req: Record<string, unknown>) => {
           state.requests.push(req);
+          const hook = state.onBatchGet;
+          state.onBatchGet = null;
+          hook?.();
           // As google-auth-library does, the key file is first read by the first call: a
           // missing one fails there with ENOENT and its path, the way production would.
           const keyFile = (init?.auth as { options?: { keyFile?: string } } | undefined)?.options?.keyFile;
@@ -117,6 +122,9 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // p2-sec: these tests exercise the sync itself, which runs only while Live Sync (google_sync.enabled,
+  // seeded OFF) is ON since commit f0d5d1c. The OFF refusal is pinned in its own test.
+  await query(`UPDATE app_settings SET value = 'true'::jsonb WHERE key = 'google_sync.enabled'`);
 
   app = createApp();
   adminToken = await signInAndRotate('10221', 'Admin@12345', 'Zolex@Test2026');
@@ -259,9 +267,10 @@ describe('Key configured (production): read-only, with exactly that key', () => 
       // Present for the up-front check (which runs before the call returns), gone by the
       // time the sheet is read: a file-system code is not retried as a network blip.
       fs.writeFileSync(keyFile, '{}');
-      const run = syncCategoryFromSheet('GENERAL', { dryRun: true });
-      fs.rmSync(keyFile, { force: true });
-      const result = await run;
+      // p2-sec: removed as the sheet is read. Removed right after the call returned, as before, it
+      // was now gone before the client was built: the run first reads the Live Sync setting.
+      fake.state.onBatchGet = () => fs.rmSync(keyFile, { force: true });
+      const result = await syncCategoryFromSheet('GENERAL', { dryRun: true });
       expect(result.status).toBe('FAILED');
       expect(fake.state.requests).toHaveLength(1);
       expect(result.errorMessage).toMatch(/the Google key file could not be read \(ENOENT\)/);
@@ -467,5 +476,81 @@ describe('Refusals that are states of this server, not failed calls to Google', 
     expect((await first).status).toBe('SUCCESS');
     expect({ status: refusal?.status, code: refusal?.code, message: refusal?.message })
       .toEqual({ status: 409, code: 'CONFLICT', message: 'A synchronisation is already in progress. Please wait for it to finish.' });
+  });
+});
+
+/* ── p2-sec: Live Sync OFF refuses every run, manual or scheduled; ON lets them run ──────── */
+
+describe('Live Sync OFF: the business-sheet and inventory runs are refused (409); ON they run', () => {
+  const setLive = (on: boolean) =>
+    query(`UPDATE app_settings SET value = $1::jsonb WHERE key = 'google_sync.enabled'`, [JSON.stringify(on)]);
+
+  it('OFF: manual and scheduled runs are refused before anything is read or written', async () => {
+    const { runSync } = await import('../modules/google-sync/engine.js');
+    const { syncCategoryFromSheet } = await import('../modules/inventory/sync-engine.js');
+    const { runScheduledInventorySync } = await import('../modules/inventory/scheduler.js');
+    const jobs = await count('google_sync_jobs');
+    const checkpoints = await count('inventory_sync_checkpoints');
+    const requests = fake.state.requests.length;
+    let reads = 0;
+    const reader = async () => { reads += 1; throw new Error('must not be read'); };
+    await setLive(false);
+    try {
+      // Manual, through the screens.
+      const manual = await request(app).post('/api/v1/google-sync/run').set(auth(adminToken)).send({ dryRun: false });
+      expect(manual.status).toBe(409);
+      expect(manual.body.error.code).toBe('CONFLICT');
+      expect(manual.body.error.message).toMatch(/Live Sync is currently switched OFF/);
+      for (const url of ['/api/v1/inventory/sync/RM', '/api/v1/inventory/sync-all']) {
+        const res = await request(app).post(url).set(auth(adminToken)).send({ dryRun: false });
+        expect([url, res.status, res.body.error?.code]).toEqual([url, 409, 'CONFLICT']);
+        expect(res.body.error.message).toMatch(/Live Sync is switched OFF/);
+      }
+      // Scheduled: the business-sheet run is refused with 409; the inventory scheduler skips.
+      const scheduled = await runSync({ trigger: 'SCHEDULED' }).then(() => null, (e: unknown) => e as { status?: number; code?: string });
+      expect({ status: scheduled?.status, code: scheduled?.code }).toEqual({ status: 409, code: 'CONFLICT' });
+      expect(await runScheduledInventorySync({ reader })).toEqual({ ran: false, skipped: 'LIVE_SYNC_OFF' });
+      // A direct call of the inventory engine does not read either.
+      const direct = await syncCategoryFromSheet('RM', { reader });
+      expect(direct.status).toBe('FAILED');
+      expect(direct.errorMessage).toMatch(/Live Sync is switched OFF/);
+      expect(reads).toBe(0);
+      expect(fake.state.requests.length).toBe(requests);
+      expect(await count('google_sync_jobs')).toBe(jobs);
+      expect(await count('inventory_sync_checkpoints')).toBe(checkpoints);
+      // Refused runs leave nothing held: the next run is not told one is in progress.
+      expect((await import('../modules/google-sync/engine.js')).isSyncRunning()).toBe(false);
+    } finally {
+      await setLive(true);
+    }
+  });
+
+  it('ON: the same runs get past the Live Sync check (here to "not configured": no key), and a run with sheet contents completes', async () => {
+    const { runSync } = await import('../modules/google-sync/engine.js');
+    const manual = await request(app).post('/api/v1/google-sync/run').set(auth(adminToken)).send({ dryRun: true });
+    expect(manual.status).toBe(503);
+    expect(manual.body.error.code).toBe('SYNC_NOT_CONFIGURED');
+    const inventory = await request(app).post('/api/v1/inventory/sync/RM').set(auth(adminToken)).send({ dryRun: true });
+    expect(inventory.status).toBe(503);
+    expect(inventory.body.error.code).toBe('SYNC_NOT_CONFIGURED');
+    const [mapping] = await query<{ sheet_name: string }>(`SELECT sheet_name FROM google_sheet_mappings WHERE is_enabled ORDER BY sync_order LIMIT 1`);
+    const run = await runSync({ trigger: 'SCHEDULED', dryRun: true, sheets: [mapping!.sheet_name], reader: async () => [] });
+    expect(run.status).toBe('SUCCESS');
+  });
+
+  it('two runs started at the same moment: the second is refused with 409, never run alongside', async () => {
+    const { runSync } = await import('../modules/google-sync/engine.js');
+    const [mapping] = await query<{ sheet_name: string }>(`SELECT sheet_name FROM google_sheet_mappings WHERE is_enabled ORDER BY sync_order LIMIT 1`);
+    let reads = 0;
+    const reader = async () => { reads += 1; return []; };
+    // Started in the same tick: before the fix both passed the "already running" check.
+    const outcomes = await Promise.allSettled([
+      runSync({ trigger: 'MANUAL', dryRun: true, sheets: [mapping!.sheet_name], reader }),
+      runSync({ trigger: 'MANUAL', dryRun: true, sheets: [mapping!.sheet_name], reader }),
+    ]);
+    expect(outcomes.map((o) => o.status).sort()).toEqual(['fulfilled', 'rejected']);
+    const refused = outcomes.find((o) => o.status === 'rejected') as PromiseRejectedResult;
+    expect({ status: refused.reason?.status, code: refused.reason?.code }).toEqual({ status: 409, code: 'CONFLICT' });
+    expect(reads).toBe(1);
   });
 });

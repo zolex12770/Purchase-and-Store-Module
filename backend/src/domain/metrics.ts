@@ -172,6 +172,17 @@ export const METRICS: MetricDef[] = [
     permission: 'indent.view',
   },
   {
+    key: 'indent_overdue_count',
+    label: 'Overdue Indents',
+    description: 'Submitted or approved indents with a line past its required-by date and quantity still pending.',
+    formula: 'COUNT(DISTINCT indent_id) FROM v_indent_line_balance WHERE overdue',
+    unit: 'count',
+    source: 'v_indent_line_balance',
+    drilldown: '/indents/pending?view=OVERDUE',
+    inverse: true,
+    permission: 'indent.view',
+  },
+  {
     key: 'indent_rejection_rate',
     label: 'Rejection Rate',
     description: 'Share of decided indents that were rejected. A quality signal on requisitioning.',

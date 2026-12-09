@@ -11,7 +11,7 @@ import { api } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { Button, StatusBadge, Badge, LoadingBlock, ErrorState, EmptyState } from './ui';
 import { ReceiptBadge } from './simple';
-import { money, qty, text } from '../lib/format';
+import { money, qty, text, formatDate } from '../lib/format';
 
 interface PoLineData {
   po_line_id: number;
@@ -42,8 +42,17 @@ export function PoSubRow({ poId }: { poId: number }) {
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['po-sub-row', poId],
     queryFn: () => api.get<PoDetailResponse>(`/purchase-orders/${poId}`),
+    enabled: can('po.view'),
     staleTime: 30_000,
   });
+
+  if (!can('po.view')) {
+    return (
+      <div style={{ padding: 'var(--space-3) var(--space-4)', color: 'var(--text-3)', fontSize: 'var(--text-xs)' }}>
+        You do not have permission to view purchase order details.
+      </div>
+    );
+  }
 
   if (isLoading) {
     return (
@@ -107,7 +116,7 @@ export function PoSubRow({ poId }: { poId: number }) {
       {lines.length === 0 ? (
         <EmptyState title="No line items found on this order." />
       ) : (
-        <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
+        <div className="table-wrap" style={{ maxHeight: 320, border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
           <table className="table table-compact" style={{ width: '100%', marginBottom: 0 }}>
             <thead>
               <tr>
@@ -168,6 +177,17 @@ interface GrnLineData {
   receipt_location?: string | null;
   po_no?: string | null;
   qc_inspection_status?: string | null;
+  /** p11 (owner, 2026-12-04): item-wise source indent and PO figures (GET /grn/:id, domain/grn-indent-sources.ts). */
+  indent_refs?: string | null;
+  indent_no?: string | null; // older API: the first source indent only
+  indent_dates?: string | null;
+  indent_qty?: string | number | null;
+  po_date?: string | null;
+  po_qty?: string | number | null;
+  rate?: string | number | null;
+  gst_pct?: string | number | null;
+  amount?: string | number | null;
+  po_line_id?: number | null;
 }
 
 interface GrnDetailResponse {
@@ -177,12 +197,22 @@ interface GrnDetailResponse {
 
 export function GrnSubRow({ grnId }: { grnId: number }) {
   const navigate = useNavigate();
+  const { can } = useAuth();
 
   const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['grn-sub-row', grnId],
     queryFn: () => api.get<GrnDetailResponse>(`/grn/${grnId}`),
+    enabled: can('grn.view'),
     staleTime: 30_000,
   });
+
+  if (!can('grn.view')) {
+    return (
+      <div style={{ padding: 'var(--space-3) var(--space-4)', color: 'var(--text-3)', fontSize: 'var(--text-xs)' }}>
+        You do not have permission to view GRN details.
+      </div>
+    );
+  }
 
   if (isLoading) {
     return (
@@ -213,7 +243,7 @@ export function GrnSubRow({ grnId }: { grnId: number }) {
           <span>
             <strong>{header.supplier_name as string}</strong>
             {header.po_no ? ` · PO: ${header.po_no as string}` : ''}
-            {header.invoice_no ? ` · Invoice: ${header.invoice_no as string}` : ''}
+            {header.invoice_no ? ` · Bill No.: ${header.invoice_no as string}${header.invoice_date ? ` (${formatDate(header.invoice_date as string)})` : ''}` : header.invoice_date ? ` · Bill Date: ${formatDate(header.invoice_date as string)}` : ''}
             {header.challan_no ? ` · Challan: ${header.challan_no as string}` : ''}
             {header.received_by_name ? ` · Receiver: ${header.received_by_name as string}` : ''}
           </span>
@@ -234,16 +264,24 @@ export function GrnSubRow({ grnId }: { grnId: number }) {
       {lines.length === 0 ? (
         <EmptyState title="No items found on this receipt." />
       ) : (
-        <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
+        <div className="table-wrap" style={{ maxHeight: 320, border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
           <table className="table table-compact" style={{ width: '100%', marginBottom: 0 }}>
             <thead>
               <tr>
                 <th style={{ width: 34 }}>#</th>
                 <th>Item</th>
                 {lines.some((l) => l.po_no) && <th>PO Ref</th>}
+                <th>Indent No.</th>
+                <th>Indent Date</th>
+                <th className="right">Indent Qty</th>
+                <th>PO Date</th>
+                <th className="right">PO Qty</th>
                 <th className="right">Received Qty</th>
                 <th className="right">Accepted Qty</th>
                 <th className="right">Rejected Qty</th>
+                <th className="right">Rate (as per PO)</th>
+                <th className="right">GST</th>
+                <th className="right">Value</th>
                 <th>Location</th>
                 <th>QC / Status</th>
               </tr>
@@ -262,6 +300,11 @@ export function GrnSubRow({ grnId }: { grnId: number }) {
                   {lines.some((line) => line.po_no) && (
                     <td><span className="cell-code">{l.po_no ?? '—'}</span></td>
                   )}
+                  <td><span className="cell-code">{l.indent_refs || l.indent_no || '—'}</span></td>
+                  <td className="cell-muted">{l.indent_dates || '—'}</td>
+                  <td className="right num">{l.indent_qty != null ? `${qty(l.indent_qty)} ${text(l.uom_code)}` : '—'}</td>
+                  <td className="cell-muted">{l.po_date ? formatDate(l.po_date) : '—'}</td>
+                  <td className="right num">{l.po_qty != null ? `${qty(l.po_qty)} ${text(l.uom_code)}` : '—'}</td>
                   <td className="right num cell-strong">{qty(l.grn_qty)} {text(l.uom_code)}</td>
                   <td className="right num" style={{ color: 'var(--success-700)' }}>
                     {l.accepted_qty != null ? qty(l.accepted_qty) : '—'}
@@ -269,6 +312,9 @@ export function GrnSubRow({ grnId }: { grnId: number }) {
                   <td className="right num" style={{ color: Number(l.rejected_qty ?? 0) > 0 ? 'var(--danger-600)' : 'var(--text-muted)' }}>
                     {l.rejected_qty != null ? qty(l.rejected_qty) : '—'}
                   </td>
+                  <td className="right num">{l.po_line_id != null && l.rate != null ? money(l.rate, 2) : '—'}</td>
+                  <td className="right num cell-muted">{l.po_line_id != null ? `${Number(l.gst_pct ?? 0)}%` : '—'}</td>
+                  <td className="right num">{l.amount != null ? money(l.amount) : '—'}</td>
                   <td><span className="cell-muted">{l.receipt_location || '—'}</span></td>
                   <td>
                     {l.qc_inspection_status ? (
@@ -370,7 +416,7 @@ export function IndentSubRow({ indentId }: { indentId: number }) {
       {lines.length === 0 ? (
         <EmptyState title="No items found on this indent." />
       ) : (
-        <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
+        <div className="table-wrap" style={{ maxHeight: 320, border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
           <table className="table table-compact" style={{ width: '100%', marginBottom: 0 }}>
             <thead>
               <tr>
@@ -486,7 +532,7 @@ export function RequisitionSubRow({ requisitionId }: { requisitionId: number }) 
       {lines.length === 0 ? (
         <EmptyState title="No items found on this requisition." />
       ) : (
-        <div style={{ maxHeight: 320, overflowY: 'auto', border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
+        <div className="table-wrap" style={{ maxHeight: 320, border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-sm)', background: 'var(--surface-1)' }}>
           <table className="table table-compact" style={{ width: '100%', marginBottom: 0 }}>
             <thead>
               <tr>

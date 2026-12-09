@@ -19,6 +19,8 @@ import {
 import { LiveDataVerifyModal } from '../../components/LiveDataVerifyModal';
 import { BusinessSheetsPanel } from '../../components/health/BusinessSheetsPanel';
 import { InventorySheetsPanel } from '../../components/health/InventorySheetsPanel';
+// p3-invsheet: the ERP-owned Inventory Database spreadsheet (status sync.view, actions sync.admin)
+import { InventoryDbPanel } from '../../components/health/InventoryDbPanel';
 import { QuarantineList, PENDING_QUARANTINE, type QuarantineFilter } from '../../components/health/QuarantineList';
 import { dataStatusLook, formatIst, type Diagnostics } from '../../components/health/healthModel';
 import { count, text } from '../../lib/format';
@@ -27,8 +29,11 @@ const QUARANTINE_ID = 'system-health-quarantine';
 
 /** What each overall state asks of the administrator. */
 const STATE_HINT: Record<string, string> = {
-  UP_TO_DATE: 'Both kinds of sheet were read on time and nothing is waiting for an administrator.',
+  UP_TO_DATE: 'Both kinds of sheet were read on time. Refused rows, open issues and quarantined rows below are for review.',
   UPDATING: 'A refresh is running now. This screen updates itself every minute.',
+  DELAYED: 'A sheet has not been read on time: the business sheet within two sync intervals, or an inventory category (late or with a blocked tab). Open issues and quarantined rows below are for review and do not change this state.',
+  ERROR: 'The last refresh failed, or a sheet tab could not be read from Google (quota or network). The next scheduled check retries.',
+  // Servers before p7/live.
   ATTENTION: 'Something below needs an administrator: a failed or late run, an open sheet issue, a blocked inventory tab or a row waiting in quarantine.',
   NOT_CONFIGURED: 'Live Sync is switched off, or no Google connection is configured, so the sheets are not read automatically.',
 };
@@ -98,6 +103,8 @@ export default function SystemHealth() {
             <ReplicaCard replica={d.replica} />
             <BackupsCard backups={d.backups} canOpen={can('backup.view')} />
           </div>
+
+          {can('sync.view') && <InventoryDbPanel canRun={can('sync.admin')} />}
         </div>
       )}
 

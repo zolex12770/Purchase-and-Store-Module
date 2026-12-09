@@ -9,28 +9,34 @@
  * step 4 of the owner's four, Print/View: the step bar, what was saved, and
  * Print / PDF / Labels within reach.
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Pencil, Send, Ban, Printer, Trash2, ShoppingCart, FileDown, Tag } from 'lucide-react';
+import { ArrowLeft, Pencil, Send, Ban, Trash2, ShoppingCart, Tag } from 'lucide-react';
 import { api } from '../../lib/api';
 import { ItemHistoryModal, ItemHistoryButton } from '../../components/ItemHistoryModal';
+import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal'; // p2-docs
+import { DocumentActionBar, EmbeddedDocumentPreview } from '../../components/DocumentActionBar';
 import { useSubmitOnce, useSubmitGuard, isOutcomeUnknown } from '../../lib/submission';
 import { statusMeta } from '../../lib/status';
 import { grnSavedStep } from '../../lib/grnPick';
-import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
 import { useToast } from '../../components/Toast';
 import { PageHeader, PrintHeader } from '../../layout/AppShell';
 import {
   Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog,
-  DetailItem, DetailGrid, LoadingBlock, ErrorState,
+  DetailItem, DetailGrid, LoadingBlock, ErrorState, Segmented,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
 import { HelpStrip, StepBar } from '../../components/simple';
 import { money, qty, formatDate, formatDateTime, count, text } from '../../lib/format';
+import { withFy } from '../../lib/financialYear';
 import { qcBadgeLabel, lineQc, hasLots, savedNote, type JustSaved } from '../../lib/grnQc';
 import { refreshAfterGrnChange } from '../../lib/grnRefresh';
+import { excessLinesFromError, withExcess, type ExcessConfirmation, type ExcessLine } from '../../lib/excessQty';
+import { ExcessConfirmDialog } from '../../components/ExcessConfirmDialog';
+import { WorkflowTracker } from '../../components/WorkflowTracker';
+import { grnStages } from '../../lib/workflowStages';
 
 interface GrnLine {
   id: number;
@@ -38,13 +44,23 @@ interface GrnLine {
   po_line_id: number | null;
   item_id: number;
   item_code: string;
+  item_name?: string;
   item_description: string;
   item_specification: string | null;
   indent_no: string | null;
+  /** p11 (owner, 2026-12-04): the source indent(s) with FY when it differs, their dates and quantity, the PO date. */
+  indent_refs?: string | null;
+  indent_dates?: string | null;
+  indent_qty?: string | null;
+  po_date?: string | null;
   po_no: string | null;
   grn_qty: string;
   invoice_qty: string | null;
   rate: string;
+  discount_pct?: string;
+  gst_pct?: string;
+  base_amount?: string;
+  gst_amount?: string;
   amount: string;
   uom_code: string | null;
   accepted_qty: string | null;
@@ -57,6 +73,10 @@ interface GrnLine {
   label_count: string | null;
   label_qty: string | null;
   remarks: string;
+  /** Owner 5-Dec-2026: a line removed by an amendment (kept with quantity 0, migration 147). */
+  voided_at?: string | null;
+  void_reason?: string | null;
+  voided_by_name?: string | null;
   po_qty: string | null;
   received_qty: string | null;
   pending_grn_qty: string | null;
@@ -65,11 +85,24 @@ interface GrnLine {
   mln_sr_no: number | null;
   /** The line's quality inspection; null when its item needs none (backend GET /grn/:id). */
   qc_inspection_status: string | null;
+  /** p3-items: the line's QC Required, the item's Item Master setting now, and a waiver. */
+  qc_required?: boolean;
+  item_qc_required?: boolean;
+  qc_override_reason?: string | null;
+  qc_override_by_name?: string | null;
+  /** The indent's Requested By (PO lines). */
+  requested_by_name?: string | null;
+  /** The PO line's receipt status (v_po_line_balance) and why it was closed. */
+  po_line_status?: string | null;
+  po_line_is_closed?: boolean | null;
+  po_line_closed_reason?: string | null;
 }
 
 interface GrnDoc {
   id: number;
   grn_no: string;
+  /** p8: the GRN's financial year ('2026-27'): numbers restart every 1 April. */
+  financial_year?: string | null;
   grn_date: string;
   grn_time: string;
   status: string;
@@ -102,6 +135,8 @@ interface GrnDoc {
   supplier_city: string;
   supplier_state: string;
   received_by_name: string | null;
+  requester_name?: string | null;
+  requester_employee_name?: string | null;
   posted_by_name: string | null;
   created_by_name: string | null;
   lines: GrnLine[];
@@ -137,12 +172,28 @@ function GrnDetailView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const { can } = useAuth();
+  // Closing / reopening the rest of a PO line for receipt (po.approve, docs/CLOSE_LOGIC_GRN.md).
+  const [receiptAction, setReceiptAction] = useState<{ kind: 'close' | 'reopen'; line: GrnLine } | null>(null);
+  const [receiptReason, setReceiptReason] = useState('');
+  const receiptMutation = useMutation({
+    mutationFn: (a: { kind: 'close' | 'reopen'; poLineId: number; reason: string }) =>
+      api.post<{ message: string }>(`/grn/po-lines/${a.poLineId}/${a.kind === 'close' ? 'close-receipt' : 'reopen-receipt'}`, { reason: a.reason }),
+    onSuccess: (res, a) => {
+      toast.success(a.kind === 'close' ? 'Closed for receipt' : 'Open for receipt again', res.message);
+      setReceiptAction(null); setReceiptReason('');
+      void refreshAfterGrnChange(qc);
+      void refetch();
+    },
+    onError: (err) => toast.fromError(err),
+  });
   const toast = useToast();
-  const download = useDownload();
   const qc = useQueryClient();
 
   const [action, setAction] = useState<ActionKind | null>(null);
   const [historyItemId, setHistoryItemId] = useState<number | null>(null);
+  // p2-docs: preview, print, PDF and Excel of the soft copy (components/DocumentSoftCopyModal).
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [docView, setDocView] = useState<'details' | 'print'>('details');
   const [reason, setReason] = useState('');
   // A post or cancel whose answer never came: said inside the dialog, beside the button
   // to press again, as on Receive Material (a toast stays until closed and can cover it).
@@ -152,10 +203,16 @@ function GrnDetailView() {
     else toast.fromError(err, fallback);
   };
 
-  const { data, isLoading, error, refetch } = useQuery({
+  const { data: rawData, isLoading, error, refetch } = useQuery({
     queryKey: ['grn-doc', id],
     queryFn: () => api.get<GrnDoc>(`/grn/${id}`),
   });
+  // Lines removed by an amendment (migration 147) are listed apart below the table and count nowhere.
+  const data = useMemo(
+    () => (rawData ? { ...rawData, lines: rawData.lines.filter((l) => l.voided_at == null) } : rawData),
+    [rawData],
+  );
+  const removedLines = useMemo(() => (rawData?.lines ?? []).filter((l) => l.voided_at != null), [rawData]);
 
   const done = (res: { message: string }, kind: ActionKind) => {
     toast.success(kind === 'post' ? 'GRN posted' : kind === 'cancel' ? 'GRN cancelled' : 'Draft deleted', res.message);
@@ -168,11 +225,19 @@ function GrnDetailView() {
   };
   // Post and cancel move stock: each is sent once, and a press after a lost answer gets
   // the first answer ("posted") instead of "already posted" (core/idempotency.ts).
+  // Owner rule 3-Dec-2026: posting a draft whose lines exceed what their PO has outstanding needs the
+  // excess confirmed with a reason; the server's 409 opens the confirmation, and the post goes again.
+  const [excessAsk, setExcessAsk] = useState<ExcessLine[] | null>(null);
+  const postFailed = failed('The GRN was not posted');
   const postGrn = useSubmitOnce({
     formId: `grn-post-${id}`,
-    send: (payload: Record<string, never>, key) => api.post<{ message: string }>(`/grn/${id}/post`, payload, { idempotencyKey: key }),
+    send: (payload: Partial<ExcessConfirmation>, key) => api.post<{ message: string }>(`/grn/${id}/post`, payload, { idempotencyKey: key }),
     onSuccess: (res) => done(res, 'post'),
-    onError: failed('The GRN was not posted'),
+    onError: (err) => {
+      const excess = excessLinesFromError(err);
+      if (excess) { setExcessAsk(excess); return; }
+      postFailed(err);
+    },
   });
   const cancelGrn = useSubmitOnce({
     formId: `grn-cancel-${id}`,
@@ -194,6 +259,9 @@ function GrnDetailView() {
     else if (action === 'cancel') cancelGrn.submit({ reason: reason.trim() });
     else if (action === 'delete' && deleteGuard.start()) deleteDraft.mutate();
   };
+
+  // p9: where the receipt stands in the purchase process (display only), from this GRN alone.
+  const workflowStages = useMemo(() => (data ? grnStages(data) : []), [data]);
 
   if (isLoading) return <LoadingBlock label="Loading GRN…" />;
   if (error) return <ErrorState error={error} onRetry={() => void refetch()} />;
@@ -217,12 +285,12 @@ function GrnDetailView() {
 
   return (
     <>
-      <PrintHeader title={`Goods Receipt Note ${data.grn_no}`} />
+      <PrintHeader title={`Goods Receipt Note ${withFy(data.grn_no, data.financial_year)}`} />
 
       <PageHeader
         title={
           <span className="row" style={{ gap: 'var(--sp-3)', flexWrap: 'wrap' }}>
-            {data.grn_no}
+            {withFy(data.grn_no, data.financial_year)}
             <StatusBadge status={data.status} />
             {qcLabel && <StatusBadge status={data.qc_status} label={qcLabel} />}
             {isDirect && <Badge tone="info" plain>Direct GRN</Badge>}
@@ -238,11 +306,7 @@ function GrnDetailView() {
         actions={
           <>
             <Button variant="ghost" size="sm" icon={<ArrowLeft size={13} />} onClick={() => navigate('/grn')}>Back</Button>
-            <Button variant="secondary" size="sm" icon={<Printer size={13} />} onClick={() => window.print()}>Print</Button>
-            <Button variant="secondary" size="sm" icon={<FileDown size={13} />}
-                    onClick={() => void download(`/grn/${id}/pdf`, `${data.grn_no}.pdf`)}>
-              PDF
-            </Button>
+            <DocumentActionBar kind="grn" id={Number(id)} docNo={data.grn_no} onOpenPreview={() => setPreviewOpen(true)} />
             {/* A line held for QC gets its lot only when QC passes it: with no lot
                 yet there is no label to print. */}
             {isPosted && hasLots(data.lines) && (
@@ -252,8 +316,11 @@ function GrnDetailView() {
               </Button>
             )}
 
-            {(isDraft || isPosted) && can('grn.edit') && (
-              <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => navigate(`/grn/${id}/edit`)}>Edit</Button>
+            {((isDraft && can('grn.edit')) || (isPosted && (can('grn.edit') || can('grn.adjust')))) && (
+              <Button variant="secondary" size="sm" icon={<Pencil size={13} />} onClick={() => navigate(`/grn/${id}/edit`)}
+                      title={isPosted ? 'Amend this posted GRN: correct quantities and details, add or remove lines, with a reason' : undefined}>
+                {isPosted ? 'Amend' : 'Edit'}
+              </Button>
             )}
             {isDraft && can('grn.approve') && (
               <Button variant="primary" size="sm" icon={<Send size={13} />} onClick={() => setAction('post')}>Post GRN</Button>
@@ -282,11 +349,7 @@ function GrnDetailView() {
             <strong>{note.title}</strong>{' '}{note.text}
             {data.status !== 'DRAFT' && (
               <div className="row" style={{ gap: 'var(--sp-2)', flexWrap: 'wrap', marginTop: 'var(--sp-2)' }}>
-                <Button variant="primary" icon={<Printer size={15} />} onClick={() => window.print()}>Print GRN</Button>
-                <Button variant="secondary" icon={<FileDown size={15} />}
-                        onClick={() => void download(`/grn/${id}/pdf`, `${data.grn_no}.pdf`)}>
-                  Download PDF
-                </Button>
+                <DocumentActionBar kind="grn" id={Number(id)} docNo={data.grn_no} onOpenPreview={() => setPreviewOpen(true)} primaryPrint />
                 {isPosted && hasLots(data.lines) && (
                   <Button variant="secondary" icon={<Tag size={15} />} onClick={() => navigate(`/grn/labels?grnId=${id}`)}>
                     Print Labels
@@ -297,6 +360,9 @@ function GrnDetailView() {
           </HelpStrip>
         </div>
       )}
+
+      <WorkflowTracker title="Purchase process" stages={workflowStages} status={<StatusBadge status={data.status} />} />
+
       {!note && isPosted && heldLines > 0 && (
         <HelpStrip>
           <strong>{count(heldLines)} of {count(data.lines.length)} line(s) are held for quality inspection.</strong>{' '}
@@ -331,6 +397,23 @@ function GrnDetailView() {
         </div>
       )}
 
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: 'var(--sp-3)', gap: 'var(--sp-2)', flexWrap: 'wrap' }}>
+        <Segmented
+          ariaLabel="GRN view mode"
+          size="sm"
+          value={docView}
+          onChange={(v) => setDocView(v as 'details' | 'print')}
+          options={[
+            { value: 'details', label: 'ERP Details' },
+            { value: 'print', label: 'Official Print Format' },
+          ]}
+        />
+      </div>
+
+      {docView === 'print' ? (
+        <EmbeddedDocumentPreview kind="grn" id={Number(id)} docNo={data.grn_no} refreshKey={`${data.status}|${data.qc_status ?? ''}|${data.lines.length}`} />
+      ) : (
+        <>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
         <StatTile label="Lines received" value={count(data.lines.length)} />
         <StatTile label="Total quantity" value={qty(totalQty)} tone="success" />
@@ -363,6 +446,7 @@ function GrnDetailView() {
               <DetailItem label="Driver">{text(data.driver_name)}</DetailItem>
               <DetailItem label="L.R. no. / date">{text(data.lr_no)}{data.lr_date ? ` · ${formatDate(data.lr_date)}` : ''}</DetailItem>
               <DetailItem label="Received by">{text(data.received_by_name)}</DetailItem>
+              <DetailItem label="Requested by">{text(data.requester_name || data.requester_employee_name)}</DetailItem>
               <DetailItem label="Posted by">{text(data.posted_by_name)}</DetailItem>
               <DetailItem label="Posted at">{data.posted_at ? formatDateTime(data.posted_at) : '—'}</DetailItem>
               {data.remarks && <DetailItem label="Remarks">{data.remarks}</DetailItem>}
@@ -383,7 +467,7 @@ function GrnDetailView() {
               {!isDirect && (
                 <>
                   <DetailItem label={isMultiPo ? 'PO no(s).' : 'PO no.'} mono>{isMultiPo ? data.poNumbers.join(', ') : text(data.po_no)}</DetailItem>
-                  <DetailItem label="PO type">{text(data.po_type_name)}</DetailItem>
+                  <DetailItem label="Indent type">{text(data.po_type_name)}</DetailItem>
                   {!isMultiPo && <DetailItem label="PO status">{data.po_status ? <StatusBadge status={data.po_status} /> : '—'}</DetailItem>}
                 </>
               )}
@@ -402,18 +486,23 @@ function GrnDetailView() {
           subtitle={isDirect ? 'Direct receipt — no purchase order balance is affected' : 'PO balances shown alongside are the current position, after this receipt if it is posted'}
         />
         <CardBody flush>
-          <div className="table-wrap" style={{ overflowX: 'auto' }}>
+          <div className="table-wrap" style={{ maxHeight: '68vh' }}>
             <table className="table">
               <thead>
                 <tr>
                   <th style={{ width: 40 }}>#</th>
                   {!isDirect && <th>Indent / PO</th>}
+                  {!isDirect && <th>Indent Date</th>}
+                  {!isDirect && <th className="right">Indent Qty</th>}
+                  {!isDirect && <th>PO Date</th>}
+                  {!isDirect && <th className="right">PO Qty</th>}
                   <th>Item</th>
                   <th>MLN No.</th>
                   <th className="right">Invoice Qty</th>
                   <th className="right">GRN Qty</th>
                   <th className="center">UOM</th>
-                  <th className="right">Rate</th>
+                  <th className="right">Rate (as per PO)</th>
+                  <th className="right">GST</th>
                   <th className="right">Value</th>
                   <th>Batch / Location</th>
                   {inspected && <th>Quality</th>}
@@ -428,12 +517,19 @@ function GrnDetailView() {
                     <td className="cell-muted num">{l.line_no}</td>
                     {!isDirect && (
                       <td style={{ fontSize: 'var(--text-2xs)' }}>
-                        {l.indent_no && <div className="cell-muted">Indent: {l.indent_no}</div>}
+                        <div className="cell-muted">Indent: {l.indent_refs || l.indent_no || '—'}</div>
                         <div className="cell-code">{text(l.po_no)}</div>
                       </td>
                     )}
+                    {!isDirect && <td className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }}>{l.indent_dates || '—'}</td>}
+                    {!isDirect && <td className="right num">{l.indent_qty != null ? qty(l.indent_qty) : '—'}</td>}
+                    {!isDirect && <td className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }}>{l.po_date ? formatDate(l.po_date) : '—'}</td>}
+                    {!isDirect && <td className="right num">{l.po_qty != null ? qty(l.po_qty) : '—'}</td>}
                     <td style={{ maxWidth: 300 }}>
                       <div className="cell-code row" style={{ gap: 4 }}>{l.item_code}<ItemHistoryButton onOpen={() => setHistoryItemId(l.item_id)} /></div>
+                      {l.item_name && l.item_name.trim() && l.item_name.trim().toLowerCase() !== l.item_description.trim().toLowerCase() && (
+                        <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 500 }}>{l.item_name}</div>
+                      )}
                       <div className="cell-wrap cell-strong">{l.item_description}</div>
                       {l.item_specification && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
@@ -443,6 +539,17 @@ function GrnDetailView() {
                       {l.remarks && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--ink-700)', fontStyle: 'italic', marginTop: 2 }}>
                           Remark: {l.remarks}
+                        </div>
+                      )}
+                      {l.requested_by_name && (
+                        <div className="cell-muted" style={{ fontSize: 'var(--text-2xs)', marginTop: 2 }}>Requested by: {l.requested_by_name}</div>
+                      )}
+                      <div style={{ fontSize: 'var(--text-2xs)', marginTop: 2 }} className="cell-muted">
+                        QC Required: {l.qc_required ? 'Yes' : 'No'} · Item Master: {l.item_qc_required ? 'QC Required' : 'no QC'}
+                      </div>
+                      {l.qc_override_reason && (
+                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--warning-700)', marginTop: 2 }}>
+                          QC waived{l.qc_override_by_name ? ` by ${l.qc_override_by_name}` : ''}: {l.qc_override_reason}
                         </div>
                       )}
                     </td>
@@ -458,8 +565,19 @@ function GrnDetailView() {
                     <td className="right num cell-muted">{l.invoice_qty ? qty(l.invoice_qty) : '—'}</td>
                     <td className="right num cell-strong" style={{ color: 'var(--success-600)' }}>{qty(l.grn_qty)}</td>
                     <td className="center"><Badge tone="neutral" plain>{l.uom_code ?? '—'}</Badge></td>
-                    <td className="right num cell-muted">{money(l.rate, 4)}</td>
-                    <td className="right num cell-strong">{money(l.amount)}</td>
+                    <td className="right num cell-muted">
+                      <div>{money(l.rate, 4)}</div>
+                      {Number(l.discount_pct ?? 0) > 0 && (
+                        <div style={{ fontSize: 'var(--text-2xs)' }}>after {Number(l.discount_pct)}% disc</div>
+                      )}
+                    </td>
+                    <td className="right num cell-muted">{l.po_line_id != null ? `${Number(l.gst_pct ?? 0)}%` : '—'}</td>
+                    <td className="right num cell-strong">
+                      <div>{money(l.amount)}</div>
+                      {Number(l.gst_pct ?? 0) > 0 && (
+                        <div className="cell-muted" style={{ fontSize: 'var(--text-2xs)', fontWeight: 400 }}>incl. {Number(l.gst_pct)}% GST</div>
+                      )}
+                    </td>
                     <td style={{ fontSize: 'var(--text-2xs)' }} className="cell-muted">
                       {[l.batch_no, l.receipt_location].filter(Boolean).join(' · ') || '—'}
                     </td>
@@ -486,7 +604,18 @@ function GrnDetailView() {
                     )}
                     {!isDirect && (
                       <td className="right num" style={{ color: Number(l.pending_grn_qty ?? 0) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
-                        {l.pending_grn_qty ? qty(l.pending_grn_qty) : '—'}
+                        {l.po_line_is_closed ? (
+                          <span title={l.po_line_closed_reason ?? undefined}>Closed{l.po_line_closed_reason ? `: ${l.po_line_closed_reason}` : ''}</span>
+                        ) : l.pending_grn_qty ? qty(l.pending_grn_qty) : '—'}
+                        {l.po_line_id != null && can('po.approve') && isPosted && (l.po_line_is_closed || Number(l.pending_grn_qty ?? 0) > 0) && (
+                          <div style={{ marginTop: 4 }}>
+                            <Button size="sm" variant="ghost"
+                                    title={l.po_line_is_closed ? 'Open the rest of this PO line for receipt again' : 'The supplier will not deliver the rest: close it for receipt'}
+                                    onClick={(e) => { e.stopPropagation(); setReceiptReason(''); setReceiptAction({ kind: l.po_line_is_closed ? 'reopen' : 'close', line: l }); }}>
+                              {l.po_line_is_closed ? 'Reopen' : 'Close rest'}
+                            </Button>
+                          </div>
+                        )}
                       </td>
                     )}
                   </tr>
@@ -495,9 +624,10 @@ function GrnDetailView() {
               </tbody>
               <tfoot>
                 <tr>
-                  <td colSpan={isDirect ? 3 : 4}>Total</td>
+                  <td colSpan={isDirect ? 3 : 8}>Total</td>
                   <td className="right num">{qty(totalInvoiceQty)}</td>
                   <td className="right num">{qty(totalQty)}</td>
+                  <td />
                   <td />
                   <td />
                   <td className="right num" style={{ fontSize: 'var(--text-md)' }}>{money(totalValue)}</td>
@@ -506,9 +636,47 @@ function GrnDetailView() {
               </tfoot>
             </table>
           </div>
+          {removedLines.length > 0 && (
+            <div style={{ padding: 'var(--sp-3) var(--sp-4)', borderTop: '1px solid var(--border)' }}>
+              <div style={{ fontWeight: 600, fontSize: 'var(--text-sm)', marginBottom: 4 }}>Lines removed by an amendment</div>
+              {removedLines.map((l) => (
+                <div key={l.id} className="cell-muted" style={{ fontSize: 'var(--text-xs)', marginBottom: 2 }}>
+                  <span style={{ textDecoration: 'line-through' }}>Line {l.line_no} · <span className="cell-code">{l.item_code}</span> {l.item_description}</span>
+                  {l.mln_no ? ` · lot ${l.mln_no} (now 0)` : ''}
+                  {' '}· removed {l.voided_at ? formatDateTime(l.voided_at) : ''}{l.voided_by_name ? ` by ${l.voided_by_name}` : ''}
+                  {l.void_reason ? `: ${l.void_reason}` : ''}
+                </div>
+              ))}
+            </div>
+          )}
         </CardBody>
       </Card>
+        </>
+      )}
 
+      <ConfirmDialog
+        open={receiptAction !== null}
+        onClose={() => { if (!receiptMutation.isPending) { setReceiptAction(null); setReceiptReason(''); } }}
+        onConfirm={() => {
+          if (receiptAction?.line.po_line_id != null) {
+            receiptMutation.mutate({ kind: receiptAction.kind, poLineId: receiptAction.line.po_line_id, reason: receiptReason.trim() });
+          }
+        }}
+        loading={receiptMutation.isPending}
+        title={receiptAction?.kind === 'reopen' ? 'Reopen this PO line for receipt?' : 'Close the rest of this PO line?'}
+        confirmLabel={receiptAction?.kind === 'reopen' ? 'Reopen' : 'Close rest'}
+        variant={receiptAction?.kind === 'reopen' ? 'primary' : 'danger'}
+        requireReason
+        reasonLabel={receiptAction?.kind === 'reopen' ? 'Reason for reopening' : 'Reason for closing the rest'}
+        reasonValue={receiptReason}
+        onReasonChange={setReceiptReason}
+        message={receiptAction ? (
+          receiptAction.kind === 'reopen'
+            ? <>{receiptAction.line.item_code} on PO <strong>{receiptAction.line.po_no}</strong> will be open for receipt again: what was not received becomes pending.</>
+            : <>{qty(receiptAction.line.pending_grn_qty ?? '0')} of {receiptAction.line.item_code} still pending on PO <strong>{receiptAction.line.po_no}</strong> will not be received.
+                The PO is completed once every line is received in full or closed.</>
+        ) : null}
+      />
       <ConfirmDialog
         open={action !== null}
         onClose={() => { if (!busy) { setAction(null); setReason(''); setNoAnswer(null); } }}
@@ -551,6 +719,19 @@ function GrnDetailView() {
           )}
         </>}
       />
+      <DocumentSoftCopyModal kind="grn" id={Number(id)} docNo={data.grn_no} open={previewOpen} onClose={() => setPreviewOpen(false)} />
+      <ExcessConfirmDialog
+        open={excessAsk !== null}
+        kind="GRN"
+        lines={excessAsk ?? []}
+        busy={postGrn.isPending}
+        onClose={() => { if (!postGrn.isPending) setExcessAsk(null); }}
+        onConfirm={(reason) => {
+          setExcessAsk(null);
+          postGrn.submit(withExcess({}, { excessConfirmed: true, excessReason: reason }));
+        }}
+      />
+
       <ItemHistoryModal itemId={historyItemId} context="grn" onClose={() => setHistoryItemId(null)} />
     </>
   );

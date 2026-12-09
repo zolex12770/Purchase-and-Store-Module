@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
 import type { Express } from 'express';
+import { typeLookup } from './type-lookups.js';
 
 process.env.NODE_ENV = 'test';
 process.env.SEED_DEMO_DATA = 'false';
@@ -77,9 +78,7 @@ beforeAll(async () => {
   query = db.query as Q;
   app = createApp();
   adminToken = (await request(app).post(api('/auth/login')).send({ employeeId: '10221', password: 'Admin@12345' })).body.data.accessToken;
-  const pt = await request(app).post(api('/lookups/PO_TYPE')).set(auth(adminToken)).send({ code: 'TGRNACC-PT', name: 'GRN Accuracy PO Type' });
-  expect(pt.status).toBe(201);
-  poTypeId = Number(pt.body.data.id);
+  poTypeId = await typeLookup('PO_TYPE', 'TGRNACC-PT', 'GRN Accuracy PO Type');
   uomId = (await request(app).get(api('/lookups/options')).set(auth(adminToken))).body.data.UOM[0].id;
   const s = await request(app).post(api('/suppliers')).set(auth(adminToken))
     .send({ supplierName: 'GRN Accuracy Supplier Pvt Ltd', city: 'Pune', state: 'Maharashtra', paymentTerms: 'NET30' });
@@ -116,7 +115,9 @@ describe('one PO line on several lines of one GRN', () => {
         { poLineId: po.lineIds[0], grnQty: '6' },
         { poLineId: po.lineIds[0], grnQty: '6' },
       ], post);
-      expect(r.status).toBe(422);
+      // Owner rule 3-Dec-2026 (migration 121): refused unless the excess is confirmed with a reason.
+      expect(r.status).toBe(409);
+      expect(r.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
       expect(r.body.error.message).toMatch(/more than once/i);
       expect(r.body.error.message).toMatch(/12/);
       expect(r.body.error.message).toMatch(/only 10(\.0+)? is outstanding/i);
@@ -135,7 +136,8 @@ describe('one PO line on several lines of one GRN', () => {
     const r = await request(app).put(api(`/grn/${draft.body.data.id}`)).set(auth(adminToken)).send({
       mode: 'PO', post: true, lines: [{ poLineId: po.lineIds[0], grnQty: '6' }, { poLineId: po.lineIds[0], grnQty: '6' }],
     });
-    expect(r.status).toBe(422);
+    expect(r.status).toBe(409);
+    expect(r.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
     expect(r.body.error.message).toMatch(/more than once/i);
     // The draft is as it was saved: one line of 6, nothing received.
     const after = (await request(app).get(api(`/grn/${draft.body.data.id}`)).set(auth(adminToken))).body.data;
@@ -157,7 +159,8 @@ describe('one PO line on several lines of one GRN', () => {
     // Another receipt takes 5 of it meanwhile: 5 is left, and each 4 alone still fits.
     expect((await createGrn([{ poLineId: po.lineIds[0], grnQty: '5' }])).status).toBe(201);
     const r = await request(app).post(api(`/grn/${draft.body.data.id}/post`)).set(auth(adminToken)).send({});
-    expect(r.status).toBe(422);
+    expect(r.status).toBe(409);
+    expect(r.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
     expect(r.body.error.message).toMatch(/more than once/i);
     expect(await balanceOf(po.lineIds[0]!)).toEqual({ received_qty: '5.0000', pending_grn_qty: '5.0000' });
     expect(await stockOf(item)).toBe(5);
@@ -179,7 +182,8 @@ describe('one PO line on several lines of one GRN', () => {
         { poLineId: po.lineIds[0], grnQty: '7' },
       ],
     });
-    expect(r.status).toBe(422);
+    expect(r.status).toBe(409);
+    expect(r.body.error.details.rule).toBe('EXCESS_CONFIRMATION_REQUIRED');
     expect(r.body.error.message).toMatch(/more than once/i);
     expect(await balanceOf(po.lineIds[0]!)).toEqual({ received_qty: '0.0000', pending_grn_qty: '10.0000' });
     expect(await stockOf(item)).toBe(0);

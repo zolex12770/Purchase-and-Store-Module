@@ -12,14 +12,21 @@ import {
   listQuerySchema, offsetOf, idParam,
 } from '../../core/http.js';
 import { NotFoundError } from '../../core/errors.js';
-import { requirePermission, hasPermission, requireAuth } from '../../auth/middleware.js';
+import { requirePermission, hasPermission, requireAuth, requireSuperAdmin } from '../../auth/middleware.js';
 import { actorFrom, audit } from '../../core/audit.js';
 import {
   isSyncEnabled, setSyncEnabled, syncConfig, runSync, isSyncRunning,
 } from './engine.js';
 import { verifyLiveParity, reconcileMasterData } from './verify.js';
+import { reconcileSheetPosAndIndents } from './sheet-po-indent-reconcile.js';
+import { syncUserAccountsWithSheet } from './user-sync.js';
+import { runWritebackPass, writeGate } from '../sheet-writeback/worker.js';
+import { liveSyncSummary } from './live-status.js';
 
 const router = Router();
+
+/** p2-sec: what a sync administrator types to approve an Item Master prune the safety valve held back. */
+export const ITEM_PRUNE_CONFIRMATION = 'APPROVE ITEM PRUNE';
 
 /**
  * The spreadsheet id is for the administrators who manage the connection. It used to
@@ -71,6 +78,9 @@ router.get(
       unresolvedIssues: Number(unresolved?.n ?? 0),
       unresolvedConflicts: Number(unresolved?.conflicts ?? 0),
       mappings,
+      // p7/live: the honest state (OFF / UPDATING / ERROR / UP_TO_DATE / DELAYED), the heartbeat,
+      // the next run, the newest run's counts and the per-tab switches that are off.
+      live: await liveSyncSummary(),
       systemOfRecord: 'SQL',
       note:
         'Google Sheets is a one-way source into SQL. Approved and posted documents are never ' +
@@ -110,6 +120,15 @@ router.post(
   }),
 );
 
+router.post(
+  '/reconcile-po-indents',
+  requirePermission('sync.admin'),
+  asyncHandler(async (req, res) => {
+    const report = await reconcileSheetPosAndIndents(actorFrom(req));
+    sendOk(res, report);
+  }),
+);
+
 /* ── POST /google-sync/toggle ───────────────────────────────────────────────── */
 
 router.post(
@@ -141,11 +160,41 @@ router.post(
   validateBody(z.object({
     sheets: z.array(z.string()).optional(),
     dryRun: z.boolean().default(false),
+    // p2-sec: a sync administrator's explicit approval of an Item Master prune the safety valve held
+    // back (engine.ts reconcileItemsMaster); it takes the typed confirmation below.
+    approveItemPrune: z.boolean().default(false),
+    confirm: z.string().trim().max(40).optional(),
+  }).refine((b) => !b.approveItemPrune || b.confirm === ITEM_PRUNE_CONFIRMATION, {
+    message: `To approve the Item Master prune, type ${ITEM_PRUNE_CONFIRMATION} to confirm.`, path: ['confirm'],
   })),
   asyncHandler(async (req, res) => {
-    const { sheets, dryRun } = req.body as { sheets?: string[]; dryRun: boolean };
+    const { sheets, dryRun, approveItemPrune } = req.body as { sheets?: string[]; dryRun: boolean; approveItemPrune: boolean };
     const result = await runSync({
-      trigger: 'MANUAL', actor: actorFrom(req), sheets, dryRun,
+      trigger: 'MANUAL', actor: actorFrom(req), sheets, dryRun, approveItemPrune,
+    });
+    sendOk(res, result);
+  }),
+);
+
+/* ── POST /google-sync/sync-users (Phase 5A: Purchase Tab User Sync) ────────── */
+
+// p2-rbac (audit UM-01 / AUD-01 / SYNC-07): export-only, Super Admin only, no Live Sync bypass
+// (a "force" flag in the body is ignored), and every run is audited. The sheet never changes
+// ERP accounts: the old inbound "Account Status" → users.is_active path is gone (user-sync.ts).
+router.post(
+  '/sync-users',
+  requirePermission('sync.admin'),
+  requireSuperAdmin(),
+  asyncHandler(async (req, res) => {
+    const result = await syncUserAccountsWithSheet();
+    void audit({
+      actor: actorFrom(req), action: 'EXPORT', entity: 'user_directory',
+      entityLabel: `Google Sheet tab ${result.tab}`,
+      after: { usersExported: result.usersExported, success: result.success },
+      result: result.success ? 'SUCCESS' : 'FAILURE',
+      message: result.success
+        ? `User directory exported to Google Sheets (${result.usersExported} users; export only)`
+        : `User directory export to Google Sheets not done: ${result.errors.join('; ').slice(0, 300)}`,
     });
     sendOk(res, result);
   }),
@@ -266,6 +315,96 @@ router.post(
     });
 
     sendOk(res, { resolved: true, message: 'Issue marked as resolved.' });
+  }),
+);
+
+/* ── PATCH /google-sync/mappings/:sheetName/toggle — toggle sync for a specific sheet ──── */
+
+router.patch(
+  '/mappings/:sheetName/toggle',
+  requirePermission('sync.admin'),
+  asyncHandler(async (req, res) => {
+    const sheetName = decodeURIComponent(req.params.sheetName);
+    const mapping = await queryOne<{ sheet_name: string; is_enabled: boolean }>(
+      'SELECT sheet_name, is_enabled FROM google_sheet_mappings WHERE sheet_name = $1',
+      [sheetName],
+    );
+    if (!mapping) throw NotFoundError(`Sheet mapping "${sheetName}"`);
+
+    const newEnabled = !mapping.is_enabled;
+    await query(
+      'UPDATE google_sheet_mappings SET is_enabled = $1 WHERE sheet_name = $2',
+      [newEnabled, sheetName],
+    );
+
+    await audit({
+      actor: actorFrom(req),
+      action: 'SYNC_TOGGLE',
+      entity: 'google_sheet_mapping',
+      entityLabel: sheetName,
+      after: { is_enabled: newEnabled },
+      message: `Live Sync for tab "${sheetName}" switched ${newEnabled ? 'ON' : 'OFF'}.`,
+    });
+
+    sendOk(res, {
+      sheet_name: sheetName,
+      is_enabled: newEnabled,
+      message: `Sync for "${sheetName}" is now ${newEnabled ? 'enabled' : 'disabled'}.`,
+    });
+  }),
+);
+
+/* ── POST /google-sync/mappings/:sheetName/sync — run sync for a single sheet ──── */
+
+router.post(
+  '/mappings/:sheetName/sync',
+  requirePermission('sync.admin'),
+  asyncHandler(async (req, res) => {
+    const sheetName = decodeURIComponent(req.params.sheetName);
+    const mapping = await queryOne<{ sheet_name: string; is_enabled: boolean }>(
+      'SELECT sheet_name, is_enabled FROM google_sheet_mappings WHERE sheet_name = $1',
+      [sheetName],
+    );
+    if (!mapping) throw NotFoundError(`Sheet mapping "${sheetName}"`);
+
+    // p4-writeback: "Sync Now" also writes the tab's pending ERP changes (row by row, verified), when
+    // its write-back is on. It no longer clears and rewrites the Requisition tab.
+    let requisitionExport: unknown = null;
+    if (!(await writeGate(sheetName).catch(() => 'not available'))) {
+      requisitionExport = (await runWritebackPass({ tab: sheetName, actor: actorFrom(req) }))[0] ?? null;
+    }
+
+    const result = await runSync({
+      trigger: 'MANUAL',
+      actor: actorFrom(req),
+      sheets: [sheetName],
+      dryRun: false,
+      allowWhenDisabled: true, // Manual run on single sheet allowed
+    });
+
+    sendOk(res, {
+      ...result,
+      requisitionExport,
+    });
+  }),
+);
+
+/* ── POST /google-sync/requisitions/export — export ERP requisitions to sheet ──── */
+
+router.post(
+  '/requisitions/export',
+  requirePermission('sync.admin'),
+  asyncHandler(async (req, res) => {
+    // p4-writeback: queue every requisition and write them row by row (matched, never duplicated,
+    // never clearing the tab) instead of clearing and rewriting the tab.
+    await query(
+      `INSERT INTO sheet_writeback_queue (tab, record_key, record_label, changed_fields)
+       SELECT 'Requisition', h.id::text, h.requisition_no, ARRAY['*'] FROM requisition_headers h
+       ON CONFLICT (tab, record_key) WHERE status = 'PENDING' DO NOTHING`,
+    );
+    const gate = await writeGate('Requisition');
+    const result = gate ? { queued: true, written: false, reason: gate } : (await runWritebackPass({ tab: 'Requisition', actor: actorFrom(req) }))[0];
+    sendOk(res, result);
   }),
 );
 

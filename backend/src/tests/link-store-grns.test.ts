@@ -324,11 +324,13 @@ describe('Link store GRNs — dry run, apply, second run', () => {
     expect(d.selectionHash).toMatch(/^[0-9a-f]{64}$/);
     hash = d.selectionHash;
     expect(d.totals).toMatchObject({
-      unlinkedLines: 19, linkable: 7, linkableBeforeOverReceipt: 10, linkableBeforeWholeGrn: 7, held: 12, grns: 5,
-      grnHeadersSet: 4, grnHeadersCleared: 0, affectedPos: 6, placeholderSupplierLinks: 0,
+      // p8 (owner 3-Dec-2026): GRN qty > PO qty is allowed, so the 3 over-receipts (ZG/LSG/0009,
+      // 0010, 0017) are linked with a warning instead of held: 7 + 3 linked, 12 - 3 held.
+      unlinkedLines: 19, linkable: 10, linkableBeforeOverReceipt: 10, linkableBeforeWholeGrn: 10, held: 9, grns: 8,
+      grnHeadersSet: 7, grnHeadersCleared: 0, affectedPos: 8, placeholderSupplierLinks: 0,
       byReason: {
         EXCLUDED: 0, NOT_ON_TAB: 1, NO_PO_NAMED: 3, SEVERAL_POS: 1, PO_NOT_IN_ERP: 1, PO_NOT_RECEIVABLE: 1,
-        ITEM_NOT_ON_PO: 1, SEVERAL_PO_LINES: 1, SUPPLIER_MISMATCH: 0, PO_AFTER_RECEIPT: 0, OVER_RECEIPT: 3, GRN_PARTLY_HELD: 0,
+        ITEM_NOT_ON_PO: 1, SEVERAL_PO_LINES: 1, SUPPLIER_MISMATCH: 0, PO_AFTER_RECEIPT: 0, OVER_RECEIPT: 0, GRN_PARTLY_HELD: 0,
       },
     });
     expect(d.supplierPairs).toEqual([]);
@@ -350,31 +352,40 @@ describe('Link store GRNs — dry run, apply, second run', () => {
     expect(reasonOf('ZG/LSG/0006')).toEqual(['PO_NOT_IN_ERP']);
     expect(reasonOf('ZG/LSG/0007')).toEqual(['ITEM_NOT_ON_PO']);
     expect(reasonOf('ZG/LSG/0008')).toEqual(['SEVERAL_PO_LINES']);
-    expect(reasonOf('ZG/LSG/0009')).toEqual(['OVER_RECEIPT']);
-    expect(reasonOf('ZG/LSG/0010')).toEqual(['OVER_RECEIPT']);
+    expect(reasonOf('ZG/LSG/0009')).toEqual([]);
+    expect(reasonOf('ZG/LSG/0010')).toEqual([]);
+    expect(linkOf('ZG/LSG/0009')).toEqual(['LSG-H>Z/LSG/00007']);
+    expect(linkOf('ZG/LSG/0010')).toEqual(['LSG-H>Z/LSG/00007']);
+    expect(linkOf('ZG/LSG/0017')).toEqual(['LSG-O>Z/LSG/00013']);
     expect(reasonOf('ZG/LSG/0011')).toEqual(['NOT_ON_TAB']);
     expect(reasonOf('ZG/LSG/0012')).toEqual(['PO_NOT_RECEIVABLE']);
-    expect(reasonOf('ZG/LSG/0017')).toEqual(['OVER_RECEIPT']);
+    expect(reasonOf('ZG/LSG/0017')).toEqual([]);
     expect(reasonOf('ZG/LSG/0099')).toEqual([]); // a DRAFT GRN is not a receipt
     const several = d.held.find((h: { grnNo: string }) => h.grnNo === 'ZG/LSG/0005');
     expect(several.poNos).toEqual(['Z/LSG/00003', 'Z/LSG/00004']);
-    // Together the two receipts on Z/LSG/00007 exceed its 10: neither is linked.
-    const over = d.held.find((h: { grnNo: string }) => h.grnNo === 'ZG/LSG/0009');
-    expect(over.poLine).toMatchObject({ poNo: 'Z/LSG/00007', poQty: '10.0000', receivedQty: '0.0000', proposedQty: '11.0000', wouldReceive: '11.0000', receipts: 2 });
+    // Together the two receipts on Z/LSG/00007 exceed its 10: both are linked, the excess is a WARNING.
+    expect(d.overReceiptWarnings).toHaveLength(2);
+    const over = d.overReceiptWarnings.find((w: { poNo: string }) => w.poNo === 'Z/LSG/00007');
+    expect(over).toMatchObject({ severity: 'WARNING', poQty: '10.0000', receivedQty: '0.0000', proposedQty: '11.0000', wouldReceive: '11.0000', receipts: 2 });
+    expect(over.grnLineIds.sort()).toEqual([grns['ZG/LSG/0009']!.lines[0], grns['ZG/LSG/0010']!.lines[0]].sort());
     // What a PO line received before counts: 4 + 2 > 5.
-    const already = d.held.find((h: { grnNo: string }) => h.grnNo === 'ZG/LSG/0017');
-    expect(already.poLine).toMatchObject({ poQty: '5.0000', receivedQty: '4.0000', wouldReceive: '6.0000' });
+    const already = d.overReceiptWarnings.find((w: { poNo: string }) => w.poNo === 'Z/LSG/00013');
+    expect(already).toMatchObject({ severity: 'WARNING', poQty: '5.0000', receivedQty: '4.0000', wouldReceive: '6.0000' });
+    expect(already.message).toMatch(/more than ordered, linked as received/);
 
     const status = Object.fromEntries(d.affectedPos.map((p: { poNo: string; statusBefore: string; statusAfter: string }) => [p.poNo, `${p.statusBefore}>${p.statusAfter}`]));
     expect(status).toEqual({
       'Z/LSG/00001': 'OPEN>COMPLETED', 'Z/LSG/00002': 'OPEN>PARTIALLY_RECEIVED', 'Z/LSG/00009': 'OPEN>COMPLETED',
       'Z/LSG/00010': 'OPEN>PARTIALLY_RECEIVED', 'Z/LSG/00011': 'OPEN>COMPLETED', 'Z/LSG/00014': 'OPEN>COMPLETED',
+      'Z/LSG/00007': 'OPEN>COMPLETED', 'Z/LSG/00013': 'PARTIALLY_RECEIVED>COMPLETED',
     });
-    expect(d.statusTransitions).toEqual({ 'OPEN -> COMPLETED': 4, 'OPEN -> PARTIALLY_RECEIVED': 2 });
-    // Pending value at rate 100: A 10 + B 5 + C 4 + K 2 + L 3 + FCLSG 7 + P 1 = 32 units received.
-    expect(Number(d.pendingValue.before) - Number(d.pendingValue.after)).toBe(3200);
+    expect(d.statusTransitions).toEqual({ 'OPEN -> COMPLETED': 5, 'OPEN -> PARTIALLY_RECEIVED': 2, 'PARTIALLY_RECEIVED -> COMPLETED': 1 });
+    // Pending value at rate 100: A 10 + B 5 + C 4 + K 2 + L 3 + FCLSG 7 + P 1 = 32 units received, plus the
+    // over-received lines' whole pending: Z/LSG/00007 10 and Z/LSG/00013 1 (5 - 4): 43 units.
+    expect(Number(d.pendingValue.before) - Number(d.pendingValue.after)).toBe(4300);
     expect(d.headers.map((h: { grnNo: string; poNoBefore: string | null; poNoAfter: string }) => `${h.grnNo}:${h.poNoBefore}>${h.poNoAfter}`)).toEqual([
-      'ZG/LSG/0001:null>Z/LSG/00001', 'ZG/LSG/0002:null>Z/LSG/00002', 'ZG/LSG/0014:null>Z/LSG/00011', 'ZG/LSG/0018:null>Z/LSG/00014',
+      'ZG/LSG/0001:null>Z/LSG/00001', 'ZG/LSG/0002:null>Z/LSG/00002', 'ZG/LSG/0009:null>Z/LSG/00007', 'ZG/LSG/0010:null>Z/LSG/00007',
+      'ZG/LSG/0014:null>Z/LSG/00011', 'ZG/LSG/0017:null>Z/LSG/00013', 'ZG/LSG/0018:null>Z/LSG/00014',
     ]);
 
     expect(await linkedLines()).toBe(0);
@@ -410,7 +421,7 @@ describe('Link store GRNs — dry run, apply, second run', () => {
     const res = await apply(hash);
     expect(res.status).toBe(200);
     const d = res.body.data;
-    expect(d).toMatchObject({ dryRun: false, linesLinked: 7, headersSet: 4, poStatusesRederived: 6 });
+    expect(d).toMatchObject({ dryRun: false, linesLinked: 10, headersSet: 7, poStatusesRederived: 8 });
     expect(d.auditIds).toHaveLength(1);
 
     const g = (no: string, i = 0) => grns[no]!.lines[i]!;
@@ -422,13 +433,17 @@ describe('Link store GRNs — dry run, apply, second run', () => {
     expect(Number(await poLineOf(g('ZG/LSG/0013', 1)))).toBe(p('Z/LSG/00010'));
     expect(Number(await poLineOf(g('ZG/LSG/0014')))).toBe(p('Z/LSG/00011'));
     expect(Number(await poLineOf(g('ZG/LSG/0018')))).toBe(p('Z/LSG/00014'));
-    for (const held of ['ZG/LSG/0003', 'ZG/LSG/0005', 'ZG/LSG/0009', 'ZG/LSG/0010', 'ZG/LSG/0012', 'ZG/LSG/0017', 'ZG/LSG/0099']) {
+    // p8: the over-receipts are linked (owner 3-Dec-2026: GRN qty > PO qty is allowed).
+    expect(Number(await poLineOf(g('ZG/LSG/0009')))).toBe(p('Z/LSG/00007'));
+    expect(Number(await poLineOf(g('ZG/LSG/0010')))).toBe(p('Z/LSG/00007'));
+    expect(Number(await poLineOf(g('ZG/LSG/0017')))).toBe(p('Z/LSG/00013'));
+    for (const held of ['ZG/LSG/0003', 'ZG/LSG/0005', 'ZG/LSG/0012', 'ZG/LSG/0099']) {
       expect(await poLineOf(g(held))).toBeNull();
     }
     expect(Number(await headerPoOf('ZG/LSG/0001'))).toBe(pos['Z/LSG/00001']!.id);
     expect(Number(await headerPoOf('ZG/LSG/0014'))).toBe(pos['Z/LSG/00011']!.id);
     expect(await headerPoOf('ZG/LSG/0013')).toBeNull(); // its lines went to two POs
-    expect(await headerPoOf('ZG/LSG/0009')).toBeNull();
+    expect(Number(await headerPoOf('ZG/LSG/0009'))).toBe(pos['Z/LSG/00007']!.id);
 
     expect(await statusOf('Z/LSG/00001')).toBe('COMPLETED');
     expect(await statusOf('Z/LSG/00002')).toBe('PARTIALLY_RECEIVED');
@@ -436,9 +451,10 @@ describe('Link store GRNs — dry run, apply, second run', () => {
     expect(await statusOf('Z/LSG/00010')).toBe('PARTIALLY_RECEIVED');
     expect(await statusOf('Z/LSG/00011')).toBe('COMPLETED');
     expect(await statusOf('Z/LSG/00014')).toBe('COMPLETED');
-    expect(await statusOf('Z/LSG/00007')).toBe('OPEN');
-    expect(await statusOf('Z/LSG/00013')).toBe('PARTIALLY_RECEIVED');
-    expect(await count(`SELECT COUNT(*)::int AS n FROM v_po_line_balance WHERE received_qty > po_qty`)).toBe(0);
+    expect(await statusOf('Z/LSG/00007')).toBe('COMPLETED');
+    expect(await statusOf('Z/LSG/00013')).toBe('COMPLETED');
+    // Exactly the two lines the dry run warned about received more than they ordered.
+    expect(await count(`SELECT COUNT(*)::int AS n FROM v_po_line_balance WHERE received_qty > po_qty`)).toBe(2);
     expect(await untouchables()).toEqual(before);
 
     const [batch] = await query<{
@@ -446,11 +462,13 @@ describe('Link store GRNs — dry run, apply, second run', () => {
       after_data: { kind: string; links: Array<{ grnLineId: number; poLineId: number }> };
     }>('SELECT before_data, after_data FROM audit_logs WHERE id = $1', [d.auditIds[0]]);
     expect(batch!.after_data.kind).toBe('links');
-    expect(batch!.before_data.links).toHaveLength(7);
+    expect(batch!.before_data.links).toHaveLength(10);
     expect(batch!.before_data.links.every((l) => l.poLineId === null)).toBe(true);
     expect(batch!.before_data.headers).toEqual([
       { grnId: grns['ZG/LSG/0001']!.id, poId: null }, { grnId: grns['ZG/LSG/0002']!.id, poId: null },
-      { grnId: grns['ZG/LSG/0014']!.id, poId: null }, { grnId: grns['ZG/LSG/0018']!.id, poId: null },
+      { grnId: grns['ZG/LSG/0009']!.id, poId: null }, { grnId: grns['ZG/LSG/0010']!.id, poId: null },
+      { grnId: grns['ZG/LSG/0014']!.id, poId: null }, { grnId: grns['ZG/LSG/0017']!.id, poId: null },
+      { grnId: grns['ZG/LSG/0018']!.id, poId: null },
     ]);
     expect(batch!.after_data.links.find((l) => l.grnLineId === g('ZG/LSG/0002'))!.poLineId).toBe(p('Z/LSG/00002'));
     expect(await count(`SELECT COUNT(*)::int AS n FROM audit_logs WHERE entity = 'store_grn_link' AND after_data->>'kind' = 'run'`)).toBe(1);
@@ -458,15 +476,15 @@ describe('Link store GRNs — dry run, apply, second run', () => {
 
   it('proposes nothing on a second run for the lines it already linked, and its apply only records what is held', async () => {
     const d = await dryRun();
-    expect(d.totals).toMatchObject({ unlinkedLines: 12, linkable: 0, held: 12 });
+    expect(d.totals).toMatchObject({ unlinkedLines: 9, linkable: 0, held: 9 });
     expect(d.held.every((h: { reason: string }) => h.reason !== 'NOT_ON_TAB' || h.grnNo === 'ZG/LSG/0011')).toBe(true);
     // Linking nothing is no longer refused: the apply records the held receipts
     // (store_grn_link_holds) and says plainly that nothing was linked.
     const again = await apply(d.selectionHash);
     expect(again.status).toBe(200);
-    expect(again.body.data).toMatchObject({ linesLinked: 0, heldLines: 12, auditIds: [] });
+    expect(again.body.data).toMatchObject({ linesLinked: 0, heldLines: 9, auditIds: [] });
     expect(again.body.data.message).toMatch(/^Nothing was linked/);
-    expect(await linkedLines()).toBe(7);
+    expect(await linkedLines()).toBe(10);
   });
 });
 
@@ -490,7 +508,7 @@ describe('Link store GRNs — undo', () => {
     expect(await poLineOf(line)).toBeNull();
     expect(await headerPoOf('ZG/LSG/0002')).toBeNull();
     expect(await statusOf('Z/LSG/00002')).toBe('OPEN');
-    expect(await linkedLines()).toBe(6);
+    expect(await linkedLines()).toBe(9);
   });
 
   it('takes back a whole run by its audit entry, skipping what is already undone, and only once', async () => {
@@ -500,13 +518,13 @@ describe('Link store GRNs — undo', () => {
       .send({ auditId: run!.id, reason: 'Re-run after the tab is corrected', confirm: 'UNDO STORE GRN LINKS' });
     expect(res.status).toBe(200);
     const d = res.body.data;
-    expect(d.undone).toHaveLength(6);
+    expect(d.undone).toHaveLength(9);
     expect(d.skipped).toEqual([{ grnLineId: grns['ZG/LSG/0002']!.lines[0], reason: 'It is not linked now (already undone).' }]);
     expect(d.headersRestored.map((h: { grnNo: string; restoredTo: number | null }) => `${h.grnNo}>${h.restoredTo}`).sort())
-      .toEqual(['ZG/LSG/0001>null', 'ZG/LSG/0014>null', 'ZG/LSG/0018>null']);
+      .toEqual(['ZG/LSG/0001>null', 'ZG/LSG/0009>null', 'ZG/LSG/0010>null', 'ZG/LSG/0014>null', 'ZG/LSG/0017>null', 'ZG/LSG/0018>null']);
     expect(d.headersLeft).toEqual([]);
     expect(await linkedLines()).toBe(0);
-    for (const po of ['Z/LSG/00001', 'Z/LSG/00009', 'Z/LSG/00010', 'Z/LSG/00011', 'Z/LSG/00014']) expect(await statusOf(po)).toBe('OPEN');
+    for (const po of ['Z/LSG/00001', 'Z/LSG/00007', 'Z/LSG/00009', 'Z/LSG/00010', 'Z/LSG/00011', 'Z/LSG/00014']) expect(await statusOf(po)).toBe('OPEN');
     expect(await statusOf('Z/LSG/00013')).toBe('PARTIALLY_RECEIVED'); // its ERP-made GRN link was never this repair's
     expect(Number(await poLineOf(grns['GRN-LSG-0001']!.lines[0]!))).toBe(pos['Z/LSG/00013']!.lines[0]);
     expect(await count(`SELECT COUNT(*)::int AS n FROM audit_logs WHERE entity = 'store_grn_link' AND action = 'CANCEL'`)).toBe(2);
@@ -522,7 +540,7 @@ describe('Link store GRNs — undo', () => {
 
   it('proposes the same links again from the same evidence once they are undone', async () => {
     const d = await dryRun();
-    expect(d.totals).toMatchObject({ unlinkedLines: 19, linkable: 7 });
+    expect(d.totals).toMatchObject({ unlinkedLines: 19, linkable: 10 });
   });
 });
 

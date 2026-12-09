@@ -105,6 +105,8 @@ beforeAll(async () => {
   await db.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
 
   app = createApp();
   adminToken = await signIn('10221', 'Admin@12345');
@@ -456,12 +458,16 @@ describe('an open session follows the account as it is now', () => {
     expect(refused.status).toBe(401);
     expect((await request(app).get(api('/auth/me')).set(auth(token))).status).toBe(401);
 
-    // Re-activating does not need a new sign-in for the same (still unexpired) token.
+    // p2-auth: deactivation revoked the account's sessions, and an access token now lives only
+    // as long as its session, so re-activating needs a new sign-in (it used to let the old,
+    // still unexpired token back in).
     expect((await request(app).put(api(`/users/${user.id}`)).set(auth(adminToken)).send(userBody(user, ['VIEWER'], true))).status).toBe(200);
-    expect((await request(app).get(api('/items?pageSize=1')).set(auth(token))).status).toBe(200);
+    expect((await request(app).get(api('/items?pageSize=1')).set(auth(token))).status).toBe(401);
+    const again = await signIn('T-HARD-LIVE3');
+    expect((await request(app).get(api('/items?pageSize=1')).set(auth(again))).status).toBe(200);
 
     expect((await request(app).delete(api(`/users/${user.id}`)).set(auth(adminToken))).status).toBe(200);
-    expect((await request(app).get(api('/items?pageSize=1')).set(auth(token))).status).toBe(401);
+    expect((await request(app).get(api('/items?pageSize=1')).set(auth(again))).status).toBe(401);
   });
 
   it('an administrator password reset ends sessions opened with the old password', async () => {
@@ -786,6 +792,8 @@ describe('system roles — the start-up seed respects an administrator\'s change
 
     // Server restart.
     await seedSystem();
+    // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+    await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
     permissions = (await request(app).get(api('/roles/permissions')).set(auth(adminToken))).body.data
       .flatMap((g: { permissions: { id: number; code: string }[] }) => g.permissions);
 

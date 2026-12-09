@@ -8,8 +8,13 @@ import {
   Users as UsersIcon, ScrollText, HardDriveDownload, ArrowLeftRight, Settings, CircleAlert, Zap, Tag,
   ClipboardList, PackageSearch, PackageCheck, ListChecks, Home, ShieldCheck, Boxes, PackageMinus, History,
   ClipboardCheck, Layers, BarChart3, Factory, Warehouse, Wrench, Activity,
+  Bell, KeyRound, Barcode, Gauge,
 } from 'lucide-react';
+import { Scale } from 'lucide-react'; // p2-fmsrecon
+import { FolderOpen, FileCheck2, Receipt, ClipboardPen } from 'lucide-react'; // p2-docs
 import { DATA_ADMIN_RIGHTS } from '../components/health/healthModel';
+import { UserCog } from 'lucide-react'; // p2-rbac
+import { CalendarClock } from 'lucide-react'; // p3-items: GRN due & pending receipt
 
 export interface NavItem {
   to: string;
@@ -57,6 +62,8 @@ export const SCREEN_ACCESS = {
   '/inventory': { permission: 'inventory.view', anyOf: ['inventory.view', 'auto_indent.view'] },
   // backend inventory/direct-issue.routes.ts: the register's list
   '/inventory/direct-issue': { permission: 'direct_issue.view' },
+  // p2-fmsrecon: backend inventory/fms-recon.routes.ts: router.use(requirePermission('inventory.view'))
+  '/inventory/fms-reconciliation': { permission: 'inventory.view' },
   // backend admin/data-management.routes.ts: router.use(requirePermission('system.admin'))
   '/admin/data-management': { permission: 'system.admin' },
   '/gstin-lookup': { permission: 'supplier.view', anyOf: ['supplier.view', 'item.view', 'po.view', 'grn.view', 'requisition.view'] },
@@ -68,6 +75,17 @@ export const SCREEN_ACCESS = {
   },
   // backend system-health routes: diagnostics, issues and quarantine (components/health/healthModel.ts DATA_ADMIN_RIGHTS)
   '/admin/system-health': { permission: 'sync.admin', anyOf: [...DATA_ADMIN_RIGHTS] },
+  // backend reports/registers-*.ts: each register opens with its module's view right (the catalog lists only those)
+  '/reports': {
+    permission: 'report.view',
+    anyOf: ['report.view', 'dashboard.view', 'indent.view', 'po.view', 'grn.view', 'qc.view', 'inventory.view', 'auto_indent.view',
+      'requisition.view', 'requisition.issue', 'direct_issue.view', 'job_work.view'],
+  },
+  // p3-invsync: backend history/routes.ts lists the modules whose documents the user may view (audit.view: all)
+  '/history': {
+    permission: 'audit.view',
+    anyOf: ['audit.view', 'indent.view', 'po.view', 'grn.view', 'requisition.view', 'inventory.view', 'direct_issue.view', 'job_work.view'],
+  },
 } satisfies Record<string, Access>;
 
 const INVENTORY_VIEW = SCREEN_ACCESS['/inventory'].anyOf;
@@ -94,11 +112,15 @@ export const NAV: NavEntry[] = [
   // Everyone's landing page: the work waiting for them. No permission — it
   // shows only the cards the signed-in user may act on.
   { to: '/home', label: 'My work', icon: <Home size={16} />, hue: 'var(--module-home)' },
+  // p9: the live management Dashboard (every module's figures, the 12-step flow, drill-down popups).
+  { to: '/management-dashboard', label: 'Dashboard', icon: <Gauge size={16} />, permission: 'dashboard.view', hue: 'var(--module-dashboard)' },
   { to: '/dashboard', label: 'Management analysis', icon: <LayoutDashboard size={16} />, permission: 'dashboard.view', hue: 'var(--module-dashboard)' },
   {
     label: 'Masters', icon: <Database size={16} />, base: '/masters', hue: 'var(--module-master)',
     items: [
       { to: '/masters/suppliers', label: 'Suppliers', icon: <Building2 size={14} />, permission: 'supplier.view' },
+      // WP-SUP: POs and GRNs on suppliers that are not Supplier Master records (sync holders).
+      { to: '/masters/supplier-exceptions', label: 'Supplier Exceptions', icon: <CircleAlert size={14} />, permission: 'supplier.view' },
       { to: '/masters/items', label: 'Items', icon: <Package size={14} />, permission: 'item.view' },
       { to: '/masters/lookups', label: 'Supporting masters', icon: <Tags size={14} />, permission: 'lookup.view' },
       { to: '/masters/stock-reconciliation', label: 'Stock reconciliation', icon: <ListChecks size={14} />, permission: 'item.view' },
@@ -115,6 +137,11 @@ export const NAV: NavEntry[] = [
     label: 'Purchase indent', icon: <FileText size={16} />, base: '/indents', hue: 'var(--module-indent)',
     items: [
       { to: '/indents', label: 'All indents', icon: <FileText size={14} />, permission: 'indent.view' },
+      // p3-flow: every indent line with its HOD approval and what is still pending for a PO; the HOD queue.
+      { to: '/indents/pending-lines', label: 'Indent lines pending for PO', icon: <ListChecks size={14} />, permission: 'indent.view' },
+      // Migration 148: every saved URS (indent and Direct-PO lines) and the new-item lines still waiting for one.
+      { to: '/urs', label: 'URS register', icon: <FileText size={14} />, permission: 'indent.view' },
+      { to: '/indents/pending-lines?view=PENDING_HOD&decidableOnly=true', label: 'Indent lines awaiting my approval', icon: <ClipboardCheck size={14} />, permission: 'indent.approve' },
       { to: '/indents/analysis', label: 'Indent analysis', icon: <BarChart3 size={14} />, ...analysisRights('indent') },
     ],
   },
@@ -125,6 +152,8 @@ export const NAV: NavEntry[] = [
       { to: '/purchase-orders/awaiting', label: 'Indent Pending For PO', icon: <ClipboardList size={14} />, permission: 'po.create' },
       { to: '/purchase-orders/pending', label: 'Open POs', icon: <CircleAlert size={14} />, permission: 'po.view' },
       { to: '/purchase-orders/complete', label: 'Completed POs', icon: <PackageCheck size={14} />, permission: 'po.view' },
+      // p3-flow: sheet POs that draw on indent lines without HOD approval (kept, flagged).
+      { to: '/purchase-orders/indent-exceptions', label: 'POs on unapproved indent lines', icon: <CircleAlert size={14} />, permission: 'po.view' },
       { to: '/purchase-orders/analysis', label: 'PO analysis', icon: <BarChart3 size={14} />, ...analysisRights('po') },
     ],
   },
@@ -133,6 +162,7 @@ export const NAV: NavEntry[] = [
     items: [
       { to: '/grn', label: 'All GRNs', icon: <Truck size={14} />, permission: 'grn.view' },
       { to: '/grn/pending', label: 'Material to receive', icon: <PackageSearch size={14} />, permission: 'grn.create' },
+      { to: '/grn/due', label: 'Due & pending receipt', icon: <CalendarClock size={14} />, permission: 'grn.view' },
       { to: '/grn/labels', label: 'Labels', icon: <Tag size={14} />, permission: 'grn.view' },
       { to: '/grn/analysis', label: 'GRN analysis', icon: <BarChart3 size={14} />, ...analysisRights('grn') },
     ],
@@ -161,23 +191,72 @@ export const NAV: NavEntry[] = [
       { to: '/inventory?tab=general', label: 'General stores & spares', icon: <Wrench size={14} />, ...INVENTORY_TAB.category, section: 'Stock by category' },
       { to: '/inventory?tab=stock', label: 'Stock register', icon: <Warehouse size={14} />, ...INVENTORY_TAB.view, section: 'Registers' },
       { to: '/inventory?tab=ledger', label: 'Movement ledger', icon: <History size={14} />, ...INVENTORY_TAB.view, section: 'Registers' },
+      { to: '/inventory?tab=mln', label: 'MLN / Lot register', icon: <Barcode size={14} />, ...INVENTORY_TAB.view, section: 'Registers' },
       { to: '/inventory?tab=adjustments', label: 'Count adjustments', icon: <ClipboardCheck size={14} />, ...INVENTORY_TAB.view, section: 'Registers' },
+      // p2-fmsrecon
+      { to: '/inventory/fms-reconciliation', label: 'FMS reconciliation', icon: <Scale size={14} />, ...SCREEN_ACCESS['/inventory/fms-reconciliation'], section: 'Registers' },
       { to: '/inventory?tab=requisition-queue', label: 'Requisition queue', icon: <PackageSearch size={14} />, ...INVENTORY_TAB.view, section: 'Store' },
       { to: '/inventory/direct-issue', label: 'Direct issue', icon: <PackageMinus size={14} />, ...SCREEN_ACCESS['/inventory/direct-issue'], section: 'Store' },
       { to: '/inventory?tab=auto-indent', label: 'Auto-indent', icon: <Zap size={14} />, ...INVENTORY_TAB.autoIndent, section: 'Store' },
     ],
   },
   {
+    label: 'Job work', icon: <Layers size={16} />, base: '/job-work', hue: 'var(--module-job-work)',
+    items: [
+      { to: '/job-work?tab=dashboard', label: 'Job work dashboard', icon: <LayoutDashboard size={14} />, permission: 'job_work.view' },
+      { to: '/job-work?tab=conversion', label: 'Conversion & moulding', icon: <Layers size={14} />, permission: 'job_work.view' },
+      { to: '/job-work?tab=fms', label: 'Outsourced FMS', icon: <Factory size={14} />, permission: 'job_work.view' },
+      { to: '/job-work?tab=gate-pass', label: 'Returnable gate pass', icon: <Truck size={14} />, permission: 'job_work.view' },
+      // p2-jw: Annexure-II register tab
+      { to: '/job-work?tab=annexure', label: 'Annexure-II register', icon: <ClipboardCheck size={14} />, permission: 'job_work.view' },
+    ],
+  },
+  // p2-docs: Document Management. The soft copies of the four documents, found by their number;
+  // each needs its module's view right, like the document's own preview (print-view).
+  {
+    label: 'Document Management', icon: <FolderOpen size={16} />, base: '/documents', hue: 'var(--module-master)',
+    items: [
+      { to: '/documents/indent', label: 'Indent Soft Copy', icon: <FileText size={14} />, permission: 'indent.view' },
+      { to: '/documents/po', label: 'PO Soft Copy', icon: <FileCheck2 size={14} />, permission: 'po.view' },
+      { to: '/documents/grn', label: 'GRN Soft Copy', icon: <Receipt size={14} />, permission: 'grn.view' },
+      { to: '/documents/requisition', label: 'Requisition Slip Soft Copy', icon: <ClipboardPen size={14} />, permission: 'requisition.view' },
+    ],
+  },
+  // end p2-docs
+  {
+    to: '/reports',
+    label: 'Reports & Registers',
+    icon: <BarChart3 size={16} />,
+    hue: 'var(--module-dashboard)',
+    ...SCREEN_ACCESS['/reports'],
+  },
+  // p3-invsync: the append-only Document History
+  {
+    to: '/history',
+    label: 'Document History',
+    icon: <History size={16} />,
+    hue: 'var(--module-dashboard)',
+    ...SCREEN_ACCESS['/history'],
+  },
+  {
     label: 'Admin', icon: <Shield size={16} />, base: '/admin', hue: 'var(--module-admin)',
     items: [
       { to: '/admin/users', label: 'Users', icon: <UsersIcon size={14} />, permission: 'user.view' },
+      // p2-rbac: per-user roles, direct grants, restrictions and effective rights (API: /admin/user-rights, user.view)
+      { to: '/admin/user-rights', label: 'User-wise Rights & Access', icon: <UserCog size={14} />, permission: 'user.view' },
       { to: '/admin/roles', label: 'Roles & permissions', icon: <Shield size={14} />, permission: 'role.view' },
+      // p2-auth: password management and two-factor authentication.
+      { to: '/admin/security?tab=passwords', label: 'Password Management', icon: <KeyRound size={14} />, permission: 'user.view' },
+      { to: '/admin/security?tab=two-factor', label: 'Security & authentication (2FA)', icon: <ShieldCheck size={14} />, permission: 'user.view' },
+      // merged from the 2026-11-28 in-place build: notifications, audit log, active sessions
+      { to: '/admin/sessions', label: 'Active sessions & sign-in security', icon: <KeyRound size={14} />, permission: 'system.admin' },
+      { to: '/admin/notifications', label: 'Notifications', icon: <Bell size={14} />, permission: 'system.admin' },
+      { to: '/admin/audit', label: 'Audit log', icon: <ScrollText size={14} />, permission: 'audit.view' },
       { to: '/admin/data-management', label: 'Data management & audit', icon: <Database size={14} />, ...SCREEN_ACCESS['/admin/data-management'] },
       { to: '/admin/import-export', label: 'Import / export', icon: <ArrowLeftRight size={14} />, ...SCREEN_ACCESS['/admin/import-export'] },
       { to: '/admin/system-health', label: 'System health', icon: <Activity size={14} />, ...SCREEN_ACCESS['/admin/system-health'] },
       { to: '/admin/sync', label: 'Google Sheets sync', icon: <RefreshCw size={14} />, permission: 'sync.view' },
       { to: '/admin/backup', label: 'Backup & restore', icon: <HardDriveDownload size={14} />, permission: 'backup.view' },
-      { to: '/admin/audit', label: 'Audit log', icon: <ScrollText size={14} />, permission: 'audit.view' },
       { to: '/admin/settings', label: 'Settings', icon: <Settings size={14} />, permission: 'system.admin' },
     ],
   },

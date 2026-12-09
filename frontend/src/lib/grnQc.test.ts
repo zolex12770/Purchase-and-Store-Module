@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   qcBadgeLabel, lineQc, hasLots, savedNote, grnSaveOutcome, qcDecisionToast, qcDecisionSplit, qcSplitProblem, qcRemainder,
   qcSplitOnDecisionChange, qcDecisionProblem, QC_PASS_DECISIONS, QC_PASS_NOTHING_ACCEPTED,
+  lineQcView, lineQcProblem, qcOnLoad,
   type GrnLineQcFields, type QcFormSplit,
 } from './grnQc';
 
@@ -173,5 +174,37 @@ describe('changing the QC decision', () => {
     // An interim decision is not a pass: it may hold nothing yet.
     expect(qcDecisionProblem('ON_HOLD', { accepted: '', rejected: '' }, received)).toBeNull();
     expect(qcDecisionProblem('QC_IN_PROGRESS', { accepted: '0', rejected: '1' }, received)).toBeNull();
+  });
+});
+
+// p3-items (2026-11-30): QC Required on a GRN line follows the Item Master; unticking an
+// item that needs QC is a waiver (qc.approve + reason); a posted line's flag is fixed.
+describe('QC Required from the Item Master on a GRN line', () => {
+  const base = { posted: false, canWaive: false };
+  it('Yes / No / blank items: each line shows where its setting comes from', () => {
+    expect(lineQcView({ ...base, itemQcRequired: true, qcRequired: true })).toEqual({
+      editable: false, waiver: false, hint: 'Item Master: QC Required (only a user who may release QC can untick it)',
+    });
+    expect(lineQcView({ ...base, itemQcRequired: false, qcRequired: false })).toMatchObject({ editable: true, waiver: false, hint: 'Item Master: no QC' });
+    expect(lineQcView({ ...base, itemQcRequired: false, qcRequired: true })).toMatchObject({ editable: true, hint: 'Added on this GRN (Item Master: no QC)' });
+  });
+  it('only a user who may release QC can untick a QC Required item, and then only with a reason', () => {
+    expect(lineQcView({ ...base, canWaive: true, itemQcRequired: true, qcRequired: true }).editable).toBe(true);
+    const waived = { ...base, canWaive: true, itemQcRequired: true, qcRequired: false, itemCode: 'BGZIP46' };
+    expect(lineQcView(waived).waiver).toBe(true);
+    expect(lineQcProblem({ ...waived, reason: '  ' })).toMatch(/give the reason/);
+    expect(lineQcProblem({ ...waived, reason: 'Test certificate attached' })).toBeNull();
+    expect(lineQcProblem({ ...waived, canWaive: false, reason: '' })).toMatch(/Only a user who may release QC/);
+    expect(lineQcProblem({ ...base, itemQcRequired: false, qcRequired: false, reason: '', itemCode: 'X' })).toBeNull();
+  });
+  it("a posted line's requirement is fixed", () => {
+    expect(lineQcView({ posted: true, canWaive: true, itemQcRequired: true, qcRequired: true })).toMatchObject({ editable: false, waiver: false });
+    expect(lineQcProblem({ posted: true, canWaive: false, itemQcRequired: true, qcRequired: false, reason: '', itemCode: 'X' })).toBeNull();
+  });
+  it('a draft opened again takes the CURRENT Item Master setting unless a waiver was given; a posted line keeps its own', () => {
+    expect(qcOnLoad({ saved: false, itemQcRequired: true, savedReason: null, posted: false })).toBe(true);
+    expect(qcOnLoad({ saved: false, itemQcRequired: true, savedReason: 'Certificate', posted: false })).toBe(false);
+    expect(qcOnLoad({ saved: true, itemQcRequired: false, savedReason: null, posted: false })).toBe(true);
+    expect(qcOnLoad({ saved: false, itemQcRequired: true, savedReason: null, posted: true })).toBe(false);
   });
 });

@@ -21,6 +21,8 @@
  * server (v_indent_line_balance) and checked again there under a lock on save.
  */
 
+import { seriesOfDocumentNo, tryCategoryTokenFromText, type CategoryToken } from './documentTypes';
+
 /** The part of an eligible indent line (GET /indents/eligible-lines) these rules read. */
 export interface SupplierNamedLine {
   indent_id: number;
@@ -137,6 +139,93 @@ export function supplierCheck(split: SupplierSplit, po: { id: number | null; nam
     tone: 'warning',
     text: `${indents}, but this purchase order is for ${po.name ?? 'another supplier'}. That is allowed. Check that it is right before you save. ${noneText}`.trim(),
   };
+}
+
+/* ── One Indent Type series per purchase order (owner, 2026-12-01 evening; directive 2-Dec-2026) ──
+ * A PO's type IS the Indent Type of the indents it is raised from, and it is numbered in their
+ * series (Z/<T>/): the indent NUMBER's series (ZI/RM/0156 -> RM), else the indent's Indent Type's.
+ * Indents of different series never share a PO: once a line of an indent with a series is ticked,
+ * lines of indents of another series are greyed out with the reason, and Select All skips them.
+ * Two indents of ONE series with different (legacy) types may share a PO. An indent of no series
+ * (a ZI/AI/ number with a legacy type) joins any PO. The server refuses the mix too
+ * (PO_MIXED_INDENT_TYPES, backend/src/domain/numbering.ts indentLineSeries). */
+
+/** The part of an eligible indent line (GET /indents/eligible-lines) the series rule reads. */
+export interface TypedIndentLine {
+  indent_no: string;
+  indent_type_id?: number | null;
+  indent_type_name: string | null;
+  /** The item's Item Master column-L Indent Type (name, code): the last fallback, as on the server. */
+  item_indent_type_name?: string | null;
+  item_indent_type_code?: string | null;
+}
+
+export interface IndentTypeGroup {
+  series: CategoryToken;
+  /** "RM series (Raw Material Purchase Indent / Consumable)". */
+  indentTypeName: string;
+  lineCount: number;
+  indentNos: string[];
+}
+
+/** The numbering series of an indent line: its indent number's, else its Indent Type's, else its item's
+ * Item Master column-L type's (numbering.indentLineSeries on the server); null for none. */
+export function seriesOfIndentLine(r: TypedIndentLine): CategoryToken | null {
+  return seriesOfDocumentNo(r.indent_no) ?? tryCategoryTokenFromText(r.indent_type_name)
+    ?? tryCategoryTokenFromText(r.item_indent_type_name) ?? tryCategoryTokenFromText(r.item_indent_type_code);
+}
+
+const seriesLabel = (series: CategoryToken, typeNames: readonly string[]) =>
+  `${series} series${typeNames.length > 0 ? ` (${typeNames.join(' / ')})` : ''}`;
+
+/** Splits lines by their indent's series, in the order first met (lines of indents of no series apart). */
+export function splitByIndentType<T extends TypedIndentLine>(rows: Iterable<T>): { types: IndentTypeGroup[]; untypedLines: number } {
+  const groups = new Map<CategoryToken, IndentTypeGroup & { typeNames: string[] }>();
+  let untypedLines = 0;
+  for (const r of rows) {
+    const series = seriesOfIndentLine(r);
+    if (series === null) { untypedLines += 1; continue; }
+    const entry = groups.get(series) ?? { series, indentTypeName: '', typeNames: [], lineCount: 0, indentNos: [] };
+    entry.lineCount += 1;
+    if (!entry.indentNos.includes(r.indent_no)) entry.indentNos.push(r.indent_no);
+    if (r.indent_type_name && !entry.typeNames.includes(r.indent_type_name)) entry.typeNames.push(r.indent_type_name);
+    groups.set(series, entry);
+  }
+  return {
+    types: [...groups.values()].map(({ typeNames, ...g }) => ({ ...g, indentTypeName: seriesLabel(g.series, typeNames) })),
+    untypedLines,
+  };
+}
+
+/** The series a PO from indents is held to: the first ticked line's that has one, or null. */
+export function heldIndentType<T extends TypedIndentLine>(picked: ReadonlyMap<number, T>): { series: CategoryToken; name: string } | null {
+  for (const r of picked.values()) {
+    const series = seriesOfIndentLine(r);
+    if (series !== null) return { series, name: seriesLabel(series, r.indent_type_name ? [r.indent_type_name] : []) };
+  }
+  return null;
+}
+
+/** The start of every "another Indent Type" reason. */
+export const OTHER_INDENT_TYPE = 'Another Indent Type series';
+
+/**
+ * Why a line cannot join the ticked ones: its indent is of another series than the one the PO is
+ * held to ("Another Indent Type series: TM series (Trading Material Purchase Indent)"). Null when it
+ * can. A ticked line is never blocked.
+ */
+export function otherIndentTypeReason<T extends TypedIndentLine>(row: T, picked: ReadonlyMap<number, T>, idOf: (row: T) => number): string | null {
+  if (picked.has(idOf(row))) return null;
+  const series = seriesOfIndentLine(row);
+  if (series === null) return null;
+  const held = heldIndentType(picked);
+  if (!held || held.series === series) return null;
+  return `${OTHER_INDENT_TYPE}: ${seriesLabel(series, row.indent_type_name ? [row.indent_type_name] : [])}`;
+}
+
+/** "Keep only <series> items": the ticked lines of that series and of indents of no series. */
+export function keepOnlyIndentType<T extends TypedIndentLine>(picked: ReadonlyMap<number, T>, series: CategoryToken): Map<number, T> {
+  return new Map([...picked].filter(([, r]) => { const s = seriesOfIndentLine(r); return s === null || s === series; }));
 }
 
 /**

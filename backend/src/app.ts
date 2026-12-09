@@ -21,27 +21,51 @@ import lookupRoutes from './modules/masters/lookup.routes.js';
 import supplierRoutes from './modules/masters/supplier.routes.js';
 import itemRoutes from './modules/masters/item.routes.js';
 import itemHistoryRoutes from './modules/masters/item-history.routes.js';
+import termsRoutes from './modules/terms/routes.js'; // Terms & Conditions master (migration 078)
 import indentRoutes from './modules/indent/routes.js';
 import poRoutes from './modules/purchase-order/routes.js';
+import ursRoutes from './modules/urs/routes.js';
 import grnRoutes from './modules/grn/routes.js';
+import grnDueRoutes from './modules/grn/due-report.js'; // p3-items: GRN due & pending receipt report
 import requisitionRoutes from './modules/requisition/routes.js';
 import analyticsRoutes from './modules/analytics/routes.js';
 import searchRoutes from './modules/search/routes.js';
 import userRoutes from './modules/admin/user.routes.js';
 import roleRoutes from './modules/admin/role.routes.js';
+// p2-rbac: User-wise Rights & Access (per-user grants/restrictions, role assignment, exports)
+import userRightsRoutes from './modules/admin/user-rights.routes.js';
 import auditRoutes from './modules/admin/audit.routes.js';
+import historyRoutes from './modules/history/routes.js';
 import settingsRoutes from './modules/admin/settings.routes.js';
+import currencyRatesRoutes from './modules/admin/currency-rates.routes.js'; // migration 150: Settings > Exchange Rates
 import backupRoutes from './modules/admin/backup.routes.js';
 import ioRoutes from './modules/io/routes.js';
 import syncRoutes from './modules/google-sync/routes.js';
+import writebackRoutes from './modules/sheet-writeback/routes.js';
+import inventoryWritebackRoutes from './modules/inventory-writeback/routes.js';
+import fmsWritebackRoutes from './modules/fms-writeback/routes.js';
+import poDataWritebackRoutes from './modules/po-data-writeback/routes.js';
+import fmsCloseRoutes from './modules/fms-close/routes.js'; // p7/close: Purchase FMS column BE = CLOSE
 import googleDbRoutes from './modules/google-db/routes.js';
+// p3-invsheet: ERP-owned Inventory Database spreadsheet (status sync.view; actions sync.admin)
+import inventoryDbRoutes from './modules/inventory-db/routes.js';
 import qcRoutes from './modules/qc/routes.js';
 import inventoryRoutes from './modules/inventory/routes.js';
+// p2-fmsrecon: read-only Inventory FMS Reconciliation (inventory.view; export inventory.export)
+import fmsReconRoutes from './modules/inventory/fms-recon.routes.js';
 import dataManagementRoutes from './modules/admin/data-management.routes.js';
+import permanentDeleteRoutes from './modules/admin/permanent-delete.js'; // p7-del: Admin permanent delete of documents
 import integrityRoutes from './modules/admin/integrity.routes.js';
 import gstinRoutes from './modules/gstin/routes.js';
 import systemHealthRoutes from './modules/system-health/routes.js';
 import meRoutes from './modules/me/routes.js';
+import jobWorkRoutes from './modules/job-work/routes.js';
+// p2-auth: the signed-in user's two-factor authentication, and the administrators' Security screen.
+import twoFactorRoutes from './auth/two-factor.routes.js';
+import authSecurityRoutes from './modules/admin/auth-security.routes.js';
+import documentRoutes from './modules/documents/routes.js'; // p2-docs
+import notificationsRoutes from './modules/notifications/routes.js';
+import reportsRoutes from './modules/reports/routes.js';
 import { getDatabase } from './db/index.js';
 
 /** Routes that parse their own JSON body (both mounts of data-management; Express matches paths case-insensitively). */
@@ -211,24 +235,44 @@ export function createApp(): Express {
   guarded.use('/suppliers', supplierRoutes);
   guarded.use('/items', itemHistoryRoutes); // GET /items/:id/history (WP-UI1); GET /items/:id is unchanged
   guarded.use('/items', itemRoutes);
+  guarded.use('/terms', termsRoutes);
   guarded.use('/indents', indentRoutes);
   guarded.use('/purchase-orders', poRoutes);
+  // URS of indent / Direct-PO lines and the machine list for line machine selection (migration 148).
+  guarded.use('/urs', ursRoutes);
+  // p3-items: before the GRN router, whose '/:id' would otherwise take '/grn/due'.
+  guarded.use('/grn/due', grnDueRoutes);
   guarded.use('/grn', grnRoutes);
   guarded.use('/requisitions', requisitionRoutes);
   guarded.use('/analytics', analyticsRoutes);
   guarded.use('/search', searchRoutes);
   guarded.use('/users', userRoutes);
   guarded.use('/roles', roleRoutes);
+  // p2-rbac: User-wise Rights & Access (user.view to read, user.edit to change)
+  guarded.use('/admin/user-rights', userRightsRoutes);
   guarded.use('/audit', auditRoutes);
+  guarded.use('/admin/audit', auditRoutes);
   guarded.use('/settings', settingsRoutes);
+  guarded.use('/admin/currency-rates', currencyRatesRoutes);
   guarded.use('/backup', backupRoutes);
   guarded.use('/io', ioRoutes);
+  guarded.use('/google-sync/writeback', writebackRoutes); // p4-writeback: ERP -> business sheet
+  guarded.use('/google-sync/inventory-writeback', inventoryWritebackRoutes); // migration 080: ERP stock movements -> inventory workbooks
+  guarded.use('/fms-writeback', fmsWritebackRoutes); // migration 105: ERP Indent/PO/GRN -> Purchase FMS / Store GRN
+  guarded.use('/po-data-writeback', poDataWritebackRoutes); // migration 145: ERP GRN lines -> P.O Data register
+  guarded.use('/google-sync/fms-close', fmsCloseRoutes); // p7/close (migrations 115-116)
   guarded.use('/google-sync', syncRoutes);
   guarded.use('/google-db', googleDbRoutes);
+  guarded.use('/inventory-db', inventoryDbRoutes);
   guarded.use('/qc', qcRoutes);
+  // p2-fmsrecon: before the inventory router so its paths never reach that router's handlers.
+  guarded.use('/inventory/fms-reconciliation', fmsReconRoutes);
   guarded.use('/inventory', inventoryRoutes);
   // Read-only integrity report (system.admin): before the data-management router so its
   // paths never reach that router's handlers.
+  // p7-del (owner directive 3-Dec, item 7): Admin-only permanent delete of documents, with dependency guard,
+  // stock rule, audit snapshot and tombstone (modules/admin/permanent-delete.ts).
+  guarded.use('/admin/permanent-delete', permanentDeleteRoutes);
   guarded.use('/admin/data-management/integrity', integrityRoutes);
   guarded.use('/admin/data-management', dataManagementRoutes);
   guarded.use('/data-management', dataManagementRoutes);
@@ -236,6 +280,17 @@ export function createApp(): Express {
   guarded.use('/system-health', systemHealthRoutes);
   // The signed-in user's own table layouts (WP-COLS, migration 051): scoped to req.user.id, no permission code.
   guarded.use('/me', meRoutes);
+  guarded.use('/job-work', jobWorkRoutes);
+  // p2-auth: own 2FA (scoped to req.user.id, no permission code) and Security administration (user.view / user.edit).
+  guarded.use('/me/2fa', twoFactorRoutes);
+  guarded.use('/admin/security', authSecurityRoutes);
+  // p2-docs: Document Management (document search + print register); the documents are served by their modules.
+  guarded.use('/documents', documentRoutes);
+  // end p2-docs
+  guarded.use('/notifications', notificationsRoutes);
+  guarded.use('/reports', reportsRoutes);
+  // p3-invsync: Document History (migration 069), read-only; access follows the documents' view rights.
+  guarded.use('/history', historyRoutes);
 
   api.use(guarded);
   app.use('/api/v1', api);

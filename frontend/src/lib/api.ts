@@ -73,6 +73,58 @@ export function setPasswordChangeRequiredHandler(fn: (() => void) | null): void 
   onPasswordChangeRequired = fn;
 }
 
+/* p2-auth: the account's role requires two-factor authentication and it has not enrolled. */
+let onTwoFactorEnrollmentRequired: (() => void) | null = null;
+export function setTwoFactorEnrollmentRequiredHandler(fn: (() => void) | null): void {
+  onTwoFactorEnrollmentRequired = fn;
+}
+
+/* perf: told of every write the server accepted (any method but GET, and every upload), with
+   its path, so the cached queries it may have changed are marked stale (lib/queryPolicy.ts
+   invalidateAfterWrite). Called once the answer is read, before the caller's own promise
+   settles; the listener defers its work (queryPolicy.invalidateOnWrites). */
+let onDataWrite: ((path: string) => void) | null = null;
+export function setDataWriteListener(fn: ((path: string) => void) | null): void {
+  onDataWrite = fn;
+}
+const notifyWrite = (path: string) => {
+  try { onDataWrite?.(path); } catch { /* a listener's failure never fails the write */ }
+};
+
+/* p9: told of every write the server accepted (2xx, any method but GET) once its JSON answer is
+   read, with what was sent and what came back; lib/celebrate.ts picks the ones that earn the
+   success celebration. Any number of observers, apart from the cache's one listener above. An
+   observer that throws never fails the write. */
+export interface WriteSuccessEvent {
+  method: string;
+  path: string;
+  body: unknown;
+  data: unknown;
+}
+const writeSuccessObservers = new Set<{ fn: (e: WriteSuccessEvent) => void }>();
+export function addWriteSuccessObserver(fn: (e: WriteSuccessEvent) => void): () => void {
+  const entry = { fn };
+  writeSuccessObservers.add(entry);
+  return () => { writeSuccessObservers.delete(entry); };
+}
+const notifyWriteSuccess = (e: WriteSuccessEvent) => {
+  for (const { fn } of [...writeSuccessObservers]) {
+    try { fn(e); } catch { /* an observer's failure never fails the write */ }
+  }
+};
+
+/**
+ * p2-auth: auth routes whose 401 is an expired or unbound access token, so it is renewed through
+ * /auth/refresh like any other request. Every token issued before session binding lacks the
+ * session id the server now requires: a signed-in user's next request answers 401 once and is
+ * retried on a refreshed token. (Sign-in, refresh, sign-out, 2FA and reset-link calls are not
+ * retried: their 401 is the answer itself.)
+ */
+export function retriesAfterRefresh(path: string): boolean {
+  const p = path.split('?')[0]!;
+  return !p.startsWith('/auth/') || p === '/auth/me' || p === '/auth/change-password';
+}
+
 /* ── Refresh coordination ────────────────────────────────────────────────────
    Many queries can 401 at once; they must all wait on ONE refresh rather than
    stampeding the endpoint.                                                    */
@@ -181,6 +233,7 @@ async function toApiError(res: Response): Promise<ApiError> {
   // auth routes, whichever screen asked — so the change-password screen takes
   // over instead of that screen showing the refusal.
   if (res.status === 403 && e?.code === 'PASSWORD_CHANGE_REQUIRED') onPasswordChangeRequired?.();
+  if (res.status === 403 && e?.code === 'TWO_FACTOR_ENROLLMENT_REQUIRED') onTwoFactorEnrollmentRequired?.(); // p2-auth
   return new ApiError(
     res.status,
     e?.code ?? 'SERVER_ERROR',
@@ -293,7 +346,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     limit.done();
   }
 
-  if (res.status === 401 && !_retried && !path.startsWith('/auth/')) {
+  if (res.status === 401 && !_retried && retriesAfterRefresh(path)) { // p2-auth: /auth/me and change-password too
     if ((await refreshSession()).ok) {
       return request<T>(path, { ...options, _retried: true });
     }
@@ -303,10 +356,16 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   }
 
   if (!res.ok) throw await toApiError(res);
-  if (res.status === 204) return undefined as T;
-
-  const json = (await res.json()) as { data: T };
-  return json.data;
+  // perf: an accepted write is told once its answer is read (also when the body is not JSON),
+  // so the caller's own onSuccess invalidation starts first and is joined, not cancelled.
+  try {
+    if (res.status === 204) return undefined as T;
+    const json = (await res.json()) as { data: T };
+    if (method !== 'GET') notifyWriteSuccess({ method, path, body, data: json.data });
+    return json.data;
+  } finally {
+    if (method !== 'GET') notifyWrite(path);
+  }
 }
 
 /** Like `request`, but also returns the response envelope's `meta`. */
@@ -335,7 +394,7 @@ export async function requestWithMeta<T, M = Record<string, unknown>>(
     limit.done();
   }
 
-  if (res.status === 401 && !_retried && !path.startsWith('/auth/')) {
+  if (res.status === 401 && !_retried && retriesAfterRefresh(path)) { // p2-auth: /auth/me and change-password too
     if ((await refreshSession()).ok) return requestWithMeta<T, M>(path, { ...options, _retried: true });
     accessToken = null;
     onUnauthenticated?.();
@@ -344,6 +403,7 @@ export async function requestWithMeta<T, M = Record<string, unknown>>(
   if (!res.ok) throw await toApiError(res);
 
   const json = (await res.json()) as { data: T; meta?: M };
+  if (method !== 'GET') notifyWriteSuccess({ method, path, body, data: json.data });
   return { data: json.data, meta: (json.meta ?? {}) as M };
 }
 
@@ -493,8 +553,12 @@ async function sendFile<T>(path: string, file: File, retried: boolean): Promise<
     throw await toApiError(res);
   }
   if (!res.ok) throw await toApiError(res);
-  const json = (await res.json()) as { data: T };
-  return json.data;
+  try {
+    const json = (await res.json()) as { data: T };
+    return json.data;
+  } finally {
+    notifyWrite(path);
+  }
 }
 
 /** Builds a query string from a filter object, dropping empty values. */

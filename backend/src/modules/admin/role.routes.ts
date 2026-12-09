@@ -12,6 +12,7 @@ import { NotFoundError, BusinessRuleError, ValidationError } from '../../core/er
 import { requirePermission, invalidateAuthState } from '../../auth/middleware.js';
 import { auditIn, actorFrom } from '../../core/audit.js';
 import { MODULE_LABELS, OMNIPOTENT_ROLES } from '../../auth/permissions.js';
+import { assertWithinOwnRights } from '../../auth/privilege-guard.js'; // p2-rbac
 
 const router = Router();
 
@@ -57,6 +58,71 @@ router.get(
     sendOk(res, rows);
   }),
 );
+
+/* ── Role-wise Permissions Matrix (Requirement 7.4) ─────────────────────────── */
+
+router.get(
+  '/matrix',
+  requirePermission('role.view'),
+  asyncHandler(async (_req, res) => {
+    const roles = await query<{ id: number; code: string; name: string; is_system: boolean; is_active: boolean }>(
+      'SELECT id, code, name, is_system, is_active FROM roles WHERE is_active = TRUE ORDER BY is_system DESC, name ASC',
+    );
+
+    const permRows = await query<{
+      id: number; code: string; module: string; action: string; label: string; description: string;
+    }>('SELECT id, code, module, action, label, description FROM permissions ORDER BY sort_order, code');
+
+    const grants = await query<{ role_id: number; permission_id: number }>(
+      'SELECT role_id, permission_id FROM role_permissions',
+    );
+
+    const grantsByRole: Record<number, number[]> = {};
+    for (const r of roles) {
+      grantsByRole[r.id] = [];
+    }
+    for (const g of grants) {
+      if (grantsByRole[g.role_id]) {
+        grantsByRole[g.role_id].push(g.permission_id);
+      }
+    }
+
+    const modules = new Map<string, { module: string; label: string; permissions: typeof permRows }>();
+    for (const p of permRows) {
+      if (!modules.has(p.module)) {
+        modules.set(p.module, {
+          module: p.module,
+          label: MODULE_LABELS[p.module] ?? p.module,
+          permissions: [],
+        });
+      }
+      modules.get(p.module)!.permissions.push(p);
+    }
+
+    sendOk(res, {
+      roles,
+      modules: [...modules.values()],
+      allPermissions: permRows,
+      grantsByRole,
+      matrix: grantsByRole,
+    });
+  }),
+);
+
+const matrixUpdateSchema = z.object({
+  updates: z.array(
+    z.object({
+      roleId: z.coerce.number().int().positive(),
+      permissionIds: z.array(z.coerce.number().int().positive()),
+    }),
+  ).optional(),
+  matrix: z.record(z.string(), z.array(z.coerce.number().int().positive())).optional(),
+}).refine((d) => Boolean(d.updates || d.matrix), {
+  message: 'Either updates array or matrix dictionary must be provided.',
+});
+
+// p2-integ 2026-11-28: the bulk PUT /roles/matrix of the in-place build was removed: role permissions
+// change only through PUT /roles/:id, which applies the privilege guard and audits each role.
 
 router.get(
   '/:id',
@@ -105,6 +171,13 @@ router.post(
     }
 
     const id = await withTransaction(async (tx) => {
+      // p2-rbac (UM-02): a non-Super-Admin may put into a role only permissions they hold.
+      if (body.isActive && body.permissionIds.length > 0) {
+        const granted = await txQuery<{ code: string }>(
+          tx, 'SELECT code FROM permissions WHERE id = ANY($1::bigint[])', [body.permissionIds],
+        );
+        assertWithinOwnRights(req, granted.map((p) => p.code));
+      }
       const created = await txQueryOne<{ id: number }>(
         tx,
         `INSERT INTO roles (code, name, description, is_system, is_active, created_by, updated_by)
@@ -157,6 +230,22 @@ router.put(
       );
       if (permIds.length !== body.permissionIds.length) {
         throw ValidationError('One or more selected permissions do not exist.');
+      }
+      // p2-rbac (UM-02): permissions being ADDED to the role (all of them, when an inactive role
+      // is switched back on) must be the actor's own; removing rights is not limited.
+      if (body.isActive) {
+        const wasActive = Boolean((before as { is_active?: boolean }).is_active);
+        const current = wasActive
+          ? await txQuery<{ permission_id: number }>(tx, 'SELECT permission_id FROM role_permissions WHERE role_id = $1', [id])
+          : [];
+        const had = new Set(current.map((r) => Number(r.permission_id)));
+        const addedIds = body.permissionIds.map(Number).filter((p) => !had.has(p));
+        if (addedIds.length > 0) {
+          const added = await txQuery<{ code: string }>(
+            tx, 'SELECT code FROM permissions WHERE id = ANY($1::bigint[])', [addedIds],
+          );
+          assertWithinOwnRights(req, added.map((p) => p.code));
+        }
       }
 
       await tx.query(

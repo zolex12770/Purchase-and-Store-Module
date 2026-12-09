@@ -19,12 +19,19 @@ import {
 import { NotFoundError, ValidationError, BusinessRuleError, AuthorizationError } from '../../core/errors.js';
 import { requirePermission } from '../../auth/middleware.js';
 import { audit, auditIn, actorFrom } from '../../core/audit.js';
+import { approverBasis, deciderScope } from '../../domain/requisition-approval.js';
 import { DATASETS, DATASET_KEYS, type ColumnDef } from './datasets.js';
 import { env } from '../../config/env.js';
 import { parseNumericInput, toRate } from '../../domain/money.js';
 import { logger } from '../../core/logger.js';
 import { assertMayChangeUsers, superAdminsAmong } from '../admin/super-admin-guard.js';
 import { RECEIPT_EVIDENCE_LABEL } from '../purchase-order/receipt-evidence.js';
+import { registerPdf, PDF_ROW_CAP } from '../reports/export.js';
+import type { ReportColumn } from '../reports/types.js';
+import { loadCompanySettings } from '../../domain/company.js';
+import {
+  excelColLetter, safeSheetName, sanitizeXlsxText, sendXlsxBuffer, toExcelDate, toExcelNumber,
+} from '../../core/xlsx.js';
 
 const router = Router();
 
@@ -43,7 +50,8 @@ const upload = multer({
  * dataset in the handler, which names the allowed ones on a 422.
  */
 const exportFormatSchema = z.object({
-  format: z.enum(['xlsx', 'csv']).default('xlsx'),
+  // pdf (owner, 2-Dec: "Excel/PDF export" on every document list): the register printer's A4 copy.
+  format: z.enum(['xlsx', 'csv', 'pdf']).default('xlsx'),
   columns: z.union([z.string(), z.array(z.string())]).optional()
     .transform((v) => {
       if (v === undefined) return undefined;
@@ -86,11 +94,12 @@ const FILTER_LABELS: Record<string, string> = {
   overdue: 'Overdue only', isActive: 'Active', qcRequired: 'QC required', state: 'State', city: 'City',
   action: 'Action', entity: 'Entity', entityId: 'Record', source: 'Source', result: 'Result',
   excludeCancelled: 'Cancelled excluded', eligibleOnly: 'Awaiting purchase order only',
+  docNo: 'Document no contains', approvalStatus: 'Approval status', grnPending: 'GRN pending only',
 };
 /** Paging, sorting and the file format are not filters. */
 const NOT_FILTERS = new Set(['format', 'columns', 'page', 'pageSize', 'sortBy', 'sortDir', 'dateFrom', 'dateTo', 'search', 'ids']);
 /** Switches a list turns on with 'true'; 'false' is the same as leaving them off. */
-const SWITCHES = new Set(['overdue', 'pendingOnly', 'excludeCancelled', 'eligibleOnly']);
+const SWITCHES = new Set(['overdue', 'pendingOnly', 'excludeCancelled', 'eligibleOnly', 'grnPending']);
 /** Filters whose value is written in the words the list shows for it. */
 const VALUE_WORDS: Record<string, Record<string, string>> = {
   receiptEvidence: RECEIPT_EVIDENCE_LABEL,
@@ -134,12 +143,28 @@ function csvEscape(value: unknown): string {
   return /[",\n\r]/.test(guarded) ? `"${guarded.replace(/"/g, '""')}"` : guarded;
 }
 
+/** A dataset column as the register printer reads it (reports/export.ts cellText). */
+const pdfColumn = (c: ColumnDef): ReportColumn => ({
+  key: c.key,
+  label: c.header,
+  type: c.type === 'money' ? 'money' : c.type === 'number' ? 'qty' : c.type === 'date' ? 'date' : 'text',
+});
+
 function formatCell(value: unknown, col: ColumnDef): unknown {
   if (value === null || value === undefined) return '';
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   if (col.type === 'money' || col.type === 'number') {
     const n = Number(value);
     return Number.isFinite(n) ? n : value;
+  }
+  // PGlite returns DATE / TIMESTAMP columns as JS Dates; String(date) is "Thu Dec 03 2026 ...", whose first
+  // 10 characters lost the year in every CSV (found 2026-12-04). A Date is written from its local (IST) parts.
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return '';
+    const p2 = (n: number) => String(n).padStart(2, '0');
+    const day = `${value.getFullYear()}-${p2(value.getMonth() + 1)}-${p2(value.getDate())}`;
+    if (col.type === 'datetime') return `${day} ${p2(value.getHours())}:${p2(value.getMinutes())}:${p2(value.getSeconds())}`;
+    if (col.type === 'date') return day;
   }
   if (col.type === 'date') return String(value).slice(0, 10);
   if (col.type === 'datetime') return String(value).replace('T', ' ').slice(0, 19);
@@ -169,9 +194,13 @@ router.get(
     // The exported list's own query schema: a value the list would refuse is refused here
     // too (422), and every filter the list applies is applied to the file.
     const f = dataset.schema.parse(req.query) as Record<string, unknown>;
-    const { sql, params } = dataset.build(f, { userId: req.user!.id });
+    const requisitionDecider = deciderScope(await withTransaction((tx) => approverBasis(tx, req.user!)));
+    const { sql, params } = dataset.build(f, { userId: req.user!.id, requisitionDecider });
     const rows = await query<Record<string, unknown>>(`${sql} LIMIT ${EXPORT_ROW_CAP + 1}`, params);
     refuseTruncatedExport(rows.length);
+    if (format === 'pdf' && rows.length > PDF_ROW_CAP) {
+      throw ValidationError(`A PDF copy holds at most ${PDF_ROW_CAP.toLocaleString('en-IN')} rows and these filters match ${rows.length.toLocaleString('en-IN')}. Narrow the filters or tick the records to export (the Excel copy holds them all).`);
+    }
     const branding = await companyBranding();
     const stamp = new Date();
     const filterText = describeFilters(f);
@@ -182,6 +211,28 @@ router.get(
       entityLabel: dataset.title,
       message: `Exported ${rows.length} row(s) as ${format.toUpperCase()}. ${filterText}`,
     });
+
+    if (format === 'pdf') {
+      // The same A4 landscape copy the registers print: header row on every page, "Page X of Y".
+      const pdf = await registerPdf({
+        def: { title: dataset.title, source: `${dataset.title} list`, columns: columns.map(pdfColumn) },
+        rows: rows.map((row) => Object.fromEntries(columns.map((c) => {
+          const v = formatCell(row[c.key], c);
+          return [c.key, c.type === 'datetime' ? String(v).slice(0, 16) : v];
+        }))),
+        total: rows.length,
+        totals: {},
+        notes: [],
+        filters: [filterText],
+        company: await loadCompanySettings(),
+        generatedBy: `${req.user!.employeeName ?? ''} (${req.user!.employeeId ?? ''})`.trim(),
+        now: stamp,
+      });
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="zolex-${key}-${fileStamp}.pdf"`);
+      res.send(pdf);
+      return;
+    }
 
     if (format === 'csv') {
       const lines: string[] = [];
@@ -203,30 +254,30 @@ router.get(
     }
 
     const wb = new ExcelJS.Workbook();
-    wb.creator = `${branding.brand} ERP`;
+    wb.creator = sanitizeXlsxText(`${branding.brand} ERP`);
     wb.created = stamp;
-    const ws = wb.addWorksheet(dataset.title.slice(0, 31));
+    const ws = wb.addWorksheet(safeSheetName(dataset.title));
 
     const lastCol = columns.length;
-    const titleRow = ws.addRow([`${branding.brand} — ${branding.name}`]);
+    const titleRow = ws.addRow([sanitizeXlsxText(`${branding.brand} — ${branding.name}`)]);
     titleRow.font = { bold: true, size: 15, color: { argb: 'FF0B2A4A' } };
     if (lastCol > 1) ws.mergeCells(1, 1, 1, lastCol); // one chosen column: nothing to merge
 
-    const subtitle = ws.addRow([dataset.title]);
+    const subtitle = ws.addRow([sanitizeXlsxText(dataset.title)]);
     subtitle.font = { bold: true, size: 12, color: { argb: 'FF1E5B8C' } };
     if (lastCol > 1) ws.mergeCells(2, 1, 2, lastCol); // one chosen column: nothing to merge
 
-    const filterRow = ws.addRow([filterText]);
+    const filterRow = ws.addRow([sanitizeXlsxText(filterText)]);
     filterRow.font = { size: 9, italic: true, color: { argb: 'FF5A6B7B' } };
     if (lastCol > 1) ws.mergeCells(3, 1, 3, lastCol); // one chosen column: nothing to merge
 
-    const genRow = ws.addRow([`Generated: ${stamp.toLocaleString('en-IN')}  ·  ${rows.length} record(s)`]);
+    const genRow = ws.addRow([sanitizeXlsxText(`Generated: ${stamp.toLocaleString('en-IN')}  ·  ${rows.length} record(s)`)]);
     genRow.font = { size: 9, color: { argb: 'FF5A6B7B' } };
     if (lastCol > 1) ws.mergeCells(4, 1, 4, lastCol); // one chosen column: nothing to merge
 
     ws.addRow([]);
 
-    const header = ws.addRow(columns.map((c) => c.header));
+    const header = ws.addRow(columns.map((c) => sanitizeXlsxText(c.header)));
     header.font = { bold: true, color: { argb: 'FFFFFFFF' }, size: 10 };
     header.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
     header.height = 26;
@@ -235,25 +286,72 @@ router.get(
       cell.border = { bottom: { style: 'thin', color: { argb: 'FF9AA7B4' } } };
     });
 
+    const NON_SUMMABLE_KEYS = new Set([
+      'line_no', 'rate', 'final_rate', 'discount_pct', 'gst_pct', 'standard_rate',
+      'gst_rate', 'estimated_rate', 'min_stock', 'max_stock', 'reorder_level',
+      'reorder_qty', 'unit_price', 'lead_time_days', 'age_days', 'days_remaining',
+      'overdue_days', 'exchange_rate',
+    ]);
+    const columnSums = new Array<number>(columns.length).fill(0);
+
     for (const row of rows) {
-      const added = ws.addRow(columns.map((c) => formatCell(row[c.key], c)));
-      added.eachCell((cell, i) => {
+      const cells = columns.map((c, idx) => {
+        const raw = row[c.key];
+        if (c.type === 'date') {
+          const d = toExcelDate(raw);
+          return d ?? sanitizeXlsxText(formatCell(raw, c));
+        }
+        if (c.type === 'money' || c.type === 'number') {
+          const n = toExcelNumber(raw);
+          if (n !== null) {
+            columnSums[idx] += n;
+            return n;
+          }
+          return null;
+        }
+        return sanitizeXlsxText(formatCell(raw, c));
+      });
+      const added = ws.addRow(cells);
+      added.eachCell({ includeEmpty: true }, (cell, i) => {
         const col = columns[i - 1];
         if (!col) return;
         if (col.type === 'money') cell.numFmt = '#,##0.00';
         else if (col.type === 'number') cell.numFmt = '#,##0.####';
+        else if (col.type === 'date' && cell.value instanceof Date) cell.numFmt = 'dd/mm/yyyy';
         cell.alignment = { vertical: 'top', wrapText: col.width !== undefined && col.width > 30 };
+      });
+    }
+
+    const firstDataRow = 7;
+    const lastDataRow = rows.length > 0 ? firstDataRow + rows.length - 1 : 6;
+    const hasSummable = rows.length > 0 && columns.some((c) => (c.type === 'money' || c.type === 'number') && !NON_SUMMABLE_KEYS.has(c.key));
+    if (hasSummable) {
+      const totalValues = columns.map((c, idx) => {
+        if (idx === 0) return `Total (${rows.length} row(s))`;
+        if ((c.type === 'money' || c.type === 'number') && !NON_SUMMABLE_KEYS.has(c.key)) {
+          const letter = excelColLetter(idx + 1);
+          return { formula: `SUM(${letter}${firstDataRow}:${letter}${lastDataRow})`, result: Number(columnSums[idx]!.toFixed(4)) };
+        }
+        return null;
+      });
+      const totalRow = ws.addRow(totalValues);
+      totalRow.font = { bold: true };
+      totalRow.eachCell({ includeEmpty: true }, (cell, i) => {
+        const col = columns[i - 1];
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE8EDF5' } };
+        cell.border = { top: { style: 'thin', color: { argb: 'FF9AA7B4' } } };
+        if (col?.type === 'money') cell.numFmt = '#,##0.00';
+        else if (col?.type === 'number') cell.numFmt = '#,##0.####';
       });
     }
 
     ws.columns.forEach((col, i) => { col.width = columns[i]?.width ?? 18; });
     ws.views = [{ state: 'frozen', ySplit: 6 }];
-    ws.autoFilter = { from: { row: 6, column: 1 }, to: { row: 6, column: lastCol } };
+    if (rows.length > 0) {
+      ws.autoFilter = { from: { row: 6, column: 1 }, to: { row: lastDataRow, column: lastCol } };
+    }
 
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="zolex-${key}-${fileStamp}.xlsx"`);
-    await wb.xlsx.write(res);
-    res.end();
+    await sendXlsxBuffer(res, wb, `zolex-${key}-${fileStamp}.xlsx`);
   }),
 );
 
@@ -934,10 +1032,7 @@ router.get(
     ));
     hint.font = { italic: true, size: 9, color: { argb: 'FF8894A0' } };
 
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="zolex-${key}-import-template.xlsx"`);
-    await wb.xlsx.write(res);
-    res.end();
+    await sendXlsxBuffer(res, wb, `zolex-${key}-import-template.xlsx`);
   }),
 );
 

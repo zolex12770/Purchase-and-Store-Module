@@ -51,14 +51,28 @@ export const PURCHASE_INDENT: BusinessView = {
        LEFT JOIN lookups lk_cc   ON lk_cc.id   = b.cost_centre_id
        LEFT JOIN lookups lk_uom  ON lk_uom.id  = b.uom_id
        LEFT JOIN LATERAL (
-         SELECT string_agg(DISTINCT poh.po_no, ', ')                       AS po_nos,
-                COALESCE(SUM(plb.received_qty), 0)                         AS received_qty,
-                COALESCE(SUM(CASE WHEN plb.is_receivable
-                                  THEN plb.pending_grn_qty ELSE 0 END), 0) AS pending_grn_qty
+         -- v_po_line_balance's received / pending / is_receivable for the PO lines this
+         -- indent line fed, computed per PO line through idx_grn_lines_po_line_id.
+         -- Joining the view itself here hashed its receipt aggregate over EVERY GRN line
+         -- and re-scanned that hash for every indent line (~6 ms a row: 1.3 s per
+         -- 1,000-row page, and an OFFSET page at row 6,000 took 9 s of in-process time).
+         SELECT string_agg(DISTINCT poh.po_no, ', ')                         AS po_nos,
+                COALESCE(SUM(rcv.received_qty), 0)                           AS received_qty,
+                COALESCE(SUM(CASE WHEN poh.status IN ('OPEN', 'PARTIALLY_RECEIVED')
+                                   AND pol.is_closed = false
+                                   AND pol.po_qty - rcv.received_qty > 0
+                                  THEN GREATEST(pol.po_qty - rcv.received_qty, 0)::numeric(18,4)
+                                  ELSE 0 END), 0)                            AS pending_grn_qty
            FROM po_indent_sources     pis
            JOIN purchase_order_lines  pol ON pol.id = pis.po_line_id
            JOIN purchase_order_headers poh ON poh.id = pol.po_id
-           JOIN v_po_line_balance     plb ON plb.po_line_id = pol.id
+           CROSS JOIN LATERAL (
+             SELECT COALESCE(SUM(gl.grn_qty), 0)::numeric(18,4) AS received_qty
+               FROM grn_lines   gl
+               JOIN grn_headers gh ON gh.id = gl.grn_id
+              WHERE gl.po_line_id = pol.id
+                AND gh.status = 'POSTED'
+           ) rcv
           WHERE pis.indent_line_id = b.indent_line_id
             AND poh.status <> 'CANCELLED'
        ) po ON TRUE
@@ -69,8 +83,13 @@ export const PURCHASE_INDENT: BusinessView = {
            JOIN grn_headers gh ON gh.id = gl.grn_id
           WHERE pis.indent_line_id = b.indent_line_id
             AND gh.status = 'POSTED'
+            AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not a receipt
        ) g ON TRUE`,
   orderBy: 'b.indent_line_id',
+  keyset: [{ expr: 'b.indent_line_id', type: 'bigint' }],
+  // Still the heaviest row of any tab (two per-row aggregates): small pages keep each
+  // in-process query short enough not to be felt by the ERP's own requests.
+  pageSize: 250,
   primaryKey: ['Indent ID', 'Indent Line ID'],
   columns: [
     { header: 'Indent ID', expr: 'b.indent_id', cls: 'D' },
@@ -115,8 +134,8 @@ export const PURCHASE_INDENT: BusinessView = {
     { header: 'Updated At', expr: ts('il.updated_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'purchase_indent_lines', restrict: 'il.id::text = ANY($1)' },
-    { table: 'purchase_indent_headers', restrict: 'ih.id::text = ANY($1)' },
+    { table: 'purchase_indent_lines', restrict: 'il.id::text = ANY($1)', keyPart: 1 },
+    { table: 'purchase_indent_headers', restrict: 'ih.id::text = ANY($1)', keyPart: 0 },
     {
       table: 'po_indent_sources',
       restrict: 'il.id IN (SELECT indent_line_id FROM po_indent_sources WHERE id::text = ANY($1))',
@@ -209,6 +228,7 @@ export const PURCHASE_ORDER: BusinessView = {
        LEFT JOIN users   cu        ON cu.id = poh.created_by
        LEFT JOIN users   iu        ON iu.id = poh.issued_by
        LEFT JOIN lookups lk_potype ON lk_potype.id = poh.po_type_id
+       LEFT JOIN lookups lk_itype  ON lk_itype.id  = poh.indent_type_id
        LEFT JOIN lookups lk_uom    ON lk_uom.id    = b.uom_id
        LEFT JOIN LATERAL (
          SELECT string_agg(DISTINCT src.indent_no, ', ')          AS indent_nos,
@@ -222,8 +242,11 @@ export const PURCHASE_ORDER: BusinessView = {
            JOIN grn_headers gh ON gh.id = gl.grn_id
           WHERE gl.po_line_id = b.po_line_id
             AND gh.status = 'POSTED'
+            AND gl.voided_at IS NULL -- a line removed from its GRN (migration 147) is not a receipt
        ) g ON TRUE`,
   orderBy: 'b.po_line_id',
+  keyset: [{ expr: 'b.po_line_id', type: 'bigint' }],
+  pageSize: 500,
   primaryKey: ['PO ID', 'PO Line ID'],
   columns: [
     { header: 'PO ID', expr: 'b.po_id', cls: 'D' },
@@ -231,7 +254,9 @@ export const PURCHASE_ORDER: BusinessView = {
     { header: 'PO No', expr: 'b.po_no', cls: 'A' },
     { header: 'PO Date', expr: d('b.po_date'), cls: 'A' },
     { header: 'PO Time', expr: 'poh.po_time', cls: 'B' },
-    { header: 'PO Type', expr: 'lk_potype.name', cls: 'A' },
+    // A PO's type is its indents' Indent Type, else an older PO's legacy PO type (owner, 2026-12-01
+    // evening). Derived, so exported only: the import below never writes it back.
+    { header: 'PO Type', expr: 'COALESCE(lk_itype.name, lk_potype.name)', cls: 'A' },
     { header: 'Source Mode', expr: 'b.source_mode', cls: 'B' },
     { header: 'Indent ID(s)', expr: "COALESCE(ind.indent_ids, '')", cls: 'D' },
     { header: 'Indent No(s)', expr: "COALESCE(ind.indent_nos, '')", cls: 'D' },
@@ -260,13 +285,13 @@ export const PURCHASE_ORDER: BusinessView = {
     // purchase book against the ERP's own dashboards.
     {
       header: 'Pending GRN Qty',
-      expr: qty('CASE WHEN b.is_receivable THEN b.pending_grn_qty ELSE 0 END'),
+      expr: qty('b.open_pending_qty'),
       cls: 'A',
     },
     { header: 'Received Amount', expr: money('b.received_amount'), cls: 'B' },
     {
       header: 'Pending Amount',
-      expr: money('CASE WHEN b.is_receivable THEN b.pending_amount ELSE 0 END'),
+      expr: money('b.open_pending_amount'),
       cls: 'B',
     },
     { header: 'GRN No(s)', expr: "COALESCE(g.grn_nos, '')", cls: 'D' },
@@ -281,8 +306,8 @@ export const PURCHASE_ORDER: BusinessView = {
     { header: 'Updated At', expr: ts('pol.updated_at'), cls: 'B' },
   ],
   sources: [
-    { table: 'purchase_order_lines', restrict: 'pol.id::text = ANY($1)' },
-    { table: 'purchase_order_headers', restrict: 'poh.id::text = ANY($1)' },
+    { table: 'purchase_order_lines', restrict: 'pol.id::text = ANY($1)', keyPart: 1 },
+    { table: 'purchase_order_headers', restrict: 'poh.id::text = ANY($1)', keyPart: 0 },
     {
       table: 'po_indent_sources',
       restrict: 'pol.id IN (SELECT po_line_id FROM po_indent_sources WHERE id::text = ANY($1))',
@@ -304,7 +329,7 @@ export const PURCHASE_ORDER: BusinessView = {
     },
     {
       table: 'lookups',
-      restrict: '(poh.po_type_id::text = ANY($1) OR pol.uom_id::text = ANY($1))',
+      restrict: '(poh.po_type_id::text = ANY($1) OR poh.indent_type_id::text = ANY($1) OR pol.uom_id::text = ANY($1))',
       fanoutLimit: 200,
     },
   ],
@@ -317,7 +342,6 @@ export const PURCHASE_ORDER: BusinessView = {
         'PO No': 'po_no',
         'PO Date': 'po_date',
         'PO Time': 'po_time',
-        'PO Type': { column: 'po_type_id', lookup: 'PO_TYPE' },
         'Source Mode': 'source_mode',
         'Supplier ID': 'supplier_id',
         'Payment Terms': 'payment_terms',
@@ -396,7 +420,12 @@ export const GRN: BusinessView = {
             AND dg.item_id = gl.item_id
             AND dgh.status = 'POSTED'
        ) direct ON TRUE`,
+  // A line removed from its GRN by an amendment (migration 147) is not a receipt: it leaves the tab
+  // (the grn_lines binding's keyPart clears its row), as a soft-deleted item leaves Item Master.
+  where: 'gl.voided_at IS NULL',
   orderBy: 'gl.id',
+  keyset: [{ expr: 'gl.id', type: 'bigint' }],
+  pageSize: 500,
   primaryKey: ['GRN ID', 'GRN Line ID'],
   columns: [
     { header: 'GRN ID', expr: 'gl.grn_id', cls: 'D' },
@@ -439,8 +468,7 @@ export const GRN: BusinessView = {
     {
       header: 'Pending Qty',
       expr: qty(`CASE WHEN gl.po_line_id IS NULL THEN 0
-                      WHEN plb.is_receivable THEN plb.pending_grn_qty
-                      ELSE 0 END`),
+                      ELSE COALESCE(plb.open_pending_qty, 0) END`),
       cls: 'A',
     },
     { header: 'Invoice Qty', expr: qty('gl.invoice_qty'), cls: 'B' },
@@ -449,7 +477,7 @@ export const GRN: BusinessView = {
     { header: 'Rate', expr: money('gl.rate'), cls: 'A' },
     { header: 'Amount', expr: money('gl.amount'), cls: 'A' },
     { header: 'Batch No', expr: 'gl.batch_no', cls: 'B' },
-    { header: 'No. of Package', expr: qty('gl.package_count'), cls: 'B' },
+    { header: 'No. of Package', expr: 'gl.package_count', cls: 'B' },
     { header: 'Packing Type', expr: 'gl.packing_type', cls: 'B' },
     { header: 'Expiry Date', expr: d('gl.expiry_date'), cls: 'B' },
     { header: 'No. of Label', expr: qty('gl.label_count'), cls: 'B' },
@@ -472,12 +500,14 @@ export const GRN: BusinessView = {
       restrict: `(gl.id::text = ANY($1)
                OR gl.po_line_id IN (SELECT po_line_id FROM grn_lines
                                      WHERE id::text = ANY($1) AND po_line_id IS NOT NULL))`,
+      keyPart: 1,
     },
     {
       table: 'grn_headers',
       restrict: `(gl.grn_id::text = ANY($1)
                OR gl.po_line_id IN (SELECT po_line_id FROM grn_lines
                                      WHERE grn_id::text = ANY($1) AND po_line_id IS NOT NULL))`,
+      keyPart: 0,
     },
     {
       table: 'grn_line_mlns',

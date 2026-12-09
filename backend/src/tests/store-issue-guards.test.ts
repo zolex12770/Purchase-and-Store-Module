@@ -29,6 +29,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+import { secondApproverToken } from './second-approver.js';
 import type { Express } from 'express';
 
 process.env.NODE_ENV = 'test';
@@ -74,7 +75,7 @@ async function approvedRequisition(lines: { itemId: number; qty: string }[]): Pr
     .send({ remarks: 'Store issue guard test', submit: true, lines: lines.map((l) => ({ itemId: l.itemId, requestedQty: l.qty })) });
   expect(created.status).toBe(201);
   const id = created.body.data.id as number;
-  expect((await request(app).post(api(`/requisitions/${id}/approve`)).set(auth(adminToken)).send({})).status).toBe(200);
+  expect((await request(app).post(api(`/requisitions/${id}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({})).status).toBe(200);
   const detail = await request(app).get(api(`/requisitions/${id}`)).set(auth(adminToken));
   return { id, lineIds: (detail.body.data.lines as { requisition_line_id: number }[]).map((l) => l.requisition_line_id) };
 }
@@ -97,6 +98,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   query = db.query as Q;
   app = createApp();
   const login = async (id: string, pw: string) => (await request(app).post(api('/auth/login')).send({ employeeId: id, password: pw })).body.data.accessToken as string;

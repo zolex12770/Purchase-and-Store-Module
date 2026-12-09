@@ -17,6 +17,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+import { secondApproverToken } from './second-approver.js';
+import { typeLookup } from './type-lookups.js';
 import type { Express } from 'express';
 
 process.env.NODE_ENV = 'test';
@@ -72,7 +74,7 @@ async function approvedRequisition(itemId: number, qty: string): Promise<{ id: n
     .send({ remarks: 'Reversal test', submit: true, lines: [{ itemId, requestedQty: qty }] });
   expect(created.status).toBe(201);
   const id = created.body.data.id as number;
-  expect((await request(app).post(api(`/requisitions/${id}/approve`)).set(auth(adminToken)).send({})).status).toBe(200);
+  expect((await request(app).post(api(`/requisitions/${id}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({})).status).toBe(200);
   const detail = await request(app).get(api(`/requisitions/${id}`)).set(auth(adminToken));
   return { id, no: created.body.data.requisition_no, lineId: detail.body.data.lines[0].requisition_line_id };
 }
@@ -107,6 +109,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   query = db.query as Q;
   app = createApp();
   const login = async (id: string, pw: string) => (await request(app).post(api('/auth/login')).send({ employeeId: id, password: pw })).body.data.accessToken as string;
@@ -119,7 +123,7 @@ beforeAll(async () => {
     return r.body.data.id as number;
   };
   const deptId = await mk('DEPARTMENT', 'TREV2-D', 'Reversal 2 Dept');
-  poTypeId = await mk('PO_TYPE', 'TREV2-PT', 'Reversal 2 PO Type');
+  poTypeId = await typeLookup('PO_TYPE', 'TREV2-PT', 'Reversal 2 PO Type');
   uomId = (await request(app).get(api('/lookups/options')).set(auth(adminToken))).body.data.UOM[0].id;
   const supplier = await request(app).post(api('/suppliers')).set(auth(adminToken))
     .send({ supplierName: 'Reversal Two Supplier Pvt Ltd', city: 'Pune', state: 'Maharashtra', paymentTerms: 'NET30' });
@@ -276,7 +280,7 @@ describe('an issued requisition cannot be approved again', () => {
     const approvals = async () => Number((await query<{ n: string }>(
       `SELECT COUNT(*) AS n FROM requisition_approvals WHERE requisition_id = $1 AND action = 'APPROVE'`, [req.id],
     ))[0]!.n);
-    const approve = () => request(app).post(api(`/requisitions/${req.id}/approve`)).set(auth(adminToken)).send({});
+    const approve = async () => request(app).post(api(`/requisitions/${req.id}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({});
 
     await issue(req.id, req.lineId, '4');
     const partial = await header();

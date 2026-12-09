@@ -21,6 +21,9 @@ import { listSchema as indentListSchema, buildIndentFilter, indentLineScope } fr
 import { listSchema as poListSchema, buildPoFilter, poLineScope, PO_FROM } from '../purchase-order/routes.js';
 import { EVIDENCE_COUNTS_WITH, evidenceCountColumns } from '../purchase-order/receipt-evidence.js';
 import { listSchema as grnListSchema, buildGrnFilter, grnLineScope, GRN_FROM } from '../grn/routes.js';
+import { grnEffectiveRateSql, grnLineGstAmountSql, grnLineSubtotalSql, grnLineTotalSql } from '../../domain/grn-value.js';
+import { grnLineIndentSourcesSql } from '../../domain/grn-indent-sources.js';
+import { openPendingGstSql, openPendingTotalSql } from '../../domain/pending.js';
 import {
   listSchema as requisitionListSchema, buildFilter as buildRequisitionFilter, LIST_FROM as REQUISITION_FROM,
 } from '../requisition/routes.js';
@@ -40,6 +43,8 @@ export interface ColumnDef {
 export interface ExportContext {
   /** The signed-in user: the requisition views "mine" and "hod-pending" are theirs, as on screen. */
   userId: number;
+  /** Whether that user may decide requisitions (the "hod-pending" view; domain/requisition-approval.ts). */
+  requisitionDecider?: import('../../domain/requisition-approval.js').DeciderScope;
 }
 
 export interface DatasetDef {
@@ -72,6 +77,14 @@ const INDENT_FROM = 'FROM purchase_indent_headers h';
 const USER_FROM = 'FROM users u';
 const AUDIT_FROM = 'FROM audit_logs a';
 
+/**
+ * A source indent's number as a PO export lists it: `ZI/RM/0168`, or `ZI/RM/0168 (FY 2025-26)` when the
+ * indent (`sih`, joined to `${src}.indent_id`) belongs to another financial year than the PO
+ * (`poFy`): numbers restart every 1 April (migration 120), so the number alone may name two indents.
+ */
+const indentRefSql = (src: string, poFy: string): string =>
+  `${src}.indent_no || CASE WHEN sih.financial_year IS DISTINCT FROM ${poFy} THEN ' (FY ' || sih.financial_year || ')' ELSE '' END`;
+
 export const DATASETS: Record<string, DatasetDef> = {
   /* ── Masters ──────────────────────────────────────────────────────────────── */
   items: dataset({
@@ -80,6 +93,7 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'item.export',
     columns: [
       { key: 'item_code', header: 'Item Code', width: 20 },
+      { key: 'item_name', header: 'Item Name', width: 34 },
       { key: 'item_description', header: 'Item Description', width: 42 },
       { key: 'item_type_name', header: 'Item Type', width: 16 },
       { key: 'department_name', header: 'Department', width: 18 },
@@ -88,7 +102,12 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'sub_main_group_name', header: 'Sub Main Group', width: 22 },
       { key: 'hsn_code', header: 'HSN Code', width: 12 },
       { key: 'indent_type_name', header: 'Indent Type', width: 14 },
+      { key: 'indent_type_source', header: 'Indent Type Source', width: 14 },
       { key: 'uom_code', header: 'UOM', width: 8 },
+      { key: 'rack_id', header: 'Rack ID', width: 10 },
+      { key: 'gst_rate', header: 'GST %', width: 8 },
+      { key: 'qc_required', header: 'QC Required', width: 12 },
+      { key: 'lead_time_days', header: 'Lead Time (days)', width: 14 },
       { key: 'item_specification', header: 'Item Specification', width: 45 },
       { key: 'standard_rate', header: 'Standard Rate', type: 'money', width: 14 },
       { key: 'is_active', header: 'Active', width: 8 },
@@ -98,10 +117,17 @@ export const DATASETS: Record<string, DatasetDef> = {
       const b = buildItemFilter(q);
       b.addIn('i.id', q.ids);
       return {
-        sql: `SELECT i.item_code, i.item_description, it.name AS item_type_name,
+        sql: `SELECT i.item_code, i.item_name, i.item_description, it.name AS item_type_name,
                      d.name AS department_name, cc.name AS cost_centre_name,
                      mg.name AS main_group_name, smg.name AS sub_main_group_name,
-                     i.hsn_code, ind.name AS indent_type_name, u.code AS uom_code,
+                     i.hsn_code, ind.name AS indent_type_name,
+                     CASE WHEN i.indent_type_id IS NULL THEN ''
+                          WHEN i.indent_type_source = 'SHEET' THEN 'Item Master sheet'
+                          WHEN i.indent_type_source = 'MANUAL' THEN 'Set in the ERP'
+                          ELSE 'Not recorded' END AS indent_type_source,
+                     u.code AS uom_code, i.rack_id, i.gst_rate,
+                     CASE WHEN i.qc_required THEN 'Yes' ELSE 'No' END AS qc_required,
+                     i.lead_time_days,
                      i.item_specification, i.standard_rate, i.is_active
                 FROM items i
                 LEFT JOIN lookups it  ON it.id  = i.item_type_id
@@ -160,6 +186,7 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'indent.export',
     columns: [
       { key: 'indent_no', header: 'Indent No', width: 20 },
+      { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'indent_date', header: 'Date', type: 'date', width: 12 },
       { key: 'indent_time', header: 'Time', width: 10 },
       { key: 'indent_type_name', header: 'Indent Type', width: 14 },
@@ -181,7 +208,7 @@ export const DATASETS: Record<string, DatasetDef> = {
       const b = buildIndentFilter(q);
       b.addIn('h.id', q.ids);
       return {
-        sql: `SELECT h.indent_no, h.indent_date, h.indent_time, it.name AS indent_type_name,
+        sql: `SELECT h.indent_no, h.financial_year, h.indent_date, h.indent_time, it.name AS indent_type_name,
                      d.name AS department_name, cc.name AS cost_centre_name, h.status,
                      u.employee_name AS requested_by_name, ap.employee_name AS approved_by_name,
                      b.line_count, b.total_indent_qty, b.total_ordered_qty, b.total_pending_qty,
@@ -208,6 +235,7 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'indent.export',
     columns: [
       { key: 'indent_no', header: 'Indent No', width: 20 },
+      { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'indent_date', header: 'Date', type: 'date', width: 12 },
       { key: 'indent_status', header: 'Status', width: 18 },
       { key: 'line_no', header: 'Line', type: 'number', width: 7 },
@@ -229,11 +257,12 @@ export const DATASETS: Record<string, DatasetDef> = {
       b.addIn('h.id', q.ids);
       const scope = indentLineScope(q, b, 'v');
       return {
-        sql: `SELECT v.indent_no, v.indent_date, v.indent_status, v.line_no, v.item_code,
+        sql: `SELECT v.indent_no, ih.financial_year, v.indent_date, v.indent_status, v.line_no, v.item_code,
                      v.item_description, v.indent_qty, u.code AS uom_code, v.ordered_qty,
                      v.pending_qty, v.item_specification, COALESCE(pil.remarks, '') AS line_remarks,
                      d.name AS department_name, cc.name AS cost_centre_name, v.line_status
                 FROM v_indent_line_balance v
+                JOIN purchase_indent_headers ih ON ih.id = v.indent_id
                 LEFT JOIN purchase_indent_lines pil ON pil.id = v.indent_line_id
                 LEFT JOIN lookups u  ON u.id  = v.uom_id
                 LEFT JOIN lookups d  ON d.id  = v.department_id
@@ -251,9 +280,10 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'po.export',
     columns: [
       { key: 'po_no', header: 'PO No', width: 20 },
+      { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'po_date', header: 'Date', type: 'date', width: 12 },
       { key: 'po_time', header: 'Time', width: 10 },
-      { key: 'po_type_name', header: 'PO Type', width: 14 },
+      { key: 'po_type_name', header: 'Indent Type', width: 18 },
       { key: 'supplier_name', header: 'Supplier', width: 32 },
       { key: 'status', header: 'Status', width: 20 },
       { key: 'source_mode', header: 'Source', width: 10 },
@@ -280,12 +310,15 @@ export const DATASETS: Record<string, DatasetDef> = {
       return {
         // The receipt evidence counts are each built once and looked up, as on the list.
         sql: `WITH ${EVIDENCE_COUNTS_WITH}
-              SELECT h.po_no, h.po_date, h.po_time, pt.name AS po_type_name, s.supplier_name,
+              SELECT h.po_no, h.financial_year, h.po_date, h.po_time, COALESCE(it.name, pt.name) AS po_type_name, s.supplier_name,
                      h.status,
                      -- The words the PO screens use: the file said DIRECT / INDENT.
                      CASE h.source_mode WHEN 'DIRECT' THEN 'Direct PO' ELSE 'From Indent' END AS source_mode,
-                     (SELECT string_agg(DISTINCT src.indent_no, ', ')
-                        FROM v_po_line_sources src WHERE src.po_id = h.id) AS source_indents,
+                     -- An indent of another financial year than the PO's names it: ZI/RM/0168 (FY 2025-26).
+                     (SELECT string_agg(DISTINCT ${indentRefSql('src', 'h.financial_year')}, ', ')
+                        FROM v_po_line_sources src
+                        JOIN purchase_indent_headers sih ON sih.id = src.indent_id
+                       WHERE src.po_id = h.id) AS source_indents,
                      b.line_count, b.total_po_qty, b.total_received_qty, b.total_pending_qty,
                      b.total_amount, b.received_amount, b.pending_amount,
                      h.payment_terms, h.delivery_date, h.remarks,
@@ -294,6 +327,7 @@ export const DATASETS: Record<string, DatasetDef> = {
                 JOIN v_po_header_balance b ON b.po_id = h.id
                 JOIN suppliers s ON s.id = h.supplier_id
                 LEFT JOIN lookups pt ON pt.id = h.po_type_id
+                LEFT JOIN lookups it ON it.id = h.indent_type_id
                WHERE ${inList('h.id', 'h.id', PO_FROM, b)}
                ORDER BY h.po_date DESC, h.po_no DESC`,
         params: b.params,
@@ -309,8 +343,9 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'po.export',
     columns: [
       { key: 'po_no', header: 'PO No', width: 20 },
+      { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'po_date', header: 'Date', type: 'date', width: 12 },
-      { key: 'po_type_name', header: 'PO Type', width: 14 },
+      { key: 'po_type_name', header: 'Indent Type', width: 18 },
       { key: 'supplier_name', header: 'Supplier', width: 30 },
       { key: 'source_indents', header: 'Indent No', width: 24 },
       { key: 'line_no', header: 'Line', type: 'number', width: 7 },
@@ -324,8 +359,13 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'amount', header: 'Amount', type: 'money', width: 15 },
       { key: 'received_qty', header: 'Received Qty', type: 'number', width: 13 },
       { key: 'pending_grn_qty', header: 'Pending GRN Qty', type: 'number', width: 16 },
+      { key: 'pending_value', header: 'Pending Value', type: 'money', width: 16 },
+      { key: 'gst_pct', header: 'GST %', type: 'number', width: 9 },
+      { key: 'pending_gst_amount', header: 'Pending GST', type: 'money', width: 15 },
+      { key: 'pending_total_amount', header: 'Pending Incl. GST', type: 'money', width: 17 },
       { key: 'item_specification', header: 'Item Specification', width: 40 },
       { key: 'line_remarks', header: 'Line Remarks', width: 25 },
+      { key: 'po_status', header: 'PO Status', width: 18 },
       { key: 'line_status', header: 'Line Status', width: 20 },
     ],
     schema: poListSchema.extend({ ids: csvIdArray }),
@@ -337,17 +377,26 @@ export const DATASETS: Record<string, DatasetDef> = {
         // Pending GRN Qty is what the list's Pending Qty tile adds up: the line's balance
         // while it is still to be received on an issued, open order (migration 031), so
         // a short-closed or cancelled order's lines add nothing, as on its PO screen.
-        sql: `SELECT v.po_no, v.po_date, pt.name AS po_type_name, s.supplier_name,
-                     (SELECT string_agg(DISTINCT src.indent_no, ', ')
-                        FROM v_po_line_sources src WHERE src.po_line_id = v.po_line_id) AS source_indents,
+        sql: `SELECT v.po_no, ph.financial_year, v.po_date, COALESCE(it.name, pt.name) AS po_type_name, s.supplier_name,
+                     (SELECT string_agg(DISTINCT ${indentRefSql('src', 'ph.financial_year')}, ', ')
+                        FROM v_po_line_sources src
+                        JOIN purchase_indent_headers sih ON sih.id = src.indent_id
+                       WHERE src.po_line_id = v.po_line_id) AS source_indents,
                      v.line_no, v.item_code, v.item_description, v.po_qty, u.code AS uom_code,
                      v.rate, v.discount_pct, v.final_rate, v.amount, v.received_qty,
-                     v.open_pending_qty AS pending_grn_qty, v.item_specification,
-                     COALESCE(pol.remarks, '') AS line_remarks, v.line_status
+                     v.open_pending_qty AS pending_grn_qty,
+                     v.open_pending_amount AS pending_value,
+                     v.gst_pct,
+                     ${openPendingGstSql('v')} AS pending_gst_amount,
+                     ${openPendingTotalSql('v')} AS pending_total_amount,
+                     v.item_specification,
+                     COALESCE(pol.remarks, '') AS line_remarks, v.po_status, v.line_status
                 FROM v_po_line_balance v
+                JOIN purchase_order_headers ph ON ph.id = v.po_id
                 LEFT JOIN purchase_order_lines pol ON pol.id = v.po_line_id
                 JOIN suppliers s ON s.id = v.supplier_id
                 LEFT JOIN lookups pt ON pt.id = v.po_type_id
+                LEFT JOIN lookups it ON it.id = v.indent_type_id
                 LEFT JOIN lookups u  ON u.id  = v.uom_id
                WHERE ${inList('v.po_id', 'h.id', PO_FROM, b)}${scope ? ` AND ${scope}` : ''}
                ORDER BY v.po_date DESC, v.po_no DESC, v.line_no`,
@@ -362,12 +411,15 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'grn.export',
     columns: [
       { key: 'grn_no', header: 'GRN No', width: 20 },
+      { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'grn_date', header: 'Date', type: 'date', width: 12 },
       { key: 'grn_time', header: 'Time', width: 10 },
       { key: 'po_no', header: 'PO No', width: 20 },
-      { key: 'po_type_name', header: 'PO Type', width: 14 },
+      { key: 'po_type_name', header: 'Indent Type', width: 18 },
       { key: 'supplier_name', header: 'Supplier', width: 30 },
       { key: 'status', header: 'Status', width: 12 },
+      { key: 'invoice_no', header: 'Bill No.', width: 18 },
+      { key: 'invoice_date', header: 'Bill Date', type: 'date', width: 12 },
       { key: 'challan_no', header: 'Challan No', width: 16 },
       { key: 'received_by_name', header: 'Received By', width: 22 },
       { key: 'line_count', header: 'Lines', type: 'number', width: 8 },
@@ -381,8 +433,8 @@ export const DATASETS: Record<string, DatasetDef> = {
       const b = buildGrnFilter(q);
       b.addIn('g.id', q.ids);
       return {
-        sql: `SELECT g.grn_no, g.grn_date, g.grn_time, p.po_no, pt.name AS po_type_name,
-                     s.supplier_name, g.status, g.challan_no, u.employee_name AS received_by_name,
+        sql: `SELECT g.grn_no, g.financial_year, g.grn_date, g.grn_time, p.po_no, COALESCE(git.name, pit.name, pt.name) AS po_type_name,
+                     s.supplier_name, g.status, g.invoice_no, g.invoice_date, g.challan_no, u.employee_name AS received_by_name,
                      COALESCE(agg.line_count, 0) AS line_count,
                      COALESCE(agg.total_qty, 0) AS total_qty,
                      COALESCE(agg.total_amount, 0) AS total_amount, g.remarks
@@ -390,10 +442,16 @@ export const DATASETS: Record<string, DatasetDef> = {
                 LEFT JOIN purchase_order_headers p ON p.id = g.po_id
                 JOIN suppliers s ON s.id = g.supplier_id
                 LEFT JOIN lookups pt ON pt.id = p.po_type_id
+                LEFT JOIN lookups pit ON pit.id = p.indent_type_id
+                LEFT JOIN lookups git ON git.id = g.indent_type_id
                 LEFT JOIN users u ON u.id = g.received_by_user_id
-                LEFT JOIN (SELECT grn_id, COUNT(*)::int AS line_count,
-                                  SUM(grn_qty) AS total_qty, SUM(amount) AS total_amount
-                             FROM grn_lines GROUP BY grn_id) agg ON agg.grn_id = g.id
+                LEFT JOIN (SELECT gl.grn_id, COUNT(*)::int AS line_count,
+                                  SUM(gl.grn_qty) AS total_qty, SUM(${grnLineTotalSql('gl', 'pol')}) AS total_amount
+                             FROM grn_lines gl
+                             LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+                            -- a line removed from its GRN (migration 147) is not counted as a line
+                            WHERE gl.voided_at IS NULL
+                            GROUP BY gl.grn_id) agg ON agg.grn_id = g.id
                WHERE ${inList('g.id', 'g.id', GRN_FROM, b)}
                ORDER BY g.grn_date DESC, g.grn_no DESC`,
         params: b.params,
@@ -401,27 +459,49 @@ export const DATASETS: Record<string, DatasetDef> = {
     },
   }),
 
-  // The lines the GRN list's tiles add up: every line of the receipts it shows, or under
-  // an item-level filter only that filter's lines (grnLineScope).
+  // The GRN list's download (owner, 2026-12-04): ONE ROW PER GRN ITEM, the receipt's header
+  // details repeated on each row, the PO line it was received against and the indent(s) that
+  // PO line came from. Every line of the receipts the list shows, or under an item-level filter
+  // only that filter's lines (grnLineScope) - exactly the lines the list's tiles add up.
   'grn-lines': dataset({
     key: 'grn-lines',
-    title: 'GRN Lines',
+    title: 'GRN Item-wise Register',
     permission: 'grn.export',
     columns: [
       { key: 'grn_no', header: 'GRN No', width: 20 },
+      { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'grn_date', header: 'Date', type: 'date', width: 12 },
-      { key: 'po_no', header: 'PO No', width: 20 },
-      { key: 'po_type_name', header: 'PO Type', width: 14 },
+      { key: 'invoice_no', header: 'Invoice / Bill No', width: 18 },
+      { key: 'invoice_date', header: 'Invoice / Bill Date', type: 'date', width: 13 },
+      { key: 'challan_no', header: 'Challan No', width: 16 },
+      { key: 'supplier_code', header: 'Supplier Code', width: 14 },
       { key: 'supplier_name', header: 'Supplier', width: 28 },
+      { key: 'po_no', header: 'PO No', width: 20 },
+      { key: 'po_financial_year', header: 'PO Financial Year', width: 12 },
+      { key: 'po_date', header: 'PO Date', type: 'date', width: 12 },
+      { key: 'indent_nos', header: 'Indent No', width: 24 },
+      { key: 'indent_dates', header: 'Indent Date', width: 14 },
+      { key: 'po_type_name', header: 'Indent Type', width: 18 },
+      { key: 'line_no', header: 'GRN Line', type: 'number', width: 8 },
       { key: 'item_code', header: 'Item Code', width: 20 },
+      { key: 'item_name', header: 'Item Name', width: 30 },
       { key: 'item_description', header: 'Item Description', width: 40 },
-      { key: 'grn_qty', header: 'GRN Qty', type: 'number', width: 12 },
-      { key: 'uom_code', header: 'UOM', width: 8 },
-      { key: 'rate', header: 'Rate', type: 'money', width: 13 },
-      { key: 'amount', header: 'Value', type: 'money', width: 15 },
+      { key: 'uom_code', header: 'Unit', width: 8 },
+      { key: 'indent_qty', header: 'Indent Qty (Required)', type: 'number', width: 14 },
       { key: 'po_qty', header: 'PO Qty', type: 'number', width: 12 },
+      { key: 'grn_qty', header: 'GRN Qty', type: 'number', width: 12 },
+      { key: 'accepted_qty', header: 'Accepted Qty', type: 'number', width: 12 },
+      { key: 'rejected_qty', header: 'Rejected Qty', type: 'number', width: 12 },
       { key: 'pending_grn_qty', header: 'Pending GRN Qty', type: 'number', width: 16 },
+      { key: 'rate', header: 'Rate', type: 'money', width: 13 },
+      { key: 'taxable_value', header: 'Taxable Value', type: 'money', width: 14 },
+      { key: 'gst_pct', header: 'GST %', type: 'number', width: 8 },
+      { key: 'gst_amount', header: 'GST Amount', type: 'money', width: 13 },
+      { key: 'amount', header: 'Value', type: 'money', width: 15 },
+      { key: 'grn_total_value', header: 'Total GRN Value', type: 'money', width: 16 },
+      { key: 'received_by_name', header: 'Received By', width: 22 },
       { key: 'status', header: 'GRN Status', width: 12 },
+      { key: 'qc_status', header: 'QC Status', width: 12 },
     ],
     schema: grnListSchema.extend({ ids: csvIdArray }),
     build: (q) => {
@@ -430,19 +510,44 @@ export const DATASETS: Record<string, DatasetDef> = {
       const scope = grnLineScope(q, b, 'gl');
       return {
         // po_no is joined through the LINE's own po_line_id, not the header's
-        // po_id — correct for a multi-PO GRN, and NULL for a Direct GRN line.
-        sql: `SELECT g.grn_no, g.grn_date, p.po_no, pt.name AS po_type_name, s.supplier_name,
-                     gl.item_code, gl.item_description, gl.grn_qty, u.code AS uom_code,
-                     gl.rate, gl.amount, bal.po_qty, bal.pending_grn_qty, g.status
+        // po_id - correct for a multi-PO GRN, and NULL for a Direct GRN line.
+        // The indents are the PO line's own sources (po_indent_sources), aggregated per line so a
+        // line fed by several indents stays one row; an indent of another FY than the PO carries
+        // its FY (numbers restart every 1 April). Total GRN Value is the WHOLE receipt's value,
+        // also under an item-level filter.
+        sql: `SELECT g.grn_no, g.financial_year, g.grn_date, g.invoice_no, g.invoice_date, g.challan_no,
+                     s.supplier_code, s.supplier_name,
+                     p.po_no, p.financial_year AS po_financial_year, p.po_date,
+                     src.indent_nos, src.indent_dates,
+                     COALESCE(src.indent_types, pit.name, git.name, pt.name) AS po_type_name,
+                     gl.line_no, gl.item_code, COALESCE(NULLIF(btrim(it.item_name), ''), gl.item_description) AS item_name, gl.item_description, u.code AS uom_code,
+                     src.indent_qty, bal.po_qty, gl.grn_qty, gl.accepted_qty, gl.rejected_qty, bal.open_pending_qty AS pending_grn_qty,
+                     ${grnEffectiveRateSql('gl', 'pol')} AS rate,
+                     ${grnLineSubtotalSql('gl', 'pol')} AS taxable_value,
+                     COALESCE(pol.gst_pct, 0) AS gst_pct,
+                     ${grnLineGstAmountSql('gl', 'pol')} AS gst_amount,
+                     ${grnLineTotalSql('gl', 'pol')} AS amount,
+                     tot.grn_total_value, rb.employee_name AS received_by_name, g.status, g.qc_status
                 FROM grn_lines gl
                 JOIN grn_headers g ON g.id = gl.grn_id
                 JOIN suppliers s ON s.id = g.supplier_id
+                LEFT JOIN items it ON it.id = gl.item_id
                 LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
                 LEFT JOIN purchase_order_headers p ON p.id = pol.po_id
                 LEFT JOIN lookups pt ON pt.id = p.po_type_id
+                LEFT JOIN lookups pit ON pit.id = p.indent_type_id
+                LEFT JOIN lookups git ON git.id = g.indent_type_id
                 LEFT JOIN lookups u  ON u.id  = gl.uom_id
+                LEFT JOIN users rb ON rb.id = g.received_by_user_id
                 LEFT JOIN v_po_line_balance bal ON bal.po_line_id = gl.po_line_id
+                LEFT JOIN LATERAL ${grnLineIndentSourcesSql('gl', 'p.financial_year')} src ON TRUE
+                LEFT JOIN (SELECT gl2.grn_id, SUM(${grnLineTotalSql('gl2', 'pol2')}) AS grn_total_value
+                             FROM grn_lines gl2
+                             LEFT JOIN purchase_order_lines pol2 ON pol2.id = gl2.po_line_id
+                            GROUP BY gl2.grn_id) tot ON tot.grn_id = g.id
                WHERE ${inList('gl.grn_id', 'g.id', GRN_FROM, b)}${scope ? ` AND ${scope}` : ''}
+                 -- a line removed from its GRN (migration 147) is not a receipt
+                 AND gl.voided_at IS NULL
                ORDER BY g.grn_date DESC, g.grn_no DESC, gl.line_no`,
         params: b.params,
       };
@@ -473,7 +578,7 @@ export const DATASETS: Record<string, DatasetDef> = {
     ],
     schema: requisitionListSchema.extend({ ids: csvIdArray }),
     build: (q, ctx) => {
-      const b = buildRequisitionFilter(q, ctx.userId);
+      const b = buildRequisitionFilter(q, ctx.userId, ctx.requisitionDecider ?? 'NONE');
       b.addIn('h.id', q.ids);
       return {
         sql: `SELECT h.requisition_no, h.requisition_date, h.employee_name, h.employee_code,
@@ -523,7 +628,7 @@ export const DATASETS: Record<string, DatasetDef> = {
     ],
     schema: requisitionListSchema.extend({ ids: csvIdArray }),
     build: (q, ctx) => {
-      const b = buildRequisitionFilter(q, ctx.userId);
+      const b = buildRequisitionFilter(q, ctx.userId, ctx.requisitionDecider ?? 'NONE');
       b.addIn('h.id', q.ids);
       return {
         sql: `SELECT l.item_code, l.item_description, u.code AS uom_code, l.main_group_name,
@@ -553,27 +658,34 @@ export const DATASETS: Record<string, DatasetDef> = {
     title: 'User Master',
     permission: 'user.export',
     columns: [
+      { key: 'user_id', header: 'User ID', width: 10 },
       { key: 'employee_id', header: 'Employee ID', width: 14 },
-      { key: 'employee_name', header: 'Employee Name', width: 28 },
-      { key: 'designation', header: 'Designation', width: 26 },
+      { key: 'employee_name', header: 'Employee Name / Username', width: 28 },
       { key: 'department_name', header: 'Department', width: 20 },
+      { key: 'designation', header: 'Designation', width: 26 },
+      { key: 'roles', header: 'Role / Access Level', width: 30 },
+      { key: 'account_status', header: 'Account Status', width: 14 },
+      { key: 'password_status', header: 'Password Status', width: 22 },
+      { key: 'last_login_at', header: 'Last Sign-in', type: 'datetime', width: 20 },
+      { key: 'last_password_updated', header: 'Password Updated At', type: 'datetime', width: 20 },
       { key: 'email', header: 'Email', width: 28 },
       { key: 'mobile_no', header: 'Mobile No.', width: 16 },
-      { key: 'roles', header: 'Roles', width: 30 },
-      { key: 'is_active', header: 'Active', width: 8 },
-      { key: 'last_login_at', header: 'Last Sign-in', type: 'datetime', width: 20 },
     ],
     schema: userListSchema.extend({ ids: csvIdArray }),
     build: (q) => {
       const b = buildUserFilter(q);
       b.addIn('u.id', q.ids);
       return {
-        sql: `SELECT u.employee_id, u.employee_name, u.designation, d.name AS department_name,
-                     u.email, u.mobile_no,
+        sql: `SELECT u.id AS user_id, u.employee_id, u.employee_name, d.name AS department_name,
+                     u.designation,
                      (SELECT string_agg(r.name, ', ' ORDER BY r.name)
                         FROM user_roles ur JOIN roles r ON r.id = ur.role_id
                        WHERE ur.user_id = u.id) AS roles,
-                     u.is_active, u.last_login_at
+                     CASE WHEN u.is_active THEN 'ACTIVE' ELSE 'INACTIVE' END AS account_status,
+                     CASE WHEN u.must_change_password THEN 'MUST_CHANGE' ELSE 'ACTIVE / CHANGED' END AS password_status,
+                     u.last_login_at,
+                     COALESCE(u.password_changed_at, u.updated_at) AS last_password_updated,
+                     u.email, u.mobile_no
                 FROM users u
                 LEFT JOIN lookups d ON d.id = u.department_id
                WHERE ${inList('u.id', 'u.id', USER_FROM, b)}
@@ -591,6 +703,8 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'created_at', header: 'Timestamp', type: 'datetime', width: 22 },
       { key: 'actor_employee_id', header: 'Employee ID', width: 14 },
       { key: 'actor_name', header: 'User', width: 24 },
+      { key: 'actor_roles', header: 'Role (at the time)', width: 22 },
+      { key: 'actor_department', header: 'Department (at the time)', width: 20 },
       { key: 'action', header: 'Action', width: 18 },
       { key: 'entity', header: 'Entity', width: 20 },
       { key: 'entity_label', header: 'Record', width: 28 },
@@ -598,6 +712,8 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'result', header: 'Result', width: 12 },
       { key: 'message', header: 'Message', width: 44 },
       { key: 'ip_address', header: 'IP Address', width: 16 },
+      { key: 'old_value', header: 'Old Value', width: 60 },
+      { key: 'new_value', header: 'New Value', width: 60 },
     ],
     // Action, entity, record, user, source and result included (entity=grn: 44 on screen,
     // 1,430 in the file); no silent 50,000-row cut either — the route refuses instead.
@@ -606,8 +722,11 @@ export const DATASETS: Record<string, DatasetDef> = {
       const b = buildAuditFilter(q);
       b.addIn('a.id', q.ids);
       return {
-        sql: `SELECT a.created_at, a.actor_employee_id, a.actor_name, a.action, a.entity,
-                     a.entity_label, a.source, a.result, a.message, a.ip_address
+        // Old / New Value: the row's before / after snapshot as JSON text, cut at 30,000 characters
+        // (an Excel cell holds 32,767); the full snapshot stays in the Audit Log's detail view.
+        sql: `SELECT a.created_at, a.actor_employee_id, a.actor_name, a.actor_roles, a.actor_department, a.action, a.entity,
+                     a.entity_label, a.source, a.result, a.message, a.ip_address,
+                     left(a.before_data::text, 30000) AS old_value, left(a.after_data::text, 30000) AS new_value
                 FROM audit_logs a
                WHERE ${inList('a.id', 'a.id', AUDIT_FROM, b)}
                ORDER BY a.created_at DESC, a.id DESC`,

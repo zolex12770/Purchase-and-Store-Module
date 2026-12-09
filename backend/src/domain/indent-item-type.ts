@@ -1,12 +1,15 @@
 /**
- * Indent Type -> item rule (owner brief batch2, 2026-11-24).
+ * Indent Type -> item rule (owner brief batch2, 2026-11-24; owner directive 2026-12-01 evening:
+ * the types are those of Item Master column L, domain/item-master-indent-types.ts).
  *
- * An item belongs to the Indent Type its Item Master record names (items.indent_type_id).
+ * An item belongs to the Indent Type its Item Master record names (items.indent_type_id, read
+ * from column L by the sync).
  *   - An item classified under a DIFFERENT type is refused on an indent line, always
  *     (422 ITEM_TYPE_MISMATCH).
- *   - An unclassified item (indent_type_id NULL) is an exception, never a guess. Under the
- *     default rule MAPPED_ONLY_WARN it is accepted with a warning ("No indent type - needs
- *     classification"); under STRICT it is refused (422 ITEM_TYPE_UNMAPPED).
+ *   - An unclassified item (indent_type_id NULL: a blank or #N/A column-L cell) is an exception,
+ *     never a guess. Under the default rule MAPPED_ONLY_WARN it is accepted with a warning
+ *     ("No indent type - needs classification"), returned with the saved indent; under STRICT it
+ *     is refused (422 ITEM_TYPE_UNMAPPED).
  * Lines already on an indent keep their item while the indent keeps its type (grandfathered:
  * the 2,148 sheet indents carry legacy types no item can be classified under). Changing the
  * type checks every line again.
@@ -43,64 +46,21 @@ export interface TypedItem {
   item_description?: string;
 }
 
+/**
+ * Whether an item may go on an indent of `indentType`. Only the Item Master record decides:
+ * an item classified under the type MATCHes, one classified under another type is
+ * OTHER_TYPE, and an unclassified item is UNMAPPED — never a guess. (e74ad3c inferred a type
+ * for unclassified items from their inventory category and description keywords — the rule
+ * migration 052 also wrote into the items, filing "Bearing 32214 Taper Roller" under PACKING
+ * for the "tape" in "Taper" and "Coil Spring" under CHEMICAL for its "oil"; p3-items removed it.)
+ * The extra fields of TypedItem are accepted for the callers' sake and not read.
+ */
 export function isItemCompatibleWithIndentType(
   item: TypedItem,
   indentType: { id: number; name: string; code?: string } | null,
 ): TypeMatch {
   if (!indentType) return 'MATCH';
-  if (item.indent_type_id != null) {
-    return Number(item.indent_type_id) === Number(indentType.id) ? 'MATCH' : 'OTHER_TYPE';
-  }
-
-  // Category / Group inference when indent_type_id is null on the item
-  const code = (indentType.code || '').toUpperCase();
-  const name = (indentType.name || '').toUpperCase();
-  const cat = (item.inventory_category || '').toUpperCase();
-  const desc = (item.item_description || '').toLowerCase();
-  const mg = (item.main_group_name || '').toLowerCase();
-
-  const isPackingItem = ['label', 'box', 'bag', 'wooden pallet', 'cap', 'ld plain bag', 'corrugated box', 'tape', 'stretch film', 'volte box', 'jar'].some((p) => mg.includes(p)) ||
-    desc.includes('packing') || desc.includes('corrugated') || desc.includes('box') || desc.includes('bag') || desc.includes('pallet') || desc.includes('label') || desc.includes('tape');
-
-  const isChemicalItem = mg.includes('chemical') || mg.includes('oil') || desc.includes('chemical') || desc.includes('acid') || desc.includes('thinner') || desc.includes('oil') || desc.includes('lubricant') || desc.includes('grease');
-
-  if (code.includes('RAW_MATERIAL') || code.includes('NON_CONSUMABLE') || name.includes('RAW MATERIAL') || name.includes('NON CONSUMABLE')) {
-    if (cat === 'RM') return 'MATCH';
-    if (cat === 'TRADING' || cat === 'WIP' || cat === 'FG') return 'OTHER_TYPE';
-    return 'OTHER_TYPE';
-  }
-
-  if (code.includes('TRADING') || name.includes('TRADING')) {
-    if (cat === 'TRADING') return 'MATCH';
-    if (cat === 'RM' || cat === 'WIP') return 'OTHER_TYPE';
-    return 'OTHER_TYPE';
-  }
-
-  if (code.includes('PACKING') || name.includes('PACKING')) {
-    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
-    if (cat === 'GENERAL' && isPackingItem) return 'MATCH';
-    return 'OTHER_TYPE';
-  }
-
-  if (code.includes('CHEMICAL') || name.includes('CHEMICAL')) {
-    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
-    if (cat === 'GENERAL' && isChemicalItem) return 'MATCH';
-    return 'OTHER_TYPE';
-  }
-
-  if (code.includes('SEMI_FINISHED') || code.includes('WIP') || name.includes('SEMI FINISHED')) {
-    if (cat === 'WIP') return 'MATCH';
-    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
-    return 'OTHER_TYPE';
-  }
-
-  if (code.includes('CONSUMABLE') || code.includes('NEW_REQUIREMENT') || code.includes('SPARES') || code.includes('OTHER') || name.includes('CONSUMABLE') || name.includes('NEW REQUIREMENT') || name.includes('STORES') || name.includes('OTHER')) {
-    if (cat === 'RM' || cat === 'TRADING') return 'OTHER_TYPE';
-    if (cat === 'GENERAL') return 'MATCH';
-    return 'OTHER_TYPE';
-  }
-
-  return 'UNMAPPED';
+  return typeMatchOf(item.indent_type_id, indentType.id);
 }
 
 export interface LineTypeIssue {
@@ -141,16 +101,16 @@ export function checkIndentItemTypes(
       out.errors.push({
         index, itemId: item.id, itemCode: item.item_code, reason: 'ITEM_TYPE_MISMATCH',
         itemTypeName: item.indent_type_name,
-        message: `${item.item_code} is a ${item.indent_type_name ?? 'different category'} item, not ${indentType.name}. ` +
-          'Choose an item of this indent\'s type, or change the indent type.',
+        message: `${item.item_code} is a ${item.indent_type_name ?? 'different category'} item in Item Master column L, ` +
+          `not ${indentType.name}. Choose an item of this indent's type, or change the indent type.`,
       });
     } else if (match === 'UNMAPPED') {
       const issue: LineTypeIssue = {
         index, itemId: item.id, itemCode: item.item_code, reason: 'ITEM_TYPE_UNMAPPED', itemTypeName: null,
         message: rule === 'STRICT'
-          ? `${item.item_code} has no Indent Type in the Item Master, and only items classified as ${indentType.name} may be indented. ` +
+          ? `${item.item_code} has no Indent Type in Item Master column L, and only items classified as ${indentType.name} may be indented. ` +
             'Ask the Item Master owner to classify it first.'
-          : `${item.item_code} has no Indent Type in the Item Master (needs classification). It was accepted under ${indentType.name}.`,
+          : `${item.item_code} has no Indent Type in Item Master column L (needs classification). It was accepted under ${indentType.name}.`,
       };
       (rule === 'STRICT' ? out.errors : out.warnings).push(issue);
     }

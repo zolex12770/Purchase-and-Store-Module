@@ -25,6 +25,11 @@ export interface ItemLineFilter {
   subMainGroupId?: number[];
   itemTypeId?: number[];
   hodId?: number[];
+  /**
+   * p17: the line's own unit of measure (the UOM master's id). Quantities are never added
+   * across units, so under this filter every quantity tile adds up lines of these units only.
+   */
+  uomId?: number[];
 }
 
 /**
@@ -36,6 +41,7 @@ export interface ItemLineFilter {
 export function itemLineScope(f: ItemLineFilter, b: SqlBuilder, line: string): string {
   const conds: string[] = [];
   if (f.itemId?.length) conds.push(`${line}.item_id = ANY(${b.push(f.itemId)})`);
+  if (f.uomId?.length) conds.push(`${line}.uom_id = ANY(${b.push(f.uomId)})`);
   const master: string[] = [];
   for (const [column, ids] of [
     ['department_id', f.departmentId], ['cost_centre_id', f.costCentreId], ['main_group_id', f.mainGroupId],

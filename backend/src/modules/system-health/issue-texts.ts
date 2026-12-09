@@ -35,6 +35,10 @@ const TEXTS: Record<string, IssueText | ((sheet: string) => IssueText)> = {
     meaning: "The store sheet and the ERP have each used these GRN numbers for a different receipt: the ERP's GRN of the same number lists other items. Updates from the sheet never create goods receipts, so the sheet's receipt is not in the ERP under that number.",
     action: "Check each receipt with the store. The ERP's GRN keeps its number, so the sheet's receipt needs its own: if it is genuine, post it through the GRN screen and write the number the ERP gives it into the sheet rows; if the rows were entered by mistake, correct or remove them. The next update reads the rows again.",
   },
+  GRN_LINE_REMOVED_IN_ERP: {
+    meaning: 'These sheet rows record a GRN line that was removed from the GRN in the ERP by an amendment (with a reason, recorded in the audit log). The ERP no longer counts it as received.',
+    action: 'Do not enter the receipt again under another number. The ERP clears the cells it wrote for a removed line on its next write to the sheet; if a row remains, check it with the store and remove or correct it. The next update reads the rows again.',
+  },
   VALUE_MISMATCH: {
     meaning: 'A quantity or rate in the sheet differs from the same line in the ERP. The ERP kept its own value; the sheet value was not applied.',
     action: 'Compare the line with the original document. If the ERP is wrong (for example a rate of 0), correct it in the ERP; if the sheet is wrong, correct the sheet row.',

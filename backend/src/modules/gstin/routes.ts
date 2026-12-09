@@ -23,6 +23,7 @@ import {
   idParam, EXPORT_ROW_CAP, refuseTruncatedExport,
 } from '../../core/http.js';
 import { NotFoundError, ValidationError, AuthorizationError, ConflictError } from '../../core/errors.js';
+import { sendXlsxBuffer } from '../../core/xlsx.js';
 import { requireAnyPermission, requirePermission } from '../../auth/middleware.js';
 import { auditIn, audit, actorFrom } from '../../core/audit.js';
 import {
@@ -724,7 +725,7 @@ router.post(
 );
 
 /** WHERE for the register's filters (shared by the list and the export, so they always agree). */
-function filterWhere(f: { search: string; status: string; state: string; source?: string }): SqlBuilder {
+function filterWhere(f: { search?: string; status?: string; state?: string; source?: string; dateFrom?: string; dateTo?: string }): SqlBuilder {
   const b = new SqlBuilder();
   if (f.search) {
     const p = b.push(`%${f.search}%`);
@@ -744,26 +745,45 @@ function filterWhere(f: { search: string; status: string; state: string; source?
     // By the GSTIN's own state code (always present) or by a state the user saved.
     const codes = /^[0-9]{2}$/.test(f.state)
       ? [f.state]
-      : Object.entries(GST_STATE_CODES).filter(([, name]) => name.toLowerCase().includes(f.state.toLowerCase())).map(([c]) => c);
+      : Object.entries(GST_STATE_CODES).filter(([, name]) => name.toLowerCase().includes(f.state!.toLowerCase())).map(([c]) => c);
     const p = b.push(`%${f.state}%`);
     const byCode = codes.length ? `left(r.gstin, 2) IN (${codes.map((c) => b.push(c)).join(', ')}) OR ` : '';
     b.addRaw(`(${byCode}r.principal_address->>'state' ILIKE ${p} OR r.state_jurisdiction->>'state' ILIKE ${p})`);
   }
+  if (f.dateFrom) b.add("r.lookup_timestamp >= (?::date::timestamp AT TIME ZONE 'Asia/Kolkata')", f.dateFrom);
+  if (f.dateTo) b.add("r.lookup_timestamp < ((?::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')", f.dateTo);
   return b;
 }
+
+const gstinRecordsQuerySchema = listQuerySchema.extend({
+  status: z.string().trim().max(40).optional(),
+  state: z.string().trim().max(80).optional(),
+  source: z.string().trim().max(40).optional(),
+  dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  sortBy: z.enum(['lookupTimestamp', 'gstin', 'legalName', 'status']).optional(),
+  sortDir: z.enum(['asc', 'desc']).default('desc'),
+});
 
 router.get(
   '/records',
   requireAnyPermission(...VIEW_RIGHTS),
-  validateQuery(listQuerySchema),
+  validateQuery(gstinRecordsQuerySchema),
   asyncHandler(async (_req, res) => {
-    const q = parsedQuery<z.infer<typeof listQuerySchema>>(res);
+    const q = parsedQuery<z.infer<typeof gstinRecordsQuerySchema>>(res);
     const b = filterWhere(q);
     const total = Number((await queryOne<{ total: string }>(`SELECT COUNT(*)::text AS total ${RECORD_FROM} ${b.where()}`, b.params))?.total ?? 0);
     const limit = b.push(q.pageSize);
     const offset = b.push((q.page - 1) * q.pageSize);
+    const GSTIN_SORT: Record<NonNullable<typeof q.sortBy>, string> = {
+      lookupTimestamp: 'r.lookup_timestamp',
+      gstin: 'r.gstin',
+      legalName: 'r.legal_name',
+      status: 'r.status',
+    };
+    const gstinOrder = `${GSTIN_SORT[q.sortBy ?? 'lookupTimestamp']} ${q.sortDir === 'asc' ? 'ASC' : 'DESC'}`;
     const rows = await query<Json>(
-      `SELECT ${RECORD_COLUMNS} ${RECORD_FROM} ${b.where()} ORDER BY r.lookup_timestamp DESC, r.id DESC LIMIT ${limit} OFFSET ${offset}`,
+      `SELECT ${RECORD_COLUMNS} ${RECORD_FROM} ${b.where()} ORDER BY ${gstinOrder}, r.id DESC LIMIT ${limit} OFFSET ${offset}`,
       b.params,
     );
     sendPage(res, rows.map(formatRecordRow), total, q.page, q.pageSize);
@@ -987,10 +1007,7 @@ router.get(
       { k: 'Source records', v: 'For a record saved from an automatic lookup, the source\'s original record is also kept in the register for audit; its fields are the columns of "Taxpayer Register".' },
     ]);
 
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="zolex-gstin-register-${stamp}.xlsx"`);
-    await wb.xlsx.write(res);
-    res.end();
+    await sendXlsxBuffer(res, wb, `zolex-gstin-register-${stamp}.xlsx`);
   }),
 );
 

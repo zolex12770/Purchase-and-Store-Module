@@ -47,6 +47,9 @@ beforeAll(async () => {
   closeDb = closeDatabase;
   await runMigrations({ silent: true });
   await seedSystem();
+  // This suite keeps the database an earlier suite left: the URS rule for new items (migration 148) is
+  // switched on by the URS suites, and is off unless a suite switches it on itself.
+  await (await import('../db/index.js')).query("DELETE FROM app_settings WHERE key = 'urs.required_for_new_items'");
   query = db.query as Q;
   app = await createApp();
 

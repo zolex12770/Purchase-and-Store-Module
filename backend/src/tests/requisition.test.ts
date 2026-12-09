@@ -96,6 +96,8 @@ beforeAll(async () => {
   await db.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
 
   app = createApp();
 
@@ -273,19 +275,23 @@ describe('Requisition workflow', () => {
     expect(res.body.data.requisition_no).not.toBe(reqNo);
   });
 
-  it('refuses an unauthorised (wrong-department) HOD from approving', async () => {
-    const res = await request(app).post(`/api/v1/requisitions/${reqId}/approve`).set(auth(selfHodToken)).send({});
-    expect(res.status).toBe(403);
+  it('refuses an HOD of another department from viewing or deciding a different department requisition (P3)', async () => {
+    // T-REQ-SELF is the designated HOD of another department (deptSelfId), not deptAId.
+    const detail = await request(app).get(`/api/v1/requisitions/${reqId}`).set(auth(selfHodToken));
+    expect(detail.status).toBe(200);
+    expect(detail.body.data.viewerMayDecide).toBe(false);
+    const approve = await request(app).post(`/api/v1/requisitions/${reqId}/approve`).set(auth(selfHodToken)).send({});
+    expect(approve.status).toBe(403);
   });
 
-  it('refuses a normal user without requisition.approve from approving', async () => {
-    // The requester itself holds requisition.approve (EMPLOYEE role), but is not
-    // the mapped HOD for deptA — still blocked as "wrong HOD".
+  it('refuses a user who is not an HOD (EMPLOYEE role only), even on their own requisition', async () => {
+    // T-REQ-OUT holds requisition.approve through the EMPLOYEE role, but is no HOD (no HOD role, no
+    // department mapping, no explicit grant): not an approver, so not of their own requisition either.
     const res = await request(app).post(`/api/v1/requisitions/${reqId}/approve`).set(auth(outsiderToken)).send({});
     expect(res.status).toBe(403);
   });
 
-  it('blocks self-approval unless the actor is a Super Admin, even when they are the mapped HOD', async () => {
+  it('the mapped HOD may approve their own requisition (owner, second instruction of 2026-12-01)', async () => {
     const created = await request(app).post('/api/v1/requisitions').set(auth(selfHodToken)).send({
       machineId, costCentreId, remarks: '',
       lines: [{ itemId, requestedQty: '2', remarks: '' }],
@@ -296,15 +302,12 @@ describe('Requisition workflow', () => {
 
     const selfApprove = await request(app).post(`/api/v1/requisitions/${created.body.data.id}/approve`)
       .set(auth(selfHodToken)).send({});
-    expect(selfApprove.status).toBe(422);
+    expect(selfApprove.status, JSON.stringify(selfApprove.body)).toBe(200);
 
     const detail = await request(app).get(`/api/v1/requisitions/${created.body.data.id}`).set(auth(adminToken));
-    expect(detail.body.data.status).toBe('PENDING_APPROVAL');
-
-    // A Super Admin MAY approve it (explicit permission override, not a role hack).
-    const adminApprove = await request(app).post(`/api/v1/requisitions/${created.body.data.id}/approve`)
-      .set(auth(adminToken)).send({});
-    expect(adminApprove.status).toBe(200);
+    expect(detail.body.data.status).toBe('APPROVED');
+    expect((detail.body.data.approvals as Array<Record<string, unknown>>).find((x) => x.action === 'APPROVE'))
+      .toMatchObject({ actor_basis: 'DEPARTMENT_HOD' });
   });
 
   it('requires a reason to reject or return', async () => {
@@ -500,7 +503,7 @@ describe('Requisition workflow', () => {
   it('generates a printable issue slip and requisition document', async () => {
     const reqPrint = await request(app).get(`/api/v1/requisitions/${issueReqId}/print-view`).set(auth(adminToken));
     expect(reqPrint.status).toBe(200);
-    expect(reqPrint.text).toContain('MATERIAL REQUISITION');
+    expect(reqPrint.text).toContain('Requisition Slip Report');
 
     const issues = await request(app).get(`/api/v1/requisitions/${issueReqId}`).set(auth(adminToken));
     const firstIssueId = issues.body.data.issues[0].id;
@@ -891,5 +894,23 @@ describe('GRN edit-lock — Requisition remains the real gate, not mere POSTED s
     });
     expect(res.status).toBe(422);
     expect(res.body.error.message).toMatch(/cancelled.*can no longer be edited/i);
+  });
+});
+
+describe('Requisition numbers never repeat (numbering safety, owner directive 3-Dec-2026)', () => {
+  it('after today\'s counter is deleted (as migration 071 did), two parallel creates get distinct numbers that no requisition holds', async () => {
+    const { query } = await import('../db/index.js');
+    const held = (await query<{ requisition_no: string }>('SELECT requisition_no FROM requisition_headers')).map((r) => r.requisition_no);
+    expect(held.length).toBeGreaterThan(0);
+    await query(`DELETE FROM document_sequences WHERE doc_type = 'REQUISITION'`);
+    const [a, b] = await Promise.all([createRequisition(outsiderToken, '1'), createRequisition(outsiderToken, '1')]);
+    expect(a.status).toBe(201);
+    expect(b.status).toBe(201);
+    const nos = [a.body.data.requisition_no as string, b.body.data.requisition_no as string];
+    expect(new Set(nos).size).toBe(2);
+    for (const no of nos) {
+      expect(no).toMatch(/^REQ-\d{8}-\d{4}$/);
+      expect(held).not.toContain(no);
+    }
   });
 });

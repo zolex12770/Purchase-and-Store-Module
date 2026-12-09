@@ -16,6 +16,8 @@ import { txQuery, txQueryOne, type Queryable } from '../db/index.js';
 import { dec, toQty } from './money.js';
 import { isIntegerUom } from './uom.js';
 import { BusinessRuleError } from '../core/errors.js';
+// Owner, 2-Dec-2026: every ERP stock movement also reaches the inventory workbooks (migration 080).
+import { enqueueSheetMovement } from './inventory-sheet-outbox.js';
 
 export interface MlnAllocationInput {
   mlnNo: string;
@@ -83,7 +85,8 @@ export async function getEligibleMlnsForItem(
        COALESCE(outward.issued_qty, 0)::text AS already_issued_qty,
        (m.qty - COALESCE(outward.issued_qty, 0))::text AS available_qty
      FROM grn_line_mlns m
-     JOIN grn_lines gl ON gl.id = m.grn_line_id
+     -- the lot of a line removed from its GRN (migration 147) holds 0 and is never offered for issue
+     JOIN grn_lines gl ON gl.id = m.grn_line_id AND gl.voided_at IS NULL
      JOIN grn_headers gh ON gh.id = m.grn_id
      LEFT JOIN (
        SELECT mln_no, SUM(outward_qty - inward_qty) AS issued_qty
@@ -254,6 +257,11 @@ export async function adjustGrnLineStock(
       finalBalance, line.uom_id, line.receipt_location, line.batch_no, ctx.grnDate, ctx.userId,
     ],
   );
+  await enqueueSheetMovement(tx, {
+    type: 'GRN_CORRECTION', itemId: line.item_id, signedQty: toQty(delta), docType: 'GRN', docId: ctx.grnId,
+    docNo: ctx.grnNo, lineRef: line.id, docDate: ctx.grnDate, userId: ctx.userId,
+    details: { findings: `ERP GRN correction ${ctx.grnNo}` },
+  });
 
   return { newBalance: finalBalance };
 }
@@ -313,6 +321,11 @@ export async function inwardGrnLine(
       ctx.grnDate, ctx.userId,
     ],
   );
+  await enqueueSheetMovement(tx, {
+    type: 'GRN_RECEIPT', itemId: line.item_id, signedQty: toQty(usable), docType: 'GRN', docId: ctx.grnId,
+    docNo: ctx.grnNo, lineRef: line.id, docDate: ctx.grnDate, userId: ctx.userId,
+    details: { lineNo: ctx.srNo, issueType: 'ERP GRN Receipt' },
+  });
 
   return { mlnNo, newBalance };
 }
@@ -430,6 +443,11 @@ export async function reverseGrnLine(
       ctx.grnDate, ctx.userId,
     ],
   );
+  await enqueueSheetMovement(tx, {
+    type: 'GRN_REVERSAL', itemId: line.item_id, signedQty: `-${usable}`, docType: 'GRN', docId: ctx.grnId,
+    docNo: ctx.grnNo, lineRef: line.id, docDate: ctx.grnDate, userId: ctx.userId,
+    details: { findings: `ERP GRN cancelled ${ctx.grnNo}` },
+  });
 
   return { newBalance };
 }
@@ -502,7 +520,7 @@ export async function issueRequisitionLine(
     for (const a of ctx.mlnAllocations) {
       const m = mlnMap.get(a.mlnNo);
       if (!m) throw BusinessRuleError(`MLN ${a.mlnNo} is not eligible for item ${item.item_code} (not found, QC pending, or no stock).`);
-      const aQty = dec(a.qty);
+      const aQty = dec(toQty(a.qty)); // compared and stored as the 4-decimal value (lines F8)
       if (aQty.lessThanOrEqualTo(0)) throw BusinessRuleError(`MLN ${a.mlnNo}: allocation quantity must be positive.`);
       if (aQty.greaterThan(dec(m.availableQty))) {
         throw BusinessRuleError(`MLN ${a.mlnNo}: allocation ${toQty(aQty)} exceeds available ${m.availableQty}.`);
@@ -513,7 +531,7 @@ export async function issueRequisitionLine(
       allocSum = allocSum.plus(aQty);
     }
 
-    if (!allocSum.eq(issueD)) {
+    if (!allocSum.eq(dec(toQty(issueD)))) {
       throw BusinessRuleError(
         `MLN allocations total ${toQty(allocSum)} but issue quantity is ${toQty(issueD)}. They must match.`,
       );
@@ -575,6 +593,12 @@ export async function issueRequisitionLine(
       );
     }
   }
+  // One sheet row per issue line, however many MLNs it was taken from.
+  await enqueueSheetMovement(tx, {
+    type: 'REQ_ISSUE', itemId: line.item_id, signedQty: `-${toQty(issueD)}`, docType: 'REQUISITION',
+    docId: ctx.requisitionId, docNo: ctx.issueSlipNo, lineRef: ctx.requisitionLineId, docDate: ctx.issueDate,
+    userId: ctx.userId, details: { issueType: 'Consumption - Issue with Requisition', reference: ctx.requisitionNo },
+  });
 
   return { newBalance, resolvedAllocations };
 }
@@ -595,6 +619,9 @@ export async function reverseRequisitionIssueLine(
     issueDate: string;
     userId: number | null;
     mlnAllocations?: ResolvedMlnAllocation[];
+    /** The requisition line the slip line issued against (finds the sheet row it reverses). */
+    requisitionLineId?: number;
+    reason?: string;
   },
 ): Promise<{ newBalance: string }> {
   const item = await txQueryOne<{ id: number; live_stock_qty: string }>(
@@ -637,6 +664,11 @@ export async function reverseRequisitionIssueLine(
       [line.item_id, ctx.requisitionId, ctx.issueSlipNo, toQty(issueQty), newBalance, line.uom_id, ctx.issueDate, ctx.userId],
     );
   }
+  await enqueueSheetMovement(tx, {
+    type: 'REQ_ISSUE_REVERSAL', itemId: line.item_id, signedQty: toQty(issueQty), docType: 'REQUISITION',
+    docId: ctx.requisitionId, docNo: ctx.issueSlipNo, lineRef: ctx.requisitionLineId ?? null, docDate: ctx.issueDate,
+    userId: ctx.userId, details: { findings: `ERP issue reversed ${ctx.issueSlipNo}`, reason: ctx.reason },
+  });
 
   return { newBalance };
 }
@@ -656,6 +688,8 @@ export async function issueDirectStoreLine(
     issueDate: string;
     userId: number | null;
     mlnAllocations?: MlnAllocationInput[];
+    /** The line's number on the issue (its sheet row is "ERP-<issue no>/<line no>"). */
+    lineNo?: number;
   },
 ): Promise<{ newBalance: string; resolvedAllocations?: ResolvedMlnAllocation[] }> {
   const item = await txQueryOne<{ id: number; item_code: string; live_stock_qty: string; uom_code: string | null }>(
@@ -697,7 +731,7 @@ export async function issueDirectStoreLine(
     for (const a of ctx.mlnAllocations) {
       const m = mlnMap.get(a.mlnNo);
       if (!m) throw BusinessRuleError(`MLN ${a.mlnNo} is not eligible for item ${item.item_code} (not found, QC pending, or no stock).`);
-      const aQty = dec(a.qty);
+      const aQty = dec(toQty(a.qty)); // compared and stored as the 4-decimal value (lines F8)
       if (aQty.lessThanOrEqualTo(0)) throw BusinessRuleError(`MLN ${a.mlnNo}: allocation quantity must be positive.`);
       if (aQty.greaterThan(dec(m.availableQty))) {
         throw BusinessRuleError(`MLN ${a.mlnNo}: allocation ${toQty(aQty)} exceeds available ${m.availableQty}.`);
@@ -708,7 +742,7 @@ export async function issueDirectStoreLine(
       allocSum = allocSum.plus(aQty);
     }
 
-    if (!allocSum.eq(issueD)) {
+    if (!allocSum.eq(dec(toQty(issueD)))) {
       throw BusinessRuleError(
         `MLN allocations total ${toQty(allocSum)} but direct issue quantity is ${toQty(issueD)}. They must match.`,
       );
@@ -767,6 +801,11 @@ export async function issueDirectStoreLine(
       );
     }
   }
+  await enqueueSheetMovement(tx, {
+    type: 'DIRECT_ISSUE', itemId: line.item_id, signedQty: `-${toQty(issueD)}`, docType: 'DIRECT_ISSUE',
+    docId: ctx.directIssueId, docNo: ctx.issueNo, lineRef: ctx.lineNo ?? null, docDate: ctx.issueDate,
+    userId: ctx.userId, details: { issueType: 'Consumption - Issue', lineNo: ctx.lineNo },
+  });
 
   return { newBalance, resolvedAllocations };
 }
@@ -786,6 +825,8 @@ export async function reverseDirectStoreLine(
     date: string;
     userId: number | null;
     mlnAllocations?: ResolvedMlnAllocation[];
+    lineNo?: number;
+    reason?: string;
   },
 ): Promise<{ newBalance: string }> {
   const item = await txQueryOne<{ id: number; live_stock_qty: string }>(
@@ -827,6 +868,11 @@ export async function reverseDirectStoreLine(
       [line.item_id, ctx.directIssueId, ctx.issueNo, toQty(dec(issueQty)), newBalance, line.uom_id, ctx.date, ctx.userId],
     );
   }
+  await enqueueSheetMovement(tx, {
+    type: 'DIRECT_ISSUE_REVERSAL', itemId: line.item_id, signedQty: toQty(issueQty), docType: 'DIRECT_ISSUE',
+    docId: ctx.directIssueId, docNo: ctx.issueNo, lineRef: ctx.lineNo ?? null, docDate: ctx.date, userId: ctx.userId,
+    details: { findings: `ERP direct issue cancelled ${ctx.issueNo}`, reason: ctx.reason },
+  });
 
   return { newBalance };
 }
@@ -886,7 +932,7 @@ export async function reverseStockAdjustment(
   tx: Queryable,
   itemRef: { item_id: number; uom_id: number | null },
   adjustmentQty: string,
-  ctx: { adjustmentId: number; adjustmentNo: string; date: string; userId: number | null },
+  ctx: { adjustmentId: number; adjustmentNo: string; date: string; userId: number | null; reason?: string },
 ): Promise<{ previousBalance: string; newBalance: string }> {
   const item = await txQueryOne<{ id: number; item_code: string; live_stock_qty: string }>(
     tx, 'SELECT id, item_code, live_stock_qty FROM items WHERE id = $1 FOR UPDATE', [itemRef.item_id],
@@ -915,6 +961,11 @@ export async function reverseStockAdjustment(
       newBalance, itemRef.uom_id, ctx.date, ctx.userId,
     ],
   );
+  await enqueueSheetMovement(tx, {
+    type: 'STOCK_ADJUSTMENT_REVERSAL', itemId: itemRef.item_id, signedQty: toQty(delta.negated()), docType: 'STOCK_ADJUSTMENT',
+    docId: ctx.adjustmentId, docNo: ctx.adjustmentNo, lineRef: 1, docDate: ctx.date, userId: ctx.userId,
+    details: { findings: `ERP adjustment reversed ${ctx.adjustmentNo}`, reason: ctx.reason },
+  });
   return { previousBalance: toQty(current), newBalance };
 }
 
@@ -973,6 +1024,14 @@ export async function adjustStockPhysicalCount(
       ctx.userId,
     ],
   );
+  await enqueueSheetMovement(tx, {
+    type: 'STOCK_ADJUSTMENT', itemId: itemRef.item_id, signedQty: toQty(delta), docType: 'STOCK_ADJUSTMENT',
+    docId: ctx.adjustmentId, docNo: ctx.adjustmentNo, lineRef: 1, docDate: ctx.adjustmentDate, userId: ctx.userId,
+    details: {
+      findings: ctx.findings ? `ERP physical count ${ctx.adjustmentNo}: ${ctx.findings}` : `ERP physical count ${ctx.adjustmentNo}`,
+      reason: ctx.reason, liveBefore: Number(toQty(current)), actual: Number(finalBalance),
+    },
+  });
 
   return {
     previousBalance: toQty(current),

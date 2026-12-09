@@ -33,8 +33,21 @@ import {
   STORE_GRN_TAB, planStoreGrnLinks, applyStoreGrnLinks, undoStoreGrnLinks, describeLinkPlan,
   summariseLinkPlan, previouslyUndoneLines, undoneLineIds, runIn, type SheetReader,
 } from './store-grn-links.js';
+import { planRelinks, applyRelinks, RELINK_CONFIRM, type RelinkChange } from './relink-correction.js';
+import { planIndentApprovalCorrection, applyIndentApprovalCorrection, INDENT_APPROVAL_CONFIRM } from './indent-approval-correction.js';
 import { REASON_TEXT, standingHoldsNaming } from '../purchase-order/receipt-evidence.js';
 import { readSheet } from '../google-sync/engine.js';
+import testCleanupRoutes from './test-cleanup.routes.js';
+import { planPermanentDelete, permanentlyDelete, type PermanentDeleteType } from './permanent-delete.js';
+
+/**
+ * p7-del: a document's permanent delete is ONE mechanism (permanent-delete.ts) wherever it is asked for: its
+ * dependency guard, stock rule, audit snapshot and tombstone decide here too. Inspect keeps listing the
+ * dependency counts below; whether the record can be deleted, and why not, comes from that plan.
+ */
+const DOCUMENT_ENTITY_TYPES: Readonly<Record<string, PermanentDeleteType>> = {
+  indents: 'indent', purchase_orders: 'po', grn: 'grn', requisitions: 'requisition', direct_issues: 'direct-issue',
+};
 
 const router = Router();
 
@@ -42,6 +55,7 @@ const router = Router();
 // administration. This accepted role.view — a read-only right — or 'user.admin',
 // which does not exist in the permission catalogue.
 router.use(requirePermission('system.admin'));
+router.use('/test-records', testCleanupRoutes);
 
 const PROTECTED_EMPLOYEE_IDS = new Set(['10221', '10422']);
 
@@ -445,13 +459,14 @@ router.get(
       const rows = await query<{
         id: number;
         indent_no: string;
+        financial_year: string;
         indent_date: string;
         department_name: string;
         requester_name: string;
         status: string;
         created_at: string;
       }>(
-        `SELECT h.id, h.indent_no, h.indent_date, d.name AS department_name,
+        `SELECT h.id, h.indent_no, h.financial_year, h.indent_date, d.name AS department_name,
                 u.employee_name AS requester_name, h.status, h.created_at
            FROM purchase_indent_headers h
            LEFT JOIN lookups d ON d.id = h.department_id
@@ -465,7 +480,7 @@ router.get(
       items = rows.map((r) => ({
         id: Number(r.id),
         code: r.indent_no,
-        title: `Indent: ${r.indent_no}`,
+        title: `Indent: ${r.indent_no} · FY ${r.financial_year}`,
         subtitle: [r.requester_name, r.department_name].filter(Boolean).join(' · '),
         extraInfo: `Date: ${r.indent_date}`,
         status: r.status,
@@ -491,12 +506,13 @@ router.get(
       const rows = await query<{
         id: number;
         po_no: string;
+        financial_year: string;
         po_date: string;
         supplier_name: string;
         status: string;
         created_at: string;
       }>(
-        `SELECT h.id, h.po_no, h.po_date, s.supplier_name, h.status, h.created_at
+        `SELECT h.id, h.po_no, h.financial_year, h.po_date, s.supplier_name, h.status, h.created_at
            FROM purchase_order_headers h
            LEFT JOIN suppliers s ON s.id = h.supplier_id
            ${b.where()}
@@ -508,7 +524,7 @@ router.get(
       items = rows.map((r) => ({
         id: Number(r.id),
         code: r.po_no,
-        title: `PO: ${r.po_no}`,
+        title: `PO: ${r.po_no} · FY ${r.financial_year}`,
         subtitle: `Supplier: ${r.supplier_name || '—'}`,
         extraInfo: `Date: ${r.po_date}`,
         status: r.status,
@@ -534,12 +550,13 @@ router.get(
       const rows = await query<{
         id: number;
         grn_no: string;
+        financial_year: string;
         grn_date: string;
         supplier_name: string;
         status: string;
         created_at: string;
       }>(
-        `SELECT h.id, h.grn_no, h.grn_date, s.supplier_name, h.status, h.created_at
+        `SELECT h.id, h.grn_no, h.financial_year, h.grn_date, s.supplier_name, h.status, h.created_at
            FROM grn_headers h
            LEFT JOIN suppliers s ON s.id = h.supplier_id
            ${b.where()}
@@ -551,7 +568,7 @@ router.get(
       items = rows.map((r) => ({
         id: Number(r.id),
         code: r.grn_no,
-        title: `GRN: ${r.grn_no}`,
+        title: `GRN: ${r.grn_no} · FY ${r.financial_year}`,
         subtitle: `Supplier: ${r.supplier_name || '—'}`,
         extraInfo: `Date: ${r.grn_date}`,
         status: r.status,
@@ -736,9 +753,9 @@ async function inspectDependencies(entity: string, id: number): Promise<{
       blockingReasons.push(`Item is referenced in ${totalRefs} document line(s) and stock movements. Deactivate instead.`);
     }
   } else if (entity === 'lookups') {
-    const [itemsCount, usersCount, indentsCount, posCount, reqsCount] = await Promise.all([
+    const [itemsCount, usersCount, indentsCount, posCount, grnsCount, reqsCount, machineLinesCount] = await Promise.all([
       queryOne<{ n: string }>(
-        'SELECT COUNT(*) AS n FROM items WHERE uom_id = $1 OR main_group_id = $1 OR item_type_id = $1 OR department_id = $1 OR cost_centre_id = $1',
+        'SELECT COUNT(*) AS n FROM items WHERE uom_id = $1 OR main_group_id = $1 OR item_type_id = $1 OR department_id = $1 OR cost_centre_id = $1 OR indent_type_id = $1',
         [id],
       ),
       queryOne<{ n: string }>('SELECT COUNT(*) AS n FROM users WHERE department_id = $1', [id]),
@@ -746,9 +763,19 @@ async function inspectDependencies(entity: string, id: number): Promise<{
         'SELECT COUNT(*) AS n FROM purchase_indent_headers WHERE indent_type_id = $1 OR department_id = $1 OR cost_centre_id = $1',
         [id],
       ),
-      queryOne<{ n: string }>('SELECT COUNT(*) AS n FROM purchase_order_headers WHERE po_type_id = $1', [id]),
+      // A PO's type is its Indent Type (indent_type_id); po_type_id is the legacy PO type.
+      queryOne<{ n: string }>('SELECT COUNT(*) AS n FROM purchase_order_headers WHERE po_type_id = $1 OR indent_type_id = $1', [id]),
+      queryOne<{ n: string }>('SELECT COUNT(*) AS n FROM grn_headers WHERE grn_type_id = $1 OR indent_type_id = $1', [id]),
       queryOne<{ n: string }>(
         'SELECT COUNT(*) AS n FROM requisition_headers WHERE department_id = $1 OR cost_centre_id = $1 OR machine_id = $1',
+        [id],
+      ),
+      // Machine on indent / PO lines and URS forms (migration 148).
+      queryOne<{ n: string }>(
+        `SELECT (SELECT COUNT(*) FROM purchase_indent_lines WHERE machine_id = $1 OR machine_department_id = $1)
+              + (SELECT COUNT(*) FROM purchase_order_lines WHERE machine_id = $1 OR machine_department_id = $1)
+              + (SELECT COUNT(*) FROM urs_forms WHERE machine_id = $1 OR machine_department_id = $1
+                   OR supplier1_uom_id = $1 OR supplier2_uom_id = $1) AS n`,
         [id],
       ),
     ]);
@@ -758,7 +785,9 @@ async function inspectDependencies(entity: string, id: number): Promise<{
       { table: 'users', label: 'Users linked', count: Number(usersCount?.n ?? 0) },
       { table: 'purchase_indent_headers', label: 'Purchase Indents linked', count: Number(indentsCount?.n ?? 0) },
       { table: 'purchase_order_headers', label: 'Purchase Orders linked', count: Number(posCount?.n ?? 0) },
+      { table: 'grn_headers', label: 'GRNs linked', count: Number(grnsCount?.n ?? 0) },
       { table: 'requisition_headers', label: 'Requisitions linked', count: Number(reqsCount?.n ?? 0) },
+      { table: 'purchase_indent_lines', label: 'Indent / PO lines and URS forms linked (machine)', count: Number(machineLinesCount?.n ?? 0) },
     );
 
     const totalRefs = dependencies.reduce((acc, d) => acc + d.count, 0);
@@ -842,6 +871,12 @@ async function inspectDependencies(entity: string, id: number): Promise<{
         `Direct issue has ${stockRefs?.n} stock movement(s) in the ledger. Cannot hard-delete posted inventory — cancel it instead, which returns the stock.`,
       );
     }
+  }
+
+  const docType = DOCUMENT_ENTITY_TYPES[entity];
+  if (docType) {
+    const plan = await planPermanentDelete(docType, id);
+    return { dependencies, canHardDelete: plan.canDelete, blockingReasons: plan.blockers };
   }
 
   const canHardDelete = blockingReasons.length === 0;
@@ -1085,6 +1120,16 @@ router.post(
       if (id === Number(req.user!.id)) throw BusinessRuleError('You cannot delete your own account.');
       await assertMayChangeUsers(undefined, req, [id]);
       await assertActiveSuperAdminRemains(undefined, [id], 'This is the last active Super Admin and cannot be deleted.');
+    }
+
+    const docType = DOCUMENT_ENTITY_TYPES[entity];
+    if (docType) {
+      // Typed "DELETE" above is this screen's confirmation; the rules, snapshot and tombstone are the service's.
+      const result = await permanentlyDelete(docType, id, {
+        actor: actorFrom(req), reason: 'Data Management hard delete', confirmNo: null, via: 'Data Management hard delete',
+      });
+      sendOk(res, { deleted: true, message: result.message, auditLogId: result.auditLogId, tombstoneId: result.tombstoneId });
+      return;
     }
 
     const { canHardDelete, blockingReasons } = await inspectDependencies(entity, id);
@@ -1399,8 +1444,11 @@ const voidTestDocumentsSchema = z.object({
   documents: z.array(z.object({
     type: z.enum(VOID_DOCUMENT_TYPES),
     number: z.string().trim().min(1, 'Give the document number.').max(60),
+    // A GRN number is unique only within its financial year (migration 120): these name one of several.
+    financialYear: z.string().trim().regex(/^\d{4}-\d{2}$/, 'Use YYYY-YY, e.g. 2026-27.').optional(),
+    id: z.coerce.number().int().positive().optional(),
   })).min(1, 'Name at least one document.').max(50),
-  reason: z.string().trim().min(5, 'Give the reason (at least 5 characters).').max(500),
+  reason: z.string().trim().max(500).optional().default(''),
   dryRun: z.boolean().default(true),
   confirm: z.string().optional(),
   expectedHash: z.string().trim().regex(/^[0-9a-f]{64}$/, 'expectedHash is the selectionHash a dry run returned.').optional(),
@@ -1580,7 +1628,7 @@ router.post(
   requireSuperAdmin(),
   validateBody(z.object({
     itemIds: z.array(z.coerce.number().int().positive()).min(1, 'Name the items to undo.').max(20000),
-    reason: z.string().trim().min(5, 'Say why the alignment is undone.').max(500),
+    reason: z.string().trim().max(500).optional().default(''),
     confirm: z.string().optional(),
   })),
   asyncHandler(async (req, res) => {
@@ -1593,6 +1641,69 @@ router.post(
       ...result,
       message: `Alignment undone for ${result.undone.length} item(s): ${result.rowsPosted} opposite ledger row(s) appended, `
         + `nothing deleted; live stock was not changed.${result.skipped.length ? ` ${result.skipped.length} item(s) skipped.` : ''}`,
+    });
+  }),
+);
+
+/* ── Repair: restore the PO-to-indent links of the 2026-11-29 waterfall re-linking ──
+   Dry run by default: each named link with its PO and indent references, what applying
+   would do, and the ordered/pending quantity of every affected indent line before and
+   after. Apply needs the typed confirmation and the dry run's selectionHash; one audit
+   row per change with its before/after values (relink-correction.ts). Super Admin only. */
+
+const relinkQty = z.union([z.string(), z.number()])
+  .transform((v) => String(v).trim())
+  .refine((v) => /^\d{1,14}(\.\d{1,4})?$/.test(v), 'A quantity with at most 14 digits and 4 decimals.');
+
+const relinkSchema = z.object({
+  changes: z.array(z.object({
+    poLineId: z.coerce.number().int().positive(),
+    indentLineId: z.coerce.number().int().positive(),
+    indentId: z.coerce.number().int().positive(),
+    expectedQty: relinkQty.nullable(),
+    targetQty: relinkQty.nullable(),
+    restoreId: z.coerce.number().int().positive().nullable().optional(),
+    restoreCreatedAt: z.string().trim().datetime({ offset: true }).nullable().optional(),
+    evidence: z.string().trim().min(1, 'Say why the link is restored (sheet row, before copy).').max(1000),
+  })).min(1, 'No link changes.').max(5000, 'At most 5,000 link changes per request.'),
+  dryRun: z.boolean().default(true),
+  confirm: z.string().optional(),
+  expectedHash: z.string().trim().regex(/^[0-9a-f]{64}$/, 'expectedHash is the selectionHash a dry run returned.').optional(),
+});
+
+router.post(
+  '/repair/relink-correction',
+  requireSuperAdmin(),
+  validateBody(relinkSchema),
+  asyncHandler(async (req, res) => {
+    const { changes, dryRun, confirm, expectedHash } = req.body as z.infer<typeof relinkSchema>;
+    const list = changes as RelinkChange[];
+    if (dryRun) {
+      const plan = await withSnapshot((tx) => planRelinks(tx, list));
+      const t = plan.totals;
+      sendOk(res, {
+        dryRun: true,
+        ...plan,
+        message: `${t.APPLY} link change(s) would be written, ${t.ALREADY_DONE} already done, ${t.DRIFTED} drifted, ${t.INVALID} invalid; `
+          + `pending on the affected indent lines ${t.pendingNow} -> ${t.pendingAfter}. Nothing was changed.`,
+      });
+      return;
+    }
+    if (confirm !== RELINK_CONFIRM) {
+      throw ValidationError(`Type "${RELINK_CONFIRM}" to confirm. Take a verified backup first.`);
+    }
+    if (!expectedHash) {
+      throw ValidationError('Run the dry run first and pass its selectionHash as expectedHash.');
+    }
+    const result = await withTransaction((tx) => applyRelinks(tx, list, { expectedHash, actor: actorFrom(req) }));
+    const t = result.plan.totals;
+    sendOk(res, {
+      dryRun: false,
+      ...result.plan,
+      runId: result.runId,
+      written: result.written,
+      message: `${result.written} link change(s) written (run ${result.runId}), one audit row each; ${t.ALREADY_DONE} already done, `
+        + `${t.DRIFTED} drifted and ${t.INVALID} invalid left untouched. Pending ${t.pendingNow} -> ${t.pendingAfter}.`,
     });
   }),
 );
@@ -1706,7 +1817,7 @@ router.post(
   validateBody(z.object({
     auditId: z.coerce.number().int().positive().optional(),
     grnLineIds: z.array(z.coerce.number().int().positive()).min(1, 'Name the GRN lines to unlink.').max(20000).optional(),
-    reason: z.string().trim().min(5, 'Say why the links are undone.').max(500),
+    reason: z.string().trim().max(500).optional().default(''),
     confirm: z.string().optional(),
   }).refine((b) => (b.auditId === undefined) !== (b.grnLineIds === undefined), {
     message: 'Give either auditId (a link batch or a run) or grnLineIds, not both.', path: ['auditId'],
@@ -1722,6 +1833,62 @@ router.post(
       message: `${result.undone.length} GRN line link(s) undone and ${result.headersRestored.length} GRN header(s) set back; `
         + `${result.poStatusesRederived} PO status(es) re-derived; ${result.holdsRecorded} receipt line(s) recorded as awaiting link (UNDONE).`
         + `${result.skipped.length ? ` ${result.skipped.length} line(s) skipped.` : ''}`,
+    });
+  }),
+);
+
+/* ── Repair: sheet-imported indent lines without verifiable approval -> Pending HOD Approval ──
+   Owner rule 1 (2026-11-30). Dry run by default: every line that would move, with its before/after,
+   the counts, the lines left untouched and a selectionHash. Apply needs the typed confirmation and
+   the hash (409 when the data moved); one audit row per line plus a summary row
+   (indent-approval-correction.ts). Super Admin only. Lines only: headers, history and POs untouched. */
+
+const indentApprovalCorrectionSchema = z.object({
+  dryRun: z.boolean().default(true),
+  confirm: z.string().optional(),
+  expectedHash: z.string().trim().regex(/^[0-9a-f]{64}$/, 'expectedHash is the selectionHash a dry run returned.').optional(),
+  /** Rows to return in the response (the plan itself always covers every line). */
+  limit: z.coerce.number().int().min(0).max(5000).default(500),
+});
+
+router.post(
+  '/repair/indent-approval-correction',
+  requireSuperAdmin(),
+  validateBody(indentApprovalCorrectionSchema),
+  asyncHandler(async (req, res) => {
+    const { dryRun, confirm, expectedHash, limit } = req.body as z.infer<typeof indentApprovalCorrectionSchema>;
+    if (dryRun) {
+      const plan = await withSnapshot((tx) => planIndentApprovalCorrection(tx));
+      const t = plan.totals;
+      sendOk(res, {
+        dryRun: true,
+        totals: t,
+        selectionHash: plan.selectionHash,
+        rows: plan.rows.slice(0, limit),
+        rowsShown: Math.min(limit, plan.rows.length),
+        message: `${t.lines} imported indent line(s) on ${t.indents} indent(s) would move to Pending HOD Approval `
+          + `(${t.notOrderedLines} not ordered, ${t.partiallyOrderedLines} partly ordered, pending qty ${t.pendingQty}); `
+          + `${t.sheetPoLinesFlagged} sheet PO line(s) on them would be listed as exceptions. Untouched: ${t.untouched.fullyOrderedImportedLines} fully ordered, `
+          + `${t.untouched.closedImportedLines} closed, ${t.untouched.erpOrderedLines} on ERP purchase orders. Nothing was changed.`,
+      });
+      return;
+    }
+    if (confirm !== INDENT_APPROVAL_CONFIRM) {
+      throw ValidationError(`Type "${INDENT_APPROVAL_CONFIRM}" to confirm. Take a verified backup first.`);
+    }
+    if (!expectedHash) {
+      throw ValidationError('Run the dry run first and pass its selectionHash as expectedHash.');
+    }
+    const result = await withTransaction((tx) => applyIndentApprovalCorrection(tx, { expectedHash, actor: actorFrom(req) }));
+    const t = result.plan.totals;
+    sendOk(res, {
+      dryRun: false,
+      totals: t,
+      selectionHash: result.plan.selectionHash,
+      runId: result.runId,
+      written: result.written,
+      rows: result.plan.rows.slice(0, limit),
+      message: `${result.written} indent line(s) moved to Pending HOD Approval (run ${result.runId}), one audit row each.`,
     });
   }),
 );

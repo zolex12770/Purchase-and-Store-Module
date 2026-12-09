@@ -237,3 +237,72 @@ export function qcSplitProblem(accepted: string | number, rejected: string | num
   if (final && sum !== rec) return `A final decision must account for all ${shown(rec)} received: accepted + rejected is ${shown(sum)}.`;
   return null;
 }
+
+/* ── QC Required on a GRN line, from the Item Master (p3-items, 2026-11-30) ─────────────
+ * The server's rule (backend domain/grn-qc-rule.ts), as the GRN form shows it: a line
+ * starts with its item's Item Master setting (items.qc_required: the sheet's "QC Required"
+ * column M); a tick adds an inspection; unticking an item that needs QC is a waiver that
+ * only a user who may release QC (qc.approve) gives, with a reason; a posted line keeps the
+ * requirement it was received under. */
+
+/** The right the server checks for a waiver (the existing "Pass, Fail, or Hold GRN inspection release"). */
+export const QC_WAIVER_PERMISSION = 'qc.approve';
+
+export interface LineQcInput {
+  /** The item's Item Master setting. */
+  itemQcRequired: boolean;
+  /** The line's checkbox. */
+  qcRequired: boolean;
+  /** A posted line's own requirement is fixed. */
+  posted: boolean;
+  /** The user holds qc.approve. */
+  canWaive: boolean;
+}
+
+export interface LineQcView {
+  /** Whether the checkbox may be changed. */
+  editable: boolean;
+  /** An item that needs QC is being received without it: a reason is needed. */
+  waiver: boolean;
+  /** Says where the setting comes from (beside the checkbox and as its title). */
+  hint: string;
+}
+
+export function lineQcView(i: LineQcInput): LineQcView {
+  if (i.posted) {
+    return {
+      editable: false, waiver: false,
+      hint: i.qcRequired ? 'Posted and held for inspection: fixed' : 'Posted into stock without inspection: fixed',
+    };
+  }
+  if (i.itemQcRequired) {
+    if (!i.qcRequired) return { editable: true, waiver: true, hint: 'QC waived: Item Master says QC Required — give the reason' };
+    return {
+      editable: i.canWaive, waiver: false,
+      hint: i.canWaive ? 'Item Master: QC Required' : 'Item Master: QC Required (only a user who may release QC can untick it)',
+    };
+  }
+  return { editable: true, waiver: false, hint: i.qcRequired ? 'Added on this GRN (Item Master: no QC)' : 'Item Master: no QC' };
+}
+
+/** Why the line cannot be saved as it is, or null: a waiver needs a reason. */
+export function lineQcProblem(i: LineQcInput & { reason: string; itemCode: string }): string | null {
+  const v = lineQcView(i);
+  if (!v.waiver) return null;
+  if (!i.canWaive && !i.reason.trim()) {
+    return `${i.itemCode} needs quality inspection (Item Master: QC Required). Only a user who may release QC can receive it without inspection — tick QC Required.`;
+  }
+  if (!i.reason.trim()) return `${i.itemCode}: give the reason for receiving it without the inspection the Item Master asks for.`;
+  return null;
+}
+
+/**
+ * The checkbox of a saved line when the form opens it again. A posted line shows what it
+ * was received under. A draft line takes the item's CURRENT setting when the Item Master
+ * now asks for QC and the line carries no waiver; a waiver given before is kept.
+ */
+export function qcOnLoad(args: { saved: boolean; itemQcRequired: boolean; savedReason: string | null | undefined; posted: boolean }): boolean {
+  if (args.posted) return args.saved;
+  if (args.itemQcRequired && !args.saved && !(args.savedReason ?? '').trim()) return true;
+  return args.saved;
+}

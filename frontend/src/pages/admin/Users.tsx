@@ -2,6 +2,7 @@
  * User Management (SRS §17).
  */
 import { useState } from 'react';
+import { Link } from 'react-router-dom'; // p2-rbac
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Plus, Pencil, KeyRound, Unlock, UserX, Download, ShieldCheck, Clock, Lock,
@@ -31,6 +32,7 @@ interface UserRow {
   mobile_no: string | null;
   department_id: number | null;
   department_name: string | null;
+  hod_departments?: { id: number; name: string }[];
   is_active: boolean;
   must_change_password: boolean;
   last_login_at: string | null;
@@ -50,6 +52,7 @@ interface Draft {
   email: string;
   mobileNo: string;
   departmentId: number | null;
+  hodDepartmentIds: number[];
   password: string;
   mustChangePassword: boolean;
   isActive: boolean;
@@ -61,7 +64,7 @@ interface Draft {
 // sent false, so administrator-chosen passwords stayed in use indefinitely.
 const EMPTY: Draft = {
   employeeId: '', employeeName: '', designation: '', email: '', mobileNo: '',
-  departmentId: null, password: '', mustChangePassword: true, isActive: true, roleIds: [],
+  departmentId: null, hodDepartmentIds: [], password: '', mustChangePassword: true, isActive: true, roleIds: [],
 };
 
 /**
@@ -76,7 +79,7 @@ export default function Users() {
   const toast = useToast();
   const download = useDownload();
   const qc = useQueryClient();
-  const { filters, setFilters } = useFilters();
+  const { filters, setFilters, clearFilters, activeCount } = useFilters();
 
   const [editing, setEditing] = useState<Draft | null>(null);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -91,6 +94,7 @@ export default function Users() {
   const query = qs({
     page: filters.page, pageSize: filters.pageSize, search: filters.search,
     sortBy: filters.sortBy, sortDir: filters.sortDir, isActive: filters.isActive, roleId: filters.roleId,
+    departmentId: filters.departmentId,
   });
 
   const list = useQuery({
@@ -122,13 +126,16 @@ export default function Users() {
         ? api.put<UserRow>(`/users/${d.id}`, {
             employeeId: d.employeeId, employeeName: d.employeeName, designation: d.designation,
             email: d.email, mobileNo: d.mobileNo, departmentId: d.departmentId,
-            isActive: d.isActive, roleIds: d.roleIds,
+            hodDepartmentIds: d.hodDepartmentIds, isActive: d.isActive, roleIds: d.roleIds,
           })
         : api.post<UserRow>('/users', d),
     onSuccess: (_, d) => {
       toast.success(d.id ? 'User updated' : 'User created', `${d.employeeId} — ${d.employeeName}`);
       setEditing(null); setErrors({});
       void qc.invalidateQueries({ queryKey: ['users'] });
+      void qc.invalidateQueries({ queryKey: ['user'] });
+      void qc.invalidateQueries({ queryKey: ['user-rights'] });
+      void qc.invalidateQueries({ queryKey: ['lookups', 'DEPARTMENT'] });
     },
     onError: (err) => {
       if (err instanceof ApiError) setErrors(err.fieldErrors);
@@ -189,7 +196,21 @@ export default function Users() {
       ),
     },
     { key: 'designation', header: 'Designation', sortKey: 'designation', render: (u) => text(u.designation) },
-    { key: 'department', header: 'Department', render: (u) => text(u.department_name) },
+    {
+      key: 'department', header: 'Department / HOD',
+      render: (u) => (
+        <div>
+          <div>{text(u.department_name)}</div>
+          {(u.hod_departments ?? []).length > 0 && (
+            <div className="row" style={{ gap: 3, marginTop: 2, flexWrap: 'wrap' }}>
+              {u.hod_departments!.map((d) => (
+                <Badge key={d.id} tone="progress" plain title={`Head of Department: ${d.name}`}>HOD: {d.name}</Badge>
+              ))}
+            </div>
+          )}
+        </div>
+      ),
+    },
     { key: 'email', header: 'Email', optional: true, render: (u) => <span className="truncate" style={{ maxWidth: 200, display: 'block' }}>{text(u.email)}</span> },
     { key: 'mobile', header: 'Mobile', optional: true, render: (u) => <span className="num">{text(u.mobile_no)}</span> },
     {
@@ -242,7 +263,8 @@ export default function Users() {
                       onClick={() => setEditing({
                         id: u.id, employeeId: u.employee_id, employeeName: u.employee_name,
                         designation: u.designation, email: u.email ?? '', mobileNo: u.mobile_no ?? '',
-                        departmentId: u.department_id, password: '', mustChangePassword: false,
+                        departmentId: u.department_id, hodDepartmentIds: (u.hod_departments ?? []).map((d) => d.id),
+                        password: '', mustChangePassword: false,
                         isActive: u.is_active, roleIds: u.roles.map((r) => r.id),
                       })}>
                 <Pencil size={13} />
@@ -342,6 +364,13 @@ export default function Users() {
               <option value="">All roles</option>
               {(roles.data ?? []).map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
             </Select>
+            <Select className="input-sm" style={{ width: 150, height: 30 }}
+                    value={(filters.departmentId as string[])?.[0] ?? ''}
+                    onChange={(e) => setFilters({ departmentId: e.target.value ? [e.target.value] : undefined })}
+                    aria-label="Department filter">
+              <option value="">All departments</option>
+              {departments.map((d) => <option key={d.value} value={d.value}>{d.label}</option>)}
+            </Select>
             <Select className="input-sm" style={{ width: 120, height: 30 }}
                     value={(filters.isActive as string) ?? ''}
                     onChange={(e) => setFilters({ isActive: e.target.value || undefined })}
@@ -350,6 +379,9 @@ export default function Users() {
               <option value="true">Active</option>
               <option value="false">Inactive</option>
             </Select>
+            {activeCount > 0 && (
+              <Button variant="ghost" size="sm" onClick={() => clearFilters()}>Clear all ({activeCount})</Button>
+            )}
           </>
         }
       />
@@ -388,7 +420,10 @@ export default function Users() {
             </div>
 
             <div>
-              <SectionTitle>Roles</SectionTitle>
+              <SectionTitle action={
+                // p2-rbac: the user's exact rights (role-inherited, direct grants, restrictions, effective)
+                <Link to={`/admin/user-rights/${detail.data.id}`} style={{ fontSize: 'var(--text-xs)' }}>Rights &amp; access →</Link>
+              }>Roles</SectionTitle>
               <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                 {detail.data.roles.length === 0
                   ? <span style={{ color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>No roles assigned.</span>
@@ -457,6 +492,11 @@ export default function Users() {
         size="lg"
         footer={
           <>
+            {editing?.id && (
+              <Link to={`/admin/user-rights/${editing.id}`} style={{ marginRight: 'auto', fontSize: 'var(--text-xs)' }}>
+                Edit fine-grained permissions →
+              </Link>
+            )}
             <Button variant="ghost" onClick={() => { setEditing(null); setErrors({}); }}>Cancel</Button>
             <Button variant="primary" loading={save.isPending} onClick={() => editing && save.mutate(editing)}>
               {editing?.id ? 'Save changes' : 'Create user'}
@@ -539,6 +579,30 @@ export default function Users() {
                           {r.description}
                         </span>
                       </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="field-span-full">
+              <label className="field-label" style={{ marginBottom: 4, display: 'block' }}>
+                HOD of Department(s) <span className="cell-muted" style={{ fontWeight: 400 }}>(approval queue &amp; routing)</span>
+              </label>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, maxHeight: 140, overflowY: 'auto', padding: 8, border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
+                {departments.map((d) => {
+                  const deptId = Number(d.value);
+                  const checked = editing.hodDepartmentIds.includes(deptId);
+                  return (
+                    <label key={deptId} className="row" style={{ gap: 5, padding: '3px 8px', borderRadius: 4, border: `1px solid ${checked ? 'var(--brand-400)' : 'var(--border-subtle)'}`, background: checked ? 'var(--brand-50)' : 'var(--bg-surface)', cursor: 'pointer', fontSize: 'var(--text-xs)' }}>
+                      <input type="checkbox" className="checkbox" checked={checked}
+                             onChange={() => setEditing({
+                               ...editing,
+                               hodDepartmentIds: checked
+                                 ? editing.hodDepartmentIds.filter((x) => x !== deptId)
+                                 : [...editing.hodDepartmentIds, deptId],
+                             })} />
+                      <span>{d.label}</span>
                     </label>
                   );
                 })}

@@ -32,10 +32,10 @@ describe('the decision form (2026-10-28: a pending item opened as Keep in Stock)
     });
   });
 
-  it('is not sent without a decision or the user’s own reason', () => {
+  it('is not sent without a decision; reason is optional', () => {
     const blank = initialDecisionForm(row(), '2026-11-23');
     expect(decisionRequest(blank, row())).toEqual({ error: 'Choose a decision.' });
-    expect('error' in decisionRequest({ ...blank, decision: 'KEEP_IN_STOCK', reason: '   ' }, row())).toBe(true);
+    expect('body' in decisionRequest({ ...blank, decision: 'KEEP_IN_STOCK', reason: '   ' }, row())).toBe(true);
   });
 
   it('sends no owner name and no approval: the server sets both', () => {

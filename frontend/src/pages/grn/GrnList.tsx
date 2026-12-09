@@ -6,25 +6,33 @@ import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Plus, Download, Printer, Truck, ExternalLink } from 'lucide-react';
 import { api, qs, type PageMeta } from '../../lib/api';
-import { useDownload } from '../../lib/useDownload';
+import { useDownload, listExportPath } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
-import { useFilters } from '../../lib/useFilters';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
+import { canPermanentlyDelete } from '../../lib/permanentDelete';
+import { useFilters, filterIdentity } from '../../lib/useFilters';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
+import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { GrnSubRow } from '../../components/DocumentSubRows';
 import { StatTile, LineScopeNote } from '../../components/KpiCard';
 import { money, qty, formatDate, count, text } from '../../lib/format';
+import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+import { useFinancialYears, fyLabel } from '../../lib/financialYear';
 
 interface GrnRow {
   id: number;
   grn_no: string;
+  /** p8: the GRN's financial year ('2026-27'): numbers restart every 1 April. */
+  financial_year?: string | null;
   grn_date: string;
   grn_time: string;
   status: string;
   invoice_no: string | null;
+  invoice_date: string | null;
   challan_no: string;
   challan_date: string | null;
   vehicle_no: string;
@@ -43,6 +51,7 @@ interface GrnRow {
   total_qty: string | null;
   total_amount: string | null;
   remarks: string;
+  uom_totals?: UomTotalRow[];
 }
 
 const STATUS_TABS = [
@@ -56,8 +65,12 @@ export default function GrnList() {
   const download = useDownload();
   const navigate = useNavigate();
   const { can } = useAuth();
+  // p7-del: Admin / Super Admin see the permanent delete (lib/permanentDelete.ts).
+  const isAdmin = canPermanentlyDelete(can);
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
+  const financialYears = useFinancialYears('grn');
   const [quickViewId, setQuickViewId] = useState<number | null>(null);
+  const [softCopy, setSoftCopy] = useState<{ id: number; docNo: string } | null>(null);
 
   const activeStatus = (filters.status as string[] | undefined)?.[0] ?? '';
 
@@ -65,10 +78,14 @@ export default function GrnList() {
     page: filters.page, pageSize: filters.pageSize, search: filters.search,
     sortBy: filters.sortBy, sortDir: filters.sortDir,
     status: filters.status, qcStatus: filters.qcStatus, dateFrom: filters.dateFrom, dateTo: filters.dateTo,
-    supplierId: filters.supplierId, itemId: filters.itemId, poId: filters.poId,
-    userId: filters.userId, departmentId: filters.departmentId, costCentreId: filters.costCentreId, hodId: filters.hodId,
+    supplierId: filters.supplierId, itemId: filters.itemId, uomId: filters.uomId, poId: filters.poId,
+    userId: filters.userId, requesterUserId: filters.requesterUserId, departmentId: filters.departmentId, costCentreId: filters.costCentreId, hodId: filters.hodId,
     // The item dimensions the dashboard's received-quantity KPIs drill with.
     mainGroupId: filters.mainGroupId, subMainGroupId: filters.subMainGroupId, itemTypeId: filters.itemTypeId,
+    // Owner, 2-Dec (common filters): GRN number.
+    docNo: filters.docNo,
+    // p8: financial year(s).
+    fy: filters.fy,
   });
 
   const list = useQuery({
@@ -84,6 +101,7 @@ export default function GrnList() {
         qcPassedCount: number;
         qcFailedCount: number;
         qcStatusCounts?: Record<string, number>;
+        byUom?: UomTotalRow[];
         /** An item-level filter narrowed the tiles to its lines. */
         lineScoped?: boolean;
       };
@@ -109,6 +127,10 @@ export default function GrnList() {
           {r.grn_no}
         </span>
       ),
+    },
+    {
+      key: 'fy', header: 'FY', sortKey: 'financialYear', width: '88px',
+      render: (r) => <span className="cell-muted">{text(fyLabel(r.financial_year))}</span>,
     },
     {
       key: 'date', header: 'Date', sortKey: 'grnDate', width: '110px',
@@ -143,18 +165,24 @@ export default function GrnList() {
         </div>
       ),
     },
-    { key: 'invoice', header: 'Invoice No', optional: true, render: (r) => <span className="cell-muted">{text(r.invoice_no)}</span> },
+    { key: 'challan', header: 'Challan No', optional: true, render: (r) => <span className="cell-muted">{text(r.challan_no)}</span> },
+    { key: 'billNo', header: 'Bill No.', sortKey: 'invoiceNo', render: (r) => <span className="cell-code">{text(r.invoice_no)}</span> },
+    { key: 'billDate', header: 'Bill Date', sortKey: 'invoiceDate', render: (r) => <span className="cell-muted">{r.invoice_date ? formatDate(r.invoice_date) : '—'}</span> },
     { key: 'grntype', header: 'GRN Type', optional: true, render: (r) => <span className="cell-muted">{text(r.grn_type_name)}</span> },
     { key: 'receiver', header: 'Received By', optional: true, render: (r) => text(r.received_by_name) },
     { key: 'lines', header: 'Lines', align: 'right', render: (r) => <span className="num">{count(r.line_count ?? 0)}</span> },
-    { key: 'qty', header: 'GRN Qty', align: 'right', render: (r) => <span className="num cell-strong">{qty(r.total_qty ?? 0)}</span> },
+    { key: 'qty', header: 'GRN Qty', align: 'right', render: (r) => <span className="num cell-strong" title={formatUomTooltip(r.uom_totals, 'qty')}>{r.uom_totals?.length ? formatUomTotals(r.uom_totals, 'qty') : qty(r.total_qty ?? 0)}</span> },
     { key: 'value', header: 'Value', align: 'right', render: (r) => <span className="num">{money(r.total_amount ?? 0)}</span> },
     { key: 'status', header: 'Status', sortKey: 'status', align: 'center', render: (r) => <StatusBadge status={r.status} /> },
     { key: 'postatus', header: 'PO Status', align: 'center', optional: true, render: (r) => (r.po_status ? <StatusBadge status={r.po_status} /> : <span className="cell-faint">—</span>) },
     {
-      key: 'actions', header: '', align: 'right', locked: true, width: '48px',
+      key: 'actions', header: '', align: 'right', locked: true, width: isAdmin ? '108px' : '76px',
       render: (r) => (
         <div className="row" style={{ gap: 2, justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
+          <Button variant="ghost" size="sm" title="Preview / Print / Download PDF" onClick={() => setSoftCopy({ id: r.id, docNo: r.grn_no })}>
+            <Printer size={13} />
+          </Button>
+          <PermanentDeleteButton type="grn" id={r.id} docNo={r.grn_no} invalidate={[['grn']]} size="sm" />
           <Button variant="ghost" size="sm" title="Open GRN" onClick={() => navigate(`/grn/${r.id}`)}>
             <ExternalLink size={13} />
           </Button>
@@ -174,7 +202,8 @@ export default function GrnList() {
             <Button variant="secondary" size="sm" icon={<Printer size={13} />} onClick={() => window.print()}>Print</Button>
             {can('grn.export') && (
               <Button variant="secondary" size="sm" icon={<Download size={13} />}
-                      onClick={() => void download(`/io/export/grn?format=xlsx${query.replace('?', '&')}`, 'grn.xlsx')}>
+                      title="Item-wise register: one row per GRN item, all pages of the current filter"
+                      onClick={() => void download(`/io/export/grn-lines?format=xlsx${query.replace('?', '&')}`, 'grn-items.xlsx')}>
                 Export
               </Button>
             )}
@@ -190,7 +219,7 @@ export default function GrnList() {
       {totals && (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Total GRNs" value={count(totals.grnCount)} sub={`${count(totals.lineCount)} line item(s)`} />
-          <StatTile label="Total Received Qty" value={qty(totals.totalQty)} />
+          <StatTile label="Total Received Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'qty') : qty(totals.totalQty)} sub={formatUomTooltip(totals.byUom, 'qty')} />
           <StatTile label="Total Value" value={money(totals.totalAmount)} />
           {/* Each QC tile opens the list filtered by exactly the codes it counts. */}
           <StatTile label="Pending QC" value={count(totals.pendingQcCount)} sub={pendingQcDetail}
@@ -216,7 +245,9 @@ export default function GrnList() {
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
-        show={['dateRange', 'user', 'hod', 'department', 'costCentre', 'supplier', 'qcStatus', 'mainGroup', 'itemType', 'item']}
+        show={['dateRange', 'docNo', 'financialYear', 'user', 'requester', 'hod', 'department', 'costCentre', 'supplier', 'qcStatus', 'mainGroup', 'itemType', 'item', 'uom']}
+        labels={{ docNo: 'GRN no', user: 'Received by' }}
+        financialYearOptions={financialYears.options}
       />
 
       <DataTable
@@ -238,7 +269,15 @@ export default function GrnList() {
         onPageSizeChange={(pageSize) => setFilters({ pageSize })}
         onRowClick={(r) => navigate(`/grn/${r.id}`)}
         renderSubRow={(r) => <GrnSubRow grnId={r.id} />}
-        onExport={can('grn.export') ? (format) => void download(`/io/export/grn?format=${format}${query.replace('?', '&')}`, `grn.${format}`) : undefined}
+        selectable={can('grn.export')}
+        selectionResetKey={filterIdentity(filters)}
+        exportFormats={['xlsx', 'pdf', 'csv']}
+        // Excel / CSV: the item-wise register (one row per GRN item, owner 2026-12-04); PDF stays the
+        // one-row-per-receipt summary, which fits a printed page.
+        onExport={can('grn.export') ? (format, ids) => {
+          const dataset = format === 'pdf' ? 'grn' : 'grn-lines';
+          void download(listExportPath(dataset, format, query, ids), `${format === 'pdf' ? 'grn' : 'grn-items'}.${format}`);
+        } : undefined}
         onPrint={() => window.print()}
         emptyTitle="No goods receipts found"
         emptyMessage={activeCount > 0 ? 'No receipts match the current filters.' : 'Receive goods against an issued purchase order to create your first GRN.'}
@@ -246,6 +285,7 @@ export default function GrnList() {
       />
 
       <DocumentQuickViewModal type="grn" id={quickViewId} onClose={() => setQuickViewId(null)} />
+      <DocumentSoftCopyModal kind="grn" id={softCopy?.id ?? null} docNo={softCopy?.docNo ?? ''} open={softCopy !== null} onClose={() => setSoftCopy(null)} />
     </>
   );
 }

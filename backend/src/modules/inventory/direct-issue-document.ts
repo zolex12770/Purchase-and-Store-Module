@@ -104,8 +104,9 @@ export function renderDirectIssueSlipHtml(d: DirectIssueSlipData): string {
     .signatures { display: flex; justify-content: space-between; margin-top: 60px; font-size: 13px; }
     .sig-line { border-top: 1px solid #444; width: 180px; text-align: center; padding-top: 5px; }
     .sig-name { font-size: 11px; color: #666; }
+    @page { size: A4 portrait; margin: 12mm; }
     @media print {
-      body { margin: 15px; }
+      body { margin: 0; }
     }
   </style>
 </head>

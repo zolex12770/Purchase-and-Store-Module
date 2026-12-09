@@ -1,0 +1,260 @@
+/* ============================================================================
+   Success celebration (components/Celebration.tsx, p9 4-Dec-2026): rose, champagne gold
+   and ivory glass. Every class is zx-celebrate-*.
+
+   • Above modals (--z-modal 400), toasts (--z-toast 500) and tooltips (600): 650.
+   • Only the card takes the pointer; the layer, the glow and the confetti never do.
+   • The confetti is one canvas drawn by script (no CSS); behind the card.
+   • Calm version (.zx-celebrate--calm, set from prefers-reduced-motion): no confetti, no
+     movement, one plain fade in and out. The global reduced-motion rule (tokens.css) cuts
+     every animation to nothing, so the fade alone overrides it, with !important.
+   ========================================================================== */
+
+.zx-celebrate {
+  position: fixed;
+  inset: 0;
+  z-index: 650;
+  pointer-events: none;
+}
+
+/* No transform here: the canvas inside must keep the viewport's size and place. */
+.zx-celebrate-scene {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px 16px 8vh;
+}
+
+.zx-celebrate-glow {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 560px 400px at 50% 46%,
+    rgb(249 168 201 / .30) 0%, rgb(212 175 55 / .10) 45%, transparent 72%);
+  animation: zx-celebrate-fade-in 420ms ease-out both;
+}
+
+.zx-celebrate-confetti {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+/* ── The card: translucent ivory glass, gradient border, wine-tinted shadow ── */
+
+.zx-celebrate-card {
+  position: relative;
+  box-sizing: border-box;
+  min-width: min(320px, calc(100vw - 32px));
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 28px 32px 26px;
+  border-radius: 22px;
+  overflow: hidden;
+  text-align: center;
+  color: #4a0d24;
+  pointer-events: auto;
+  cursor: pointer;
+  background: linear-gradient(160deg, rgb(255 255 255 / .80) 0%, rgb(253 241 231 / .70) 55%, rgb(253 241 231 / .62) 100%);
+  -webkit-backdrop-filter: blur(18px) saturate(1.35);
+  backdrop-filter: blur(18px) saturate(1.35);
+  box-shadow:
+    0 30px 70px -24px rgb(74 13 36 / .50),
+    0 12px 28px -14px rgb(74 13 36 / .30),
+    inset 0 1px 0 rgb(255 255 255 / .85);
+  animation: zx-celebrate-in 560ms cubic-bezier(.2, .9, .25, 1.12) both;
+}
+
+/* The gradient border: a ring cut out of a gradient layer, so the glass inside stays clear. */
+.zx-celebrate-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  padding: 1.5px;
+  border-radius: inherit;
+  background: linear-gradient(135deg, #fff 0%, #dcbdad 32%, #f9a8c9 66%, #fff 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  pointer-events: none;
+}
+
+/* One sweep of light across the glass. */
+.zx-celebrate-card::after {
+  content: '';
+  position: absolute;
+  top: -40%;
+  bottom: -40%;
+  left: -45%;
+  width: 34%;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / .55), transparent);
+  opacity: 0;
+  pointer-events: none;
+  animation: zx-celebrate-sheen 1100ms 520ms ease-in-out both;
+}
+
+/* ── The check: a gradient disc that pops, a ripple, a white mark drawn in ── */
+
+.zx-celebrate-check {
+  display: block;
+  width: 64px;
+  height: 64px;
+  margin: 0 auto 14px;
+  overflow: visible;
+  filter: drop-shadow(0 10px 18px rgb(190 24 93 / .35));
+}
+
+.zx-celebrate-check-disc {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: zx-celebrate-pop 560ms 80ms cubic-bezier(.2, .9, .3, 1.3) both;
+}
+
+.zx-celebrate-check-ripple {
+  fill: none;
+  stroke-width: 2;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: zx-celebrate-ripple 1000ms 380ms ease-out both;
+}
+
+/* pathLength="1": the dash is the whole mark; offset 1.2 hides it, round caps included. */
+.zx-celebrate-check-mark {
+  fill: none;
+  stroke: #fff;
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-dasharray: 1 2;
+  stroke-dashoffset: 0;
+  animation: zx-celebrate-draw 460ms 380ms cubic-bezier(.65, 0, .35, 1) both;
+}
+
+/* ── The words ── */
+
+.zx-celebrate-title {
+  margin: 0;
+  font-size: 1.22rem;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: #4a0d24;
+  background: linear-gradient(100deg, #4a0d24 0%, #9f1239 55%, #9c6143 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: zx-celebrate-rise 460ms 240ms cubic-bezier(.2, .8, .2, 1) both;
+}
+
+.zx-celebrate-message {
+  display: inline-block;
+  margin: 12px 0 0;
+  padding: 5px 14px;
+  border-radius: 999px;
+  font-size: .84rem;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: .02em;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+  color: #881337;
+  background: linear-gradient(135deg, rgb(249 168 201 / .26), rgb(220 189 173 / .32));
+  box-shadow: inset 0 0 0 1px rgb(184 121 90 / .28);
+  animation: zx-celebrate-rise 460ms 320ms cubic-bezier(.2, .8, .2, 1) both;
+}
+
+/* ── Leaving (by itself after ~2.6 s, or on a click or Escape) ── */
+
+/* A click on the page under a card already fading goes to the page. */
+.zx-celebrate--out .zx-celebrate-card {
+  pointer-events: none;
+  animation: zx-celebrate-out 400ms cubic-bezier(.3, 0, .8, .15) both;
+}
+.zx-celebrate--out .zx-celebrate-glow,
+.zx-celebrate--out .zx-celebrate-confetti {
+  animation: zx-celebrate-fade-out 400ms ease-in both;
+}
+
+/* ── Calm: prefers-reduced-motion ── */
+
+.zx-celebrate--calm .zx-celebrate-card *,
+.zx-celebrate--calm .zx-celebrate-card::before,
+.zx-celebrate--calm .zx-celebrate-card::after {
+  animation: none !important;
+}
+.zx-celebrate--calm .zx-celebrate-card,
+.zx-celebrate--calm .zx-celebrate-glow {
+  animation: zx-celebrate-fade-in 220ms ease-out both !important;
+}
+.zx-celebrate--calm.zx-celebrate--out .zx-celebrate-card,
+.zx-celebrate--calm.zx-celebrate--out .zx-celebrate-glow {
+  animation: zx-celebrate-fade-out 260ms ease-in both !important;
+}
+
+/* ── Elsewhere ── */
+
+/* The dark theme's canvas would grey the glass: more ivory, same words. */
+:root[data-theme='dark'] .zx-celebrate-card {
+  background: linear-gradient(160deg, rgb(255 250 246 / .95) 0%, rgb(253 241 231 / .90) 100%);
+}
+
+/* No backdrop blur (older browsers): solid ivory, still legible. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .zx-celebrate-card { background: linear-gradient(160deg, #fffaf6 0%, #fdf1e7 100%); }
+}
+
+@media (forced-colors: active) {
+  .zx-celebrate-card { border: 1px solid CanvasText; }
+  .zx-celebrate-title { background: none; -webkit-text-fill-color: currentColor; }
+}
+
+@media (max-width: 480px) {
+  .zx-celebrate-card { padding: 24px 20px 22px; }
+  .zx-celebrate-title { font-size: 1.08rem; }
+}
+
+@media print {
+  .zx-celebrate { display: none; }
+}
+
+/* ── Keyframes ── */
+
+@keyframes zx-celebrate-in {
+  from { opacity: 0; transform: translateY(16px) scale(.9); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes zx-celebrate-out {
+  from { opacity: 1; transform: none; }
+  to { opacity: 0; transform: translateY(-8px) scale(.96); }
+}
+@keyframes zx-celebrate-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes zx-celebrate-pop {
+  0% { opacity: 0; transform: scale(.3); }
+  60% { opacity: 1; transform: scale(1.08); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes zx-celebrate-ripple {
+  from { opacity: .7; transform: scale(1); }
+  to { opacity: 0; transform: scale(1.55); }
+}
+@keyframes zx-celebrate-draw {
+  from { stroke-dashoffset: 1.2; }
+  to { stroke-dashoffset: 0; }
+}
+@keyframes zx-celebrate-sheen {
+  from { opacity: 0; transform: translateX(0) skewX(-18deg); }
+  20% { opacity: 1; }
+  to { opacity: 0; transform: translateX(560%) skewX(-18deg); }
+}
+@keyframes zx-celebrate-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes zx-celebrate-fade-out {
+  from { opacity: 1; }
+  to { opacity: 0; }
+}

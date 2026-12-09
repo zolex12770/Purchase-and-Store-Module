@@ -10,29 +10,54 @@
  */
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import { chromium } from 'playwright';
 import { query, queryOne, execute, withTransaction, txQuery, txQueryOne, SqlBuilder, type Queryable } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
-  parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvArray, csvIdArray, attachmentDisposition,
+  parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvArray, csvIdArray,
 } from '../../core/http.js';
 import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError, ConflictError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { auditIn, audit, actorFrom } from '../../core/audit.js';
 import { idempotent } from '../../core/idempotency.js';
-import { sendPrintDocument } from '../../core/html.js';
+import { setHistoryReason } from '../../core/actor-context.js';
 import { nextDocumentNumber, dateStamp, timeStamp, toDateOnly } from '../../domain/numbering.js';
 import {
   assertRequisitionTransition, assertRequisitionEditable, assertNotAlready, REQUISITION_ISSUABLE, type RequisitionStatus,
 } from '../../domain/status.js';
 import { toQty, dec } from '../../domain/money.js';
 import { recomputeRequisitionStatus } from '../../domain/quantities.js';
+import {
+  lineQtySchema, splitQtySchema, itemUnitCodes, assertWholeUnitQuantities, assertDocumentTotalsFit,
+} from '../../domain/quantity-input.js';
+import { expectedUpdatedAtSchema, assertUnchangedSince } from '../../domain/edit-version.js';
 import { issueRequisitionLine, reverseRequisitionIssueLine, ensureMlnIssueColumns } from '../../domain/stock.js';
-import { loadCompanySettings } from '../../domain/company.js';
-import { renderRequisitionDocumentHtml } from './requisition-document.js';
-import { renderIssueSlipHtml } from './issue-slip-document.js';
+import { sendDocumentHtml, sendDocumentPdf, sendDocumentXlsx } from '../documents/routes.js'; // p2-docs
+import { kickWriteback } from '../sheet-writeback/worker.js';
+import { assertRequisitionStock, itemAvailability, zeroStockRestrictionOn, ZERO_STOCK_MESSAGE } from '../../domain/requisition-stock.js';
+import {
+  approverBasis, approvalScope, decisionRefusal, deciderScope, maySelfDecide, isOwnRequisition, viewerMayDecideSql,
+  SELF_APPROVAL_MESSAGE, SELF_DECISION_MESSAGE, NOT_APPROVER_MESSAGE, WRONG_DEPARTMENT_MESSAGE,
+  type ApprovalScope, type DeciderScope,
+} from '../../domain/requisition-approval.js';
+import { addContains, containsText } from '../../domain/list-filters.js';
+import { docTotalsByUom, totalsByUom, type UomTotal } from '../../domain/pending.js';
+
+/** Which pending requisitions the signed-in user may decide (domain/requisition-approval.ts). */
+async function requisitionDeciderScope(req: { user?: import('../../auth/middleware.js').AuthUser }): Promise<ApprovalScope> {
+  if (!req.user) return { basis: null, unrestricted: false, maySelf: false, authorizedDepartmentIds: [], authorizedCostCentreIds: [] };
+  return withTransaction((tx) => approvalScope(tx, req.user!));
+}
 
 const router = Router();
+
+/**
+ * p4-writeback: the change was recorded in the write-back outbox by migration 073's triggers, in the
+ * same transaction as the change; this only starts the next write pass now instead of in up to 20 s.
+ * (It replaced requisition/google-sheets.ts, which cleared the whole Requisition tab on every change.)
+ */
+function triggerRequisitionSheetSync(_actor: ReturnType<typeof actorFrom>): void {
+  kickWriteback(); // coalesced: a burst of changes starts one pass a few seconds later
+}
 
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 
@@ -180,17 +205,22 @@ export const listSchema = listQuerySchema.extend({
   storeStatus: csvArray,
   departmentId: csvIdArray,
   requesterId: csvIdArray,
+  requesterUserId: csvArray,
   userId: csvIdArray,
   hodId: csvIdArray,
   machineId: csvIdArray,
   costCentreId: csvIdArray,
   itemId: csvIdArray,
+  /** p17: unit(s) of measure — requisitions with a line in one of them; the quantity totals per unit count only those lines. */
+  uomId: csvIdArray,
   dateFrom: dateStr.optional(),
   dateTo: dateStr.optional(),
   /** `mine` | `hod-pending` | `store-queue` | omitted (everything the caller may view). */
   view: z.enum(['mine', 'hod-pending', 'store-queue']).optional(),
   /** The requisitions the requisition KPIs count: every one but cancelled. */
   excludeCancelled: z.enum(['true', 'false']).optional(),
+  /** Owner, 2-Dec (common filters): requisition number contains. */
+  docNo: containsText,
 });
 
 export const LIST_FROM = `
@@ -199,28 +229,48 @@ export const LIST_FROM = `
   LEFT JOIN users ru ON ru.id = h.requester_user_id
   LEFT JOIN lookups d ON d.id = h.department_id`;
 
-export function buildFilter(q: z.infer<typeof listSchema>, userId: number): SqlBuilder {
+export function buildFilter(q: z.infer<typeof listSchema>, userId: number, decider: ApprovalScope | DeciderScope = 'NONE'): SqlBuilder {
   const b = new SqlBuilder();
   b.addIn('h.status', q.status);
   if (q.excludeCancelled === 'true') b.addRaw("h.status <> 'CANCELLED'");
   b.addIn('b.hod_status', q.hodStatus);
   b.addIn('b.store_status', q.storeStatus);
   b.addIn('h.department_id', q.departmentId);
-  b.addIn('h.requester_user_id', q.userId || q.requesterId);
+  if (q.requesterUserId && q.requesterUserId.length > 0) {
+    const positiveIds = q.requesterUserId.map(Number).filter((n) => n > 0);
+    const nonNumeric = q.requesterUserId.filter((s) => isNaN(Number(s)));
+    if (positiveIds.length > 0) {
+      const p = b.push(positiveIds);
+      b.addRaw(`(h.requester_user_id = ANY(${p}) OR EXISTS (SELECT 1 FROM users ru WHERE ru.id = ANY(${p}) AND lower(btrim(COALESCE(h.employee_name, ''))) = lower(btrim(ru.employee_name))))`);
+    }
+    if (nonNumeric.length > 0) {
+      const p = b.push(nonNumeric.map((s) => `%${s.toLowerCase()}%`));
+      b.addRaw(`(lower(COALESCE(h.employee_name, '')) LIKE ANY(${p}))`);
+    }
+  } else if (q.requesterId && q.requesterId.length > 0) {
+    b.addIn('h.requester_user_id', q.requesterId);
+  }
+  if (q.userId && q.userId.length > 0) {
+    b.addIn('h.created_by', q.userId);
+  }
   b.addIn('h.hod_user_id', q.hodId);
   b.addIn('h.machine_id', q.machineId);
   b.addIn('h.cost_centre_id', q.costCentreId);
   b.add('h.requisition_date >= ?', q.dateFrom);
   b.add('h.requisition_date <= ?', q.dateTo);
+  addContains(b, 'h.requisition_no', q.docNo);
   if (q.itemId && q.itemId.length > 0) {
     const p = b.push(q.itemId);
     b.addRaw(`EXISTS (SELECT 1 FROM requisition_lines l WHERE l.requisition_id = h.id AND l.item_id = ANY(${p}))`);
   }
+  if (q.uomId && q.uomId.length > 0) {
+    const p = b.push(q.uomId);
+    b.addRaw(`EXISTS (SELECT 1 FROM requisition_lines l WHERE l.requisition_id = h.id AND l.uom_id = ANY(${p}))`);
+  }
   if (q.view === 'mine') {
     b.add('h.requester_user_id = ?', userId);
   } else if (q.view === 'hod-pending') {
-    b.add('h.hod_user_id = ?', userId);
-    b.addRaw("h.status = 'PENDING_APPROVAL'");
+    b.addRaw(viewerMayDecideSql(decider, (v) => b.push(v), userId));
   } else if (q.view === 'store-queue') {
     b.addRaw("h.status IN ('APPROVED','PARTIALLY_ISSUED')");
   }
@@ -242,18 +292,21 @@ router.get(
   validateQuery(listSchema),
   asyncHandler(async (req, res) => {
     const q = parsedQuery<z.infer<typeof listSchema>>(res);
-    const b = buildFilter(q, req.user!.id);
+    const decider = await requisitionDeciderScope(req);
+    const b = buildFilter(q, req.user!.id, decider);
 
     const totalRow = await queryOne<{ n: string }>(`SELECT COUNT(*) AS n ${LIST_FROM} ${b.where()}`, b.params);
     const total = Number(totalRow?.n ?? 0);
     const order = resolveSort(q, SORTABLE, 'requisitionDate');
     const limit = b.push(q.pageSize);
     const offset = b.push(offsetOf(q));
+    const viewerMayDecide = viewerMayDecideSql(decider, (v) => b.push(v), req.user!.id);
 
     const rows = await query(
       `SELECT h.id, h.requisition_no, h.requisition_date, h.status,
               h.employee_name, h.employee_code, h.department_name, h.hod_name, h.machine_id, h.cost_centre_id,
-              h.requester_user_id, h.hod_user_id,
+              h.requester_user_id, h.hod_user_id, h.created_by,
+              ${viewerMayDecide} AS viewer_may_decide,
               cc.name AS cost_centre_name, m.name AS machine_name,
               b.hod_status, b.store_status,
               b.line_count, b.total_requested_qty, b.total_issued_qty, b.total_pending_qty, b.total_excess_qty,
@@ -273,10 +326,24 @@ router.get(
         LIMIT ${limit} OFFSET ${offset}`,
       b.params,
     );
+    // p17: each row's quantities per unit of measure (uom_totals: requestedQty, issuedQty,
+    // pendingQty); under a unit filter only the lines in those units.
+    const ids = rows.map((r) => Number(r.id));
+    const unit = q.uomId?.length ? ' AND lb.uom_id = ANY($2)' : '';
+    const rowUom = ids.length === 0 ? new Map<number, UomTotal[]>() : await docTotalsByUom(
+      'lb.requisition_id', 'lb.uom_id',
+      { requestedQty: 'lb.requested_qty', issuedQty: 'lb.issued_qty', pendingQty: 'lb.pending_qty' },
+      `FROM v_requisition_line_balance lb WHERE lb.requisition_id = ANY($1)${unit}`, unit ? [ids, q.uomId] : [ids],
+    );
+    for (const r of rows) r.uom_totals = rowUom.get(Number(r.id)) ?? [];
 
-    const cb = buildFilter({ ...q, status: undefined, hodStatus: undefined, storeStatus: undefined }, req.user!.id);
-    const tb = buildFilter(q, req.user!.id);
-    const [statusCounts, hodStatusCounts, storeStatusCounts, totalsRow] = await Promise.all([
+    const cb = buildFilter({ ...q, status: undefined, hodStatus: undefined, storeStatus: undefined }, req.user!.id, decider);
+    const tb = buildFilter(q, req.user!.id, decider);
+    // p17: the quantity totals per unit of measure, over the lines of the listed requisitions
+    // (under a unit filter, only the lines in those units).
+    const ub = buildFilter(q, req.user!.id, decider);
+    const unitScope = q.uomId?.length ? ` AND lb.uom_id = ANY(${ub.push(q.uomId)})` : '';
+    const [statusCounts, hodStatusCounts, storeStatusCounts, totalsRow, byUom] = await Promise.all([
       query<{ status: string; n: string }>(`SELECT h.status, COUNT(*) AS n ${LIST_FROM} ${cb.where()} GROUP BY h.status`, cb.params),
       query<{ hod_status: string; n: string }>(`SELECT b.hod_status, COUNT(*) AS n ${LIST_FROM} ${cb.where()} GROUP BY b.hod_status`, cb.params),
       query<{ store_status: string; n: string }>(`SELECT b.store_status, COUNT(*) AS n ${LIST_FROM} ${cb.where()} GROUP BY b.store_status`, cb.params),
@@ -299,6 +366,9 @@ router.get(
          ${tb.where()}`,
         tb.params,
       ),
+      totalsByUom('lb.uom_id', {
+        requestedQty: 'lb.requested_qty', issuedQty: 'lb.issued_qty', pendingQty: 'lb.pending_qty', excessQty: 'lb.excess_qty',
+      }, `${LIST_FROM} JOIN v_requisition_line_balance lb ON lb.requisition_id = h.id${unitScope} ${ub.where()}`, ub.params),
     ]);
 
     sendPage(res, rows, total, q.page, q.pageSize, {
@@ -312,12 +382,35 @@ router.get(
         totalIssuedQty: Number(totalsRow?.total_issued_qty ?? 0),
         totalPendingQty: Number(totalsRow?.total_pending_qty ?? 0),
         totalExcessQty: Number(totalsRow?.total_excess_qty ?? 0),
+        byUom,
       },
     });
   }),
 );
 
 /* ── Detail ─────────────────────────────────────────────────────────────────── */
+
+/* ── GET /requisitions/stock-availability?itemIds=1,2 — Live Available Stock for the form ──────
+ * Read now from the database (no cache): live stock, what approved requisitions still hold, what is
+ * available, and whether the Zero Live Stock restriction blocks the item. */
+const availabilitySchema = z.object({
+  itemIds: z.string().trim().regex(/^\d+(,\d+)*$/, 'Comma-separated item ids.'),
+});
+router.get(
+  '/stock-availability',
+  requireAnyPermission('requisition.create', 'requisition.view', 'requisition.issue'),
+  asyncHandler(async (req, res) => {
+    const { itemIds } = availabilitySchema.parse(req.query);
+    const ids = itemIds.split(',').map(Number).slice(0, 200);
+    const result = await withTransaction(async (tx) => {
+      const ruleOn = await zeroStockRestrictionOn(tx);
+      const avail = await itemAvailability(tx, ids, { ruleOn });
+      return { ruleOn, items: [...avail.values()] };
+    });
+    res.set('Cache-Control', 'no-store');
+    sendOk(res, result, { message: ZERO_STOCK_MESSAGE, readAt: new Date().toISOString() });
+  }),
+);
 
 router.get(
   '/:id',
@@ -350,16 +443,17 @@ router.get(
       `SELECT v.*, u.code AS uom_code, u.name AS uom_name, l.remarks, i.live_stock_qty AS available_stock,
               COALESCE(
                 NULLIF(i.standard_rate, 0),
-                (SELECT gl.rate FROM grn_lines gl WHERE gl.item_id = l.item_id AND gl.rate > 0 ORDER BY gl.id DESC LIMIT 1)
+                -- the latest GRN rate: a line removed from its GRN (migration 147) keeps its rate but is not a receipt
+                (SELECT gl.rate FROM grn_lines gl WHERE gl.item_id = l.item_id AND gl.rate > 0 AND gl.voided_at IS NULL ORDER BY gl.id DESC LIMIT 1)
               ) AS estimated_rate,
               CASE
                 WHEN COALESCE(
                   NULLIF(i.standard_rate, 0),
-                  (SELECT gl.rate FROM grn_lines gl WHERE gl.item_id = l.item_id AND gl.rate > 0 ORDER BY gl.id DESC LIMIT 1)
+                  (SELECT gl.rate FROM grn_lines gl WHERE gl.item_id = l.item_id AND gl.rate > 0 AND gl.voided_at IS NULL ORDER BY gl.id DESC LIMIT 1)
                 ) IS NOT NULL
                 THEN ROUND(l.requested_qty * COALESCE(
                   NULLIF(i.standard_rate, 0),
-                  (SELECT gl.rate FROM grn_lines gl WHERE gl.item_id = l.item_id AND gl.rate > 0 ORDER BY gl.id DESC LIMIT 1)
+                  (SELECT gl.rate FROM grn_lines gl WHERE gl.item_id = l.item_id AND gl.rate > 0 AND gl.voided_at IS NULL ORDER BY gl.id DESC LIMIT 1)
                 ), 2)
                 ELSE NULL
               END AS estimated_value
@@ -373,8 +467,9 @@ router.get(
     );
 
     const approvals = await query(
-      `SELECT a.id, a.action, a.reason, a.from_status, a.to_status, a.created_at,
-              u.employee_name AS actor_name, u.employee_id AS actor_code
+      `SELECT a.id, a.action, a.reason, a.from_status, a.to_status, a.created_at, a.actor_user_id, a.actor_basis,
+              COALESCE(a.actor_name, u.employee_name) AS actor_name,
+              COALESCE(a.actor_employee_id, u.employee_id) AS actor_code
          FROM requisition_approvals a
          LEFT JOIN users u ON u.id = a.actor_user_id
         WHERE a.requisition_id = $1
@@ -409,7 +504,28 @@ router.get(
       [id],
     );
 
-    sendOk(res, { ...header, lines, approvals, issues });
+    // Whether THIS viewer may approve / reject / return it, and why not (domain/requisition-approval.ts).
+    const scope = await withTransaction((tx) => approvalScope(tx, req.user!));
+    const refusal = decisionRefusal(
+      {
+        requester_user_id: header.requester_user_id as number | null,
+        created_by: header.created_by as number | null,
+        department_id: header.department_id as number | null,
+        cost_centre_id: header.cost_centre_id as number | null,
+        hod_user_id: header.hod_user_id as number | null,
+      },
+      req.user!.id,
+      scope,
+    );
+    const pending = header.status === 'PENDING_APPROVAL';
+    sendOk(res, {
+      ...header, lines, approvals, issues,
+      viewerMayDecide: pending && refusal === null,
+      viewerDecisionBlockedReason: !pending ? null
+        : refusal === 'SELF' ? SELF_APPROVAL_MESSAGE
+          : refusal === 'WRONG_DEPARTMENT' ? WRONG_DEPARTMENT_MESSAGE
+            : refusal === 'NOT_APPROVER' ? NOT_APPROVER_MESSAGE : null,
+    });
   }),
 );
 
@@ -417,7 +533,7 @@ router.get(
 
 const requisitionLineSchema = z.object({
   itemId: z.coerce.number().int().positive({ message: 'Select an item.' }),
-  requestedQty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Requested quantity must be greater than zero.'),
+  requestedQty: lineQtySchema('Requested quantity'),
   remarks: z.string().trim().max(500).default(''),
   rate: z.union([z.number(), z.string()]).nullable().optional(),
   estimatedRate: z.union([z.number(), z.string()]).nullable().optional(),
@@ -432,6 +548,8 @@ const requisitionSchema = z.object({
   lines: z.array(requisitionLineSchema).min(1, 'Add at least one item line.'),
   /** When true, immediately submits for HOD approval after saving. */
   submit: z.boolean().default(false),
+  /** PUT: the updated_at the edit form was filled from (domain/edit-version.ts). */
+  expectedUpdatedAt: expectedUpdatedAtSchema,
 });
 
 type RequisitionBody = z.infer<typeof requisitionSchema>;
@@ -448,6 +566,14 @@ async function writeRequisitionLines(tx: Queryable, requisitionId: number, lines
   }
   const inactive = items.filter((i) => !i.is_active).map((i) => i.item_code);
   if (inactive.length > 0) throw BusinessRuleError(`These items are inactive and cannot be requisitioned: ${inactive.join(', ')}.`);
+  // Whole-number units take whole quantities when requested (domain/quantity-input.ts, lines F15).
+  const units = await itemUnitCodes(tx, itemIds);
+  assertWholeUnitQuantities(lines.map((l, i) => ({
+    field: `lines.${i}.requestedQty`, lineNo: i + 1, itemCode: itemMap.get(l.itemId)!.item_code, qty: l.requestedQty, unitCode: units.get(l.itemId),
+  })));
+  // Zero Live Stock restriction (setting requisition.restrict_zero_stock, ON by default): only the
+  // lines whose item has no Live Available Stock are refused, each named (domain/requisition-stock.ts).
+  await assertRequisitionStock(tx, lines);
 
   let mainGroupNames = new Map<number, string>();
   const groupIds = [...new Set(items.map((i) => i.main_group_id).filter((v): v is number => v != null))];
@@ -470,6 +596,7 @@ async function writeRequisitionLines(tx: Queryable, requisitionId: number, lines
       ],
     );
   }
+  await assertDocumentTotalsFit(tx, 'requisition', requisitionId);
 }
 
 router.post(
@@ -480,11 +607,7 @@ router.post(
   asyncHandler(async (req, res) => {
     const body = req.body as RequisitionBody;
     const userId = req.user!.id;
-    const canCreateOnBehalf =
-      req.user?.roles?.includes('ADMIN') ||
-      req.user?.roles?.includes('SUPER_ADMIN') ||
-      req.user?.roles?.includes('STORE') ||
-      req.user?.isSuperAdmin;
+    const canCreateOnBehalf = canRaiseOnBehalf(req);
     const effectiveRequesterId = body.requesterUserId && canCreateOnBehalf ? body.requesterUserId : userId;
     const when = body.requisitionDate ? new Date(`${body.requisitionDate}T00:00:00`) : new Date();
 
@@ -549,6 +672,7 @@ router.post(
       return header.id;
     });
 
+    triggerRequisitionSheetSync(actorFrom(req));
     sendCreated(res, await queryOne('SELECT * FROM requisition_headers WHERE id = $1', [id]));
   }),
 );
@@ -592,22 +716,35 @@ router.put(
 
     const before = await queryOne<{
       requisition_no: string; status: RequisitionStatus; department_id: number | null;
-      requester_user_id: number | null; hod_user_id: number | null;
+      requester_user_id: number | null; hod_user_id: number | null; requisition_date: unknown;
     }>(
-      'SELECT requisition_no, status, department_id, requester_user_id, hod_user_id FROM requisition_headers WHERE id = $1', [id],
+      'SELECT requisition_no, status, department_id, requester_user_id, hod_user_id, requisition_date FROM requisition_headers WHERE id = $1', [id],
     );
     if (!before) throw NotFoundError('Requisition');
     assertOwnRequisition(req, before);
     assertRequisitionEditable(before.status, before.requisition_no);
+    // The edit form's Date is saved (the PUT used to drop it); absent keeps the stored date.
+    const requisitionDate = body.requisitionDate ?? toDateOnly(before.requisition_date);
 
     await withTransaction(async (tx) => {
-      await tx.query('SELECT id FROM requisition_headers WHERE id = $1 FOR UPDATE', [id]);
+      // Under the row lock: the status it is saved from, and no save by someone else since the form loaded it.
+      const locked = await txQueryOne<{ status: RequisitionStatus; updated_at: unknown }>(
+        tx, 'SELECT status, updated_at FROM requisition_headers WHERE id = $1 FOR UPDATE', [id],
+      );
+      if (!locked) throw NotFoundError('Requisition');
+      assertRequisitionEditable(locked.status, before.requisition_no);
+      assertUnchangedSince(locked.updated_at, body.expectedUpdatedAt, `Requisition ${before.requisition_no}`);
 
-      const status: RequisitionStatus = body.submit ? 'PENDING_APPROVAL' : before.status;
-      if (body.submit) assertRequisitionTransition(before.status, 'PENDING_APPROVAL');
+      const status: RequisitionStatus = body.submit ? 'PENDING_APPROVAL' : locked.status;
+      if (body.submit) assertRequisitionTransition(locked.status, 'PENDING_APPROVAL');
       // Re-resolve the HOD at (re)submission time — a department's mapping
       // may have changed since this draft/returned document was first raised.
       const { hodUserId, hodName } = body.submit ? await resolveHod(tx, before.department_id) : { hodUserId: undefined, hodName: undefined };
+
+      // The new lines are written BEFORE the status changes: the submit trigger (074) checks the
+      // lines saved at that moment, so writing them after refused a resubmit over a zero-stock
+      // line this very edit had removed, with a message naming no line on the form.
+      await writeRequisitionLines(tx, id, body.lines);
 
       // Two separate statements, not one with an optional fragment: the old
       // single statement numbered its parameters for the "submit" case only, so
@@ -621,36 +758,36 @@ router.put(
               SET machine_id = $2, cost_centre_id = $3, remarks = $4, status = $5,
                   hod_user_id = $7, hod_name = $8,
                   submitted_at = COALESCE(submitted_at, $6), submitted_by = COALESCE(submitted_by, $9),
-                  updated_at = now(), updated_by = $9
+                  requisition_date = $10, updated_at = now(), updated_by = $9
             WHERE id = $1`,
           [id, body.machineId ?? null, body.costCentreId ?? null, body.remarks, status,
-           new Date().toISOString(), hodUserId, hodName, userId],
+           new Date().toISOString(), hodUserId, hodName, userId, requisitionDate],
         );
       } else {
         await tx.query(
           `UPDATE requisition_headers
               SET machine_id = $2, cost_centre_id = $3, remarks = $4, status = $5,
-                  updated_at = now(), updated_by = $6
+                  requisition_date = $7, updated_at = now(), updated_by = $6
             WHERE id = $1`,
-          [id, body.machineId ?? null, body.costCentreId ?? null, body.remarks, status, userId],
+          [id, body.machineId ?? null, body.costCentreId ?? null, body.remarks, status, userId, requisitionDate],
         );
       }
-
-      await writeRequisitionLines(tx, id, body.lines);
 
       await auditIn(tx, {
         actor: actorFrom(req), action: body.submit ? 'SUBMIT' : 'UPDATE', entity: 'requisition',
         entityId: id, entityLabel: before.requisition_no,
-        before, after: { status, lineCount: body.lines.length },
+        before: { ...before, requisition_date: toDateOnly(before.requisition_date) },
+        after: { status, requisitionDate, lineCount: body.lines.length },
       });
       if (body.submit) {
         await txQuery(tx,
           `INSERT INTO requisition_approvals (requisition_id, action, actor_user_id, from_status, to_status)
            VALUES ($1,'SUBMIT',$2,$3,'PENDING_APPROVAL')`,
-          [id, userId, before.status]);
+          [id, userId, locked.status]);
       }
     });
 
+    triggerRequisitionSheetSync(actorFrom(req));
     sendOk(res, await queryOne('SELECT * FROM requisition_headers WHERE id = $1', [id]));
   }),
 );
@@ -686,8 +823,9 @@ function transitionRoute(path: string, opts: TransitionOptions): void {
         const header = await txQueryOne<{
           id: number; requisition_no: string; status: RequisitionStatus;
           requester_user_id: number; hod_user_id: number | null; department_id: number | null;
+          cost_centre_id: number | null; created_by: number | null;
         }>(
-          tx, 'SELECT id, requisition_no, status, requester_user_id, hod_user_id, department_id FROM requisition_headers WHERE id = $1 FOR UPDATE', [id],
+          tx, 'SELECT id, requisition_no, status, requester_user_id, hod_user_id, department_id, cost_centre_id, created_by FROM requisition_headers WHERE id = $1 FOR UPDATE', [id],
         );
         if (!header) throw NotFoundError('Requisition');
         // Submit / reopen / cancel are the raiser's own actions (the HOD-only
@@ -695,25 +833,26 @@ function transitionRoute(path: string, opts: TransitionOptions): void {
         if (!opts.hodOnly) assertOwnRequisition(req, header);
         assertNotAlready('Requisition', header.requisition_no, header.status, opts.to);
         assertRequisitionTransition(header.status, opts.to);
-
-        // Wrong HOD must not approve/reject/return (Rule: HOD approval
-        // security) — only the SPECIFIC department's mapped HOD, or a Super
-        // Admin override, exactly like Indent's self-approval exception.
-        if (opts.hodOnly && !req.user!.isSuperAdmin && header.hod_user_id !== userId) {
-          throw AuthorizationError(
-            header.hod_user_id
-              ? 'You are not the authorised HOD for this requisition\'s department.'
-              : 'This requisition\'s department has no HOD configured — an administrator must set one.',
+        if (opts.action === 'SUBMIT') {
+          // Zero Live Stock restriction: a draft saved earlier (or while the rule was OFF) is checked
+          // again when it is submitted.
+          const submitLines = await txQuery<{ item_id: number }>(
+            tx, 'SELECT item_id FROM requisition_lines WHERE requisition_id = $1 ORDER BY line_no, id', [id],
           );
+          await assertRequisitionStock(tx, submitLines.map((l) => ({ itemId: Number(l.item_id) })));
         }
 
-        // Self-approval: the SAME explicit-permission policy as Indent — a
-        // Super Admin MAY approve their own requisition; an ordinary HOD
-        // (even if they hold requisition.approve generally) may not,
-        // regardless of write permissions elsewhere.
-        const isSelfApproval = opts.action === 'APPROVE' && header.requester_user_id === userId;
-        if (isSelfApproval && !req.user!.isSuperAdmin) {
-          throw BusinessRuleError('You cannot approve a requisition you raised yourself. Another authorised HOD must action it.');
+        // Approve / reject / return (department-wise HOD scoping, P3):
+        let approverBasisUsed: string | null = null;
+        let selfDecision = false;
+        if (opts.hodOnly) {
+          const scope = await approvalScope(tx, req.user!);
+          const refusal = decisionRefusal(header, userId, scope);
+          if (refusal === 'SELF') throw BusinessRuleError(opts.action === 'APPROVE' ? SELF_APPROVAL_MESSAGE : SELF_DECISION_MESSAGE);
+          if (refusal === 'WRONG_DEPARTMENT') throw AuthorizationError(WRONG_DEPARTMENT_MESSAGE);
+          if (refusal === 'NOT_APPROVER') throw AuthorizationError(NOT_APPROVER_MESSAGE);
+          approverBasisUsed = scope.basis;
+          selfDecision = isOwnRequisition(header, userId) && scope.maySelf;
         }
 
         // Unapprove (APPROVE -> REJECTED via this same REJECT route, or a
@@ -759,10 +898,13 @@ function transitionRoute(path: string, opts: TransitionOptions): void {
           `UPDATE requisition_headers SET status = $2, ${setClause}, updated_at = $3, updated_by = $4 WHERE id = $1`,
           params,
         );
+        // The decision record: who (name and employee ID as they were), when, what and why.
         await txQuery(tx,
-          `INSERT INTO requisition_approvals (requisition_id, action, actor_user_id, reason, from_status, to_status)
-           VALUES ($1,$2,$3,$4,$5,$6)`,
-          [id, opts.action, userId, reason ?? null, header.status, opts.to],
+          `INSERT INTO requisition_approvals (requisition_id, action, actor_user_id, reason, from_status, to_status,
+                                              actor_name, actor_employee_id, actor_basis)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [id, opts.action, userId, reason ?? null, header.status, opts.to,
+           req.user!.employeeName, req.user!.employeeId, approverBasisUsed],
         );
 
         await auditIn(tx, {
@@ -770,15 +912,18 @@ function transitionRoute(path: string, opts: TransitionOptions): void {
           entity: 'requisition', entityId: id, entityLabel: header.requisition_no,
           before: { status: header.status, ...(hod ? { hodUserId: header.hod_user_id } : {}) },
           after: {
-            status: opts.to, actorUserId: userId, requesterUserId: header.requester_user_id, selfApproval: isSelfApproval,
+            status: opts.to, actorUserId: userId, actorEmployeeId: req.user!.employeeId, actorName: req.user!.employeeName,
+            requesterUserId: header.requester_user_id, ...(approverBasisUsed ? { approverBasis: approverBasisUsed } : {}),
+            ...(selfDecision ? { selfDecision: true } : {}),
             ...(hod ? { hodUserId: hod.hodUserId } : {}),
           },
-          message: reason ?? (isSelfApproval ? 'Self-approved by an authorised Super Admin.' : null),
+          message: reason ?? null,
         });
 
         return { requisitionNo: header.requisition_no, from: header.status, to: opts.to };
       });
 
+      triggerRequisitionSheetSync(actorFrom(req));
       sendOk(res, { ...result, message: `Requisition ${result.requisitionNo} is now ${result.to.replace(/_/g, ' ').toLowerCase()}.` });
     }),
   );
@@ -786,10 +931,126 @@ function transitionRoute(path: string, opts: TransitionOptions): void {
 
 transitionRoute('/:id/submit', { action: 'SUBMIT', to: 'PENDING_APPROVAL', permission: 'requisition.create' });
 transitionRoute('/:id/approve', { action: 'APPROVE', to: 'APPROVED', permission: 'requisition.approve', hodOnly: true });
-transitionRoute('/:id/reject', { action: 'REJECT', to: 'REJECTED', permission: 'requisition.approve', reasonRequired: true, hodOnly: true });
-transitionRoute('/:id/return', { action: 'RETURN', to: 'RETURNED', permission: 'requisition.approve', reasonRequired: true, hodOnly: true });
+transitionRoute('/:id/reject', { action: 'REJECT', to: 'REJECTED', permission: 'requisition.approve', hodOnly: true });
+transitionRoute('/:id/return', { action: 'RETURN', to: 'RETURNED', permission: 'requisition.approve', hodOnly: true });
 transitionRoute('/:id/reopen', { action: 'REOPEN', to: 'DRAFT', permission: 'requisition.edit' });
-transitionRoute('/:id/cancel', { action: 'CANCEL', to: 'CANCELLED', permission: 'requisition.edit', reasonRequired: true });
+transitionRoute('/:id/cancel', { action: 'CANCEL', to: 'CANCELLED', permission: 'requisition.edit' });
+
+/* ── Line short-close / reopen (p3-invsync, docs/CLOSE_LOGIC_REQUISITION.md) ───────────────
+   A line the store will not issue in full is short-closed with a reason: its remaining
+   quantity stops being pending, the issued part stays issued. The requisition is complete
+   (CLOSED) once every line is issued in full or short-closed; while any line is still
+   pending it stays open (APPROVED / PARTIALLY_ISSUED) with that pending quantity visible.
+   Reopening a short-closed line (also with a reason) makes its balance pending again and
+   reopens a CLOSED requisition. Both need the Store issue right or the HOD approval right;
+   both are recorded in the Document History (the reason with them) and the audit trail. */
+
+const lineReasonSchema = z.object({
+  reason: z.string().trim().max(500).optional().default(''),
+});
+
+/** Who may raise a requisition for another employee (Requested By): the Store, an administrator. */
+export function canRaiseOnBehalf(req: Request): boolean {
+  const u = req.user;
+  if (!u) return false;
+  if (u.isSuperAdmin) return true;
+  if (u.permissions.has('requisition.issue') || u.permissions.has('user.admin')) return true;
+  return ['ADMIN', 'SUPER_ADMIN', 'STORE', 'STORE_USER'].some((r) => u.roles?.includes(r));
+}
+
+for (const kind of ['short-close', 'reopen'] as const) {
+  router.post(
+    `/:id/lines/:lineId/${kind}`,
+    requireAnyPermission('requisition.issue', 'requisition.approve'),
+    validateBody(lineReasonSchema),
+    asyncHandler(async (req, res) => {
+      const id = idParam(req);
+      const lineId = idParam(req, 'lineId');
+      const { reason } = req.body as z.infer<typeof lineReasonSchema>;
+      const userId = req.user!.id;
+
+      const result = await withTransaction(async (tx) => {
+        const header = await txQueryOne<{ id: number; requisition_no: string; status: RequisitionStatus; hod_user_id: number | null }>(
+          tx, 'SELECT id, requisition_no, status, hod_user_id FROM requisition_headers WHERE id = $1 FOR UPDATE', [id],
+        );
+        if (!header) throw NotFoundError('Requisition');
+        // The Store (requisition.issue) may close or reopen any line; an approver only on a requisition routed
+        // to them (every employee holds requisition.approve, as anyone may be an HOD).
+        const u = req.user!;
+        const isItsHod = header.hod_user_id != null && Number(header.hod_user_id) === Number(u.id);
+        if (!u.isSuperAdmin && !u.permissions.has('requisition.issue') && !isItsHod) {
+          throw AuthorizationError('Only the Store or the HOD of this requisition can short-close or reopen its lines.');
+        }
+        const line = await txQueryOne<{
+          line_no: number; item_code: string; short_closed_at: string | null; short_closed_qty: string | null;
+          pending_qty: string; issued_qty: string; approved_qty: string | null; line_status: string;
+        }>(
+          tx,
+          `SELECT rl.line_no, rl.item_code, rl.short_closed_at, rl.short_closed_qty,
+                  v.pending_qty, v.issued_qty, v.approved_qty, v.line_status
+             FROM requisition_lines rl
+             JOIN v_requisition_line_balance v ON v.requisition_line_id = rl.id
+            WHERE rl.id = $1 AND rl.requisition_id = $2`,
+
+          [lineId, id],
+        );
+        // The requisition row is locked above (FOR UPDATE): issues, reversals and these actions queue behind it.
+        if (!line) throw NotFoundError('Requisition line');
+        const label = `Line ${line.line_no} (${line.item_code}) of ${header.requisition_no}`;
+
+        // The reason rides with every history row this change writes (the line's, and the
+        // requisition's own close or reopen).
+        await setHistoryReason(tx, reason);
+
+        if (kind === 'short-close') {
+          if (!['APPROVED', 'PARTIALLY_ISSUED'].includes(header.status)) {
+            throw BusinessRuleError(
+              `${header.requisition_no} is ${header.status.replace(/_/g, ' ').toLowerCase()}: only an approved requisition with quantity still to issue can have a line short-closed.`,
+            );
+          }
+          if (line.short_closed_at) throw BusinessRuleError(`${label} is already short-closed.`);
+          if (!dec(line.pending_qty).greaterThan(0)) {
+            throw BusinessRuleError(`${label} has nothing pending to short-close (${line.line_status.replace(/_/g, ' ').toLowerCase()}).`);
+          }
+          await tx.query(
+            `UPDATE requisition_lines
+                SET short_closed_qty = $2, short_closed_at = now(), short_closed_by = $3, short_close_reason = $4, updated_at = now()
+              WHERE id = $1`,
+            [lineId, toQty(line.pending_qty), userId, reason],
+          );
+        } else {
+          if (!line.short_closed_at) throw BusinessRuleError(`${label} is not short-closed.`);
+          if (!['APPROVED', 'PARTIALLY_ISSUED', 'FULLY_ISSUED', 'CLOSED'].includes(header.status)) {
+            throw BusinessRuleError(`${header.requisition_no} is ${header.status.replace(/_/g, ' ').toLowerCase()} and cannot be reopened.`);
+          }
+          await tx.query(
+            `UPDATE requisition_lines
+                SET short_closed_qty = NULL, short_closed_at = NULL, short_closed_by = NULL, short_close_reason = NULL, updated_at = now()
+              WHERE id = $1`,
+            [lineId],
+          );
+        }
+        const status = await recomputeRequisitionStatus(tx, id, userId);
+        await auditIn(tx, {
+          actor: actorFrom(req), action: kind === 'short-close' ? 'CLOSE' : 'REOPEN',
+          entity: 'requisition', entityId: id, entityLabel: header.requisition_no,
+          before: { status: header.status, line: line.line_no, shortClosedQty: line.short_closed_qty, pendingQty: line.pending_qty },
+          after: { status: status.to, line: line.line_no, shortClosed: kind === 'short-close' },
+          message: `${kind === 'short-close' ? 'Short-closed' : 'Reopened'} ${label}. Reason: ${reason}`,
+        });
+        return { requisitionNo: header.requisition_no, lineNo: line.line_no, status: status.to };
+      });
+
+      triggerRequisitionSheetSync(actorFrom(req));
+      sendOk(res, {
+        ...result,
+        message: `Line ${result.lineNo} of ${result.requisitionNo} ${kind === 'short-close' ? 'short-closed' : 'reopened'}; ` +
+          `the requisition is now ${result.status.replace(/_/g, ' ').toLowerCase()}.`,
+      });
+    }),
+  );
+}
+
 
 /* ── DELETE (drafts only) ───────────────────────────────────────────────────── */
 
@@ -812,6 +1073,7 @@ router.delete(
       await auditIn(tx, { actor: actorFrom(req), action: 'DELETE', entity: 'requisition', entityId: id, entityLabel: req_.requisition_no, before: req_ });
       await tx.query('DELETE FROM requisition_headers WHERE id = $1', [id]);
     });
+    triggerRequisitionSheetSync(actorFrom(req));
     sendOk(res, { deleted: true, message: `Draft requisition ${req_.requisition_no} has been deleted.` });
   }),
 );
@@ -820,7 +1082,7 @@ router.delete(
 
 const issueLineSchema = z.object({
   requisitionLineId: z.coerce.number().int().positive(),
-  issueQty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Issue quantity must be greater than zero.'),
+  issueQty: lineQtySchema('Issue quantity'),
   /**
    * The line's issued quantity as the issue dialog showed it. When it no longer
    * matches, the issue is refused with 409: the dialog was stale, or this is the
@@ -834,7 +1096,8 @@ const issueLineSchema = z.object({
     .optional(),
   mlnAllocations: z.array(z.object({
     mlnNo: z.string().trim().min(1),
-    qty: z.union([z.number(), z.string()]).refine((v) => Number(v) > 0, 'Allocation quantity must be greater than zero.'),
+    // Split from the issue quantity by the MLN dialog: rounded to 4 decimals (domain/quantity-input.ts).
+    qty: splitQtySchema('Allocation quantity'),
   })).superRefine((list, ctx) => {
     // Each MLN once: every entry is checked against the MLN's balance before this issue,
     // so one MLN listed twice could give more than it holds (domain/stock.ts checks too).
@@ -855,6 +1118,8 @@ const issueLineSchema = z.object({
 const issueSchema = z.object({
   lines: z.array(issueLineSchema).min(1, 'Select at least one line to issue.'),
   remarks: z.string().trim().max(1000).default(''),
+  /** p3-invsync: the employee who receives the material (Employee / Requested By on the Issue form). */
+  receivedByUserId: z.coerce.number().int().positive().nullable().optional(),
 });
 
 router.post(
@@ -874,6 +1139,11 @@ router.post(
         tx, 'SELECT id, requisition_no, status FROM requisition_headers WHERE id = $1 FOR UPDATE', [id],
       );
       if (!header) throw NotFoundError('Requisition');
+      if (header.status === 'CLOSED') {
+        throw BusinessRuleError(
+          `Requisition ${header.requisition_no} is closed: every line is issued or short-closed. Reopen a short-closed line to issue more.`,
+        );
+      }
       if (!REQUISITION_ISSUABLE.has(header.status)) {
         throw BusinessRuleError(
           `Requisition ${header.requisition_no} is ${header.status.replace(/_/g, ' ').toLowerCase()} and is not awaiting store issue. ` +
@@ -881,12 +1151,23 @@ router.post(
         );
       }
 
+      // p3-invsync: who receives the material; by default the requisition's own requester.
+      const receiver = body.receivedByUserId
+        ? await txQueryOne<{ id: number; employee_id: string; employee_name: string }>(
+          tx, 'SELECT id, employee_id, employee_name FROM users WHERE id = $1 AND deleted_at IS NULL', [body.receivedByUserId],
+        )
+        : null;
+      if (body.receivedByUserId && !receiver) {
+        throw ValidationError('The selected employee does not exist.', [{ field: 'receivedByUserId', message: 'Not found.' }]);
+      }
       const issueSlipNo = await nextDocumentNumber(tx, 'ISSUE_SLIP', when);
       const issueHeader = await txQueryOne<{ id: number }>(
         tx,
-        `INSERT INTO requisition_issues (issue_slip_no, requisition_id, issue_date, issue_time, store_user_id, remarks, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$5) RETURNING id`,
-        [issueSlipNo, id, dateStamp(when), timeStamp(), userId, body.remarks],
+        `INSERT INTO requisition_issues (issue_slip_no, requisition_id, issue_date, issue_time, store_user_id, remarks, created_by,
+                                         received_by_user_id, received_by_code, received_by_name)
+         VALUES ($1,$2,$3,$4,$5,$6,$5,$7,$8,$9) RETURNING id`,
+        [issueSlipNo, id, dateStamp(when), timeStamp(), userId, body.remarks,
+          receiver?.id ?? null, receiver?.employee_id ?? null, receiver?.employee_name ?? null],
       );
       if (!issueHeader) throw new Error('Failed to create issue slip.');
 
@@ -899,9 +1180,10 @@ router.post(
         // requisition lines compete for the same item.
         const bal = await txQueryOne<{
           item_id: number; item_code: string; requested_qty: string; issued_qty: string; uom_id: number | null;
+          short_closed_at: string | null;
         }>(
           tx,
-          `SELECT rl.item_id, rl.item_code, rl.requested_qty, rl.uom_id,
+          `SELECT rl.item_id, rl.item_code, rl.requested_qty, rl.uom_id, rl.short_closed_at,
                   COALESCE((SELECT SUM(ril.issue_qty) FROM requisition_issue_lines ril
                               JOIN requisition_issues ri ON ri.id = ril.requisition_issue_id
                              WHERE ril.requisition_line_id = rl.id AND ri.status = 'POSTED'), 0) AS issued_qty
@@ -910,6 +1192,9 @@ router.post(
         );
         if (!bal) {
           throw ValidationError(`Line ${i + 1}: not a valid line on this requisition.`, [{ field: `lines.${i}.requisitionLineId`, message: 'Not found.' }]);
+        }
+        if (bal.short_closed_at) {
+          throw BusinessRuleError(`Line ${i + 1} (${bal.item_code}) is short-closed. Reopen the line before issuing against it.`);
         }
         // A stale or repeated issue (expectedIssuedQty, issueLineSchema). Checked
         // under the line lock and inside the transaction, so the slip and any line
@@ -963,6 +1248,7 @@ router.post(
       return { requisitionNo: header.requisition_no, issueSlipNo, status: newStatus, issueId: issueHeader.id };
     });
 
+    triggerRequisitionSheetSync(actorFrom(req));
     sendCreated(res, { ...result, message: `Issue slip ${result.issueSlipNo} created against ${result.requisitionNo}.` });
   }),
 );
@@ -975,7 +1261,7 @@ router.post(
    reversed, from where it can be cancelled. */
 
 const reverseIssueSchema = z.object({
-  reason: z.string().trim().min(5, 'Give the reason for reversing (at least 5 characters).').max(500),
+  reason: z.string().trim().max(500).optional().default(''),
 });
 
 router.post(
@@ -1010,9 +1296,10 @@ router.post(
         issue_qty: string;
         item_code: string;
         mln_allocations: any;
+        requisition_line_id: number;
       }>(
         tx,
-        `SELECT ril.item_id, ril.uom_id, ril.issue_qty, rl.item_code, ril.mln_allocations
+        `SELECT ril.item_id, ril.uom_id, ril.issue_qty, rl.item_code, ril.mln_allocations, ril.requisition_line_id
            FROM requisition_issue_lines ril
            JOIN requisition_lines rl ON rl.id = ril.requisition_line_id
           WHERE ril.requisition_issue_id = $1
@@ -1032,6 +1319,8 @@ router.post(
             issueDate: today,
             userId,
             mlnAllocations: Array.isArray(allocs) ? allocs : undefined,
+            requisitionLineId: Number(l.requisition_line_id),
+            reason,
           });
       }
       await tx.query(
@@ -1057,6 +1346,7 @@ router.post(
       };
     });
 
+    triggerRequisitionSheetSync(actorFrom(req));
     sendOk(res, {
       ...result,
       message: `Issue slip ${result.issueSlipNo} reversed; ${result.returnedLines} line(s) returned to stock. ` +
@@ -1065,153 +1355,46 @@ router.post(
   }),
 );
 
-/* ── Print — one document, two ways to consume it (mirrors PO/GRN) ──────────── */
-/* The HTML goes out with a policy that lets it run and load nothing (core/html.ts). */
+/* ── Print-view / PDF / Excel (p2-docs) ───────────────────────────────────────
+   The final soft-copy Requisition Slip and Material Issue Slip: one model from the database (modules/documents),
+   rendered as the preview, the PDF and the Excel copy. Previewing needs the view
+   right; the PDF and the Excel copy are printable copies and need the print right. */
 
 router.get(
   '/:id/print-view',
   requirePermission('requisition.view'),
-  asyncHandler(async (req, res) => {
-    const id = idParam(req);
-    const doc = await buildRequisitionDocument(id);
-    sendPrintDocument(res, renderRequisitionDocumentHtml(doc));
-  }),
+  asyncHandler(async (req, res) => { await sendDocumentHtml(res, 'requisition', idParam(req)); }),
 );
 
 router.get(
   '/:id/pdf',
-  requirePermission('requisition.view'),
-  asyncHandler(async (req, res) => {
-    const id = idParam(req);
-    const doc = await buildRequisitionDocument(id);
-    const html = renderRequisitionDocumentHtml(doc);
-    const browser = await chromium.launch();
-    try {
-      const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'networkidle' });
-      const pdf = await page.pdf({ format: 'A4', printBackground: true, margin: { top: '14mm', bottom: '16mm', left: '12mm', right: '12mm' } });
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', attachmentDisposition(doc.requisition_no, 'pdf'));
-      res.send(pdf);
-    } finally {
-      await browser.close();
-    }
-  }),
+  requirePermission('requisition.view', 'requisition.print'),
+  asyncHandler(async (req, res) => { await sendDocumentPdf(req, res, 'requisition', idParam(req)); }),
+);
+
+router.get(
+  '/:id/xlsx',
+  requirePermission('requisition.view', 'requisition.print'),
+  asyncHandler(async (req, res) => { await sendDocumentXlsx(req, res, 'requisition', idParam(req)); }),
 );
 
 router.get(
   '/issues/:issueId/print-view',
   requirePermission('requisition.view'),
-  asyncHandler(async (req, res) => {
-    const issueId = idParam(req, 'issueId');
-    const doc = await buildIssueSlipDocument(issueId);
-    sendPrintDocument(res, renderIssueSlipHtml(doc));
-  }),
+  asyncHandler(async (req, res) => { await sendDocumentHtml(res, 'issue-slip', idParam(req, 'issueId')); }),
 );
 
 router.get(
   '/issues/:issueId/pdf',
-  requirePermission('requisition.view'),
-  asyncHandler(async (req, res) => {
-    const issueId = idParam(req, 'issueId');
-    const doc = await buildIssueSlipDocument(issueId);
-    const html = renderIssueSlipHtml(doc);
-    const browser = await chromium.launch();
-    try {
-      const page = await browser.newPage();
-      await page.setContent(html, { waitUntil: 'networkidle' });
-      const pdf = await page.pdf({ format: 'A4', printBackground: true, margin: { top: '14mm', bottom: '16mm', left: '12mm', right: '12mm' } });
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', attachmentDisposition(doc.issue_slip_no, 'pdf'));
-      res.send(pdf);
-    } finally {
-      await browser.close();
-    }
-  }),
+  requirePermission('requisition.view', 'requisition.print'),
+  asyncHandler(async (req, res) => { await sendDocumentPdf(req, res, 'issue-slip', idParam(req, 'issueId')); }),
 );
 
-async function buildRequisitionDocument(id: number) {
-  const header = await queryOne<Record<string, unknown>>(
-    `SELECT h.*, cc.name AS cost_centre_name, m.name AS machine_name, hb.hod_status, hb.store_status
-       FROM requisition_headers h
-       JOIN v_requisition_header_balance hb ON hb.requisition_id = h.id
-       LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
-       LEFT JOIN lookups m ON m.id = h.machine_id
-      WHERE h.id = $1`,
-    [id],
-  );
-  if (!header) throw NotFoundError('Requisition');
-  const lines = await query<Record<string, unknown>>(
-    `SELECT v.line_no, v.item_code, v.item_description, v.main_group_name, u.code AS uom_code,
-            v.requested_qty, v.issued_qty, v.pending_qty
-       FROM requisition_lines l
-       JOIN v_requisition_line_balance v ON v.requisition_line_id = l.id
-       LEFT JOIN lookups u ON u.id = l.uom_id
-      WHERE l.requisition_id = $1
-      ORDER BY l.line_no`,
-    [id],
-  );
-  const companyMap = await loadCompanySettings();
-  const h = header as Record<string, string>;
-  return {
-    requisition_no: h.requisition_no, requisition_date: h.requisition_date,
-    employee_name: h.employee_name, employee_code: h.employee_code, department_name: h.department_name,
-    hod_name: h.hod_name, machine_name: h.machine_name as string | null, cost_centre_name: h.cost_centre_name as string | null,
-    status: h.status, hod_status: h.hod_status, store_status: h.store_status, remarks: h.remarks,
-    lines: lines.map((l) => ({
-      line_no: Number(l.line_no), item_code: String(l.item_code), item_description: String(l.item_description),
-      main_group_name: String(l.main_group_name ?? ''), uom_code: l.uom_code as string | null,
-      requested_qty: String(l.requested_qty), issued_qty: String(l.issued_qty), pending_qty: String(l.pending_qty),
-    })),
-    company: companyMap,
-  };
-}
-
-
-async function buildIssueSlipDocument(issueId: number) {
-  const header = await queryOne<Record<string, unknown>>(
-    `SELECT i.*, h.requisition_no, h.employee_name, h.employee_code, h.department_name, h.hod_name,
-            m.name AS machine_name, cc.name AS cost_centre_name,
-            su.employee_name AS store_user_name, xu.employee_name AS reversed_by_name
-       FROM requisition_issues i
-       JOIN requisition_headers h ON h.id = i.requisition_id
-       LEFT JOIN lookups m ON m.id = h.machine_id
-       LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
-       LEFT JOIN users su ON su.id = i.store_user_id
-       LEFT JOIN users xu ON xu.id = i.reversed_by
-      WHERE i.id = $1`,
-    [issueId],
-  );
-  if (!header) throw NotFoundError('Issue slip');
-  const lines = await query<Record<string, unknown>>(
-    `SELECT ril.*, rl.item_code, rl.item_description, u.code AS uom_code, it.live_stock_qty AS available_stock
-       FROM requisition_issue_lines ril
-       JOIN requisition_lines rl ON rl.id = ril.requisition_line_id
-       LEFT JOIN lookups u ON u.id = ril.uom_id
-       LEFT JOIN items it ON it.id = ril.item_id
-      WHERE ril.requisition_issue_id = $1
-      ORDER BY ril.id`,
-    [issueId],
-  );
-  const h = header as Record<string, string>;
-  return {
-    issue_slip_no: h.issue_slip_no, issue_date: h.issue_date, requisition_no: h.requisition_no,
-    employee_name: h.employee_name, employee_code: h.employee_code, department_name: h.department_name,
-    hod_name: h.hod_name, machine_name: h.machine_name as string | null, cost_centre_name: h.cost_centre_name as string | null,
-    store_user_name: h.store_user_name,
-    reversal: h.status === 'REVERSED'
-      ? { at: (header.reversed_at as string | null) ?? null, by: (header.reversed_by_name as string | null) ?? null, reason: h.reversal_reason }
-      : null,
-    lines: lines.map((l) => ({
-      item_code: String(l.item_code), item_description: String(l.item_description), uom_code: l.uom_code as string | null,
-      requested_qty_snapshot: String(l.requested_qty_snapshot), previously_issued_qty: String(l.previously_issued_qty),
-      issue_qty: String(l.issue_qty),
-      total_issued_qty: toQty(dec(String(l.previously_issued_qty)).plus(dec(String(l.issue_qty)))),
-      available_stock: l.available_stock as string | null,
-    })),
-    company: await loadCompanySettings(),
-  };
-}
+router.get(
+  '/issues/:issueId/xlsx',
+  requirePermission('requisition.view', 'requisition.print'),
+  asyncHandler(async (req, res) => { await sendDocumentXlsx(req, res, 'issue-slip', idParam(req, 'issueId')); }),
+);
 
 /* ── Dashboard summary — backs the Requisition dashboard cards (Rule: HOD ─────
    Status / Store Status are independent; cards below read the SAME derived
@@ -1223,7 +1406,7 @@ router.get(
   validateQuery(listSchema.partial()),
   asyncHandler(async (req, res) => {
     const q = parsedQuery<Partial<z.infer<typeof listSchema>>>(res);
-    const b = buildFilter(q as z.infer<typeof listSchema>, req.user!.id);
+    const b = buildFilter(q as z.infer<typeof listSchema>, req.user!.id, await requisitionDeciderScope(req));
     const whereClause = b.where();
 
     const myB = buildFilter({ ...q, userId: undefined, requesterId: undefined } as z.infer<typeof listSchema>, req.user!.id);

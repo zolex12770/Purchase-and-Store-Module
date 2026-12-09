@@ -30,6 +30,15 @@ export async function runDownload(fetchFile: () => Promise<void>, report: (err: 
 export type Download = (path: string, fallbackName: string, failureTitle?: string) => Promise<boolean>;
 
 /**
+ * A list's export (GET /io/export/:dataset): the list's own query string, the format, and for
+ * "Export selected" the ticked records' ids (the server applies them with the filters).
+ */
+export function listExportPath(dataset: string, format: string, query: string, ids?: readonly (string | number)[]): string {
+  const own = query.replace(/^\?/, '');
+  return `/io/export/${dataset}?format=${format}${own ? `&${own}` : ''}${ids && ids.length > 0 ? `&ids=${ids.join(',')}` : ''}`;
+}
+
+/**
  * `download(path, name)` saves the file the authenticated GET returns, or shows why it
  * could not (a refusal as a warning, anything else as an error), and resolves to whether
  * the file was saved.

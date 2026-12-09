@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { api, downloadFile, qs, ApiError, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
+import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
 import { useFilters } from '../../lib/useFilters';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
@@ -37,6 +38,7 @@ import { useSubmitOnce, isOutcomeUnknown } from '../../lib/submission';
 import { CategoryWorkspaceView, describeSync, type InventoryCategoryKey } from './CategoryWorkspaceView';
 import { StockMovementDecisionView } from './StockMovementDecisionView';
 import { StockAsOf } from '../../components/health/DataStatusBadge';
+import { AdvancedFilters, type AdvancedField, type AdvancedValues } from '../../components/AdvancedFilters';
 import { useIsDataAdmin } from '../../components/health/useDataStatus';
 
 /* ── Type Interfaces ────────────────────────────────────────────────────────── */
@@ -199,6 +201,27 @@ interface RequisitionQueueRow {
   available_stock_qty: string;
 }
 
+interface MlnLotRow {
+  id: number;
+  mln_no: string;
+  grn_id: number;
+  grn_no: string;
+  grn_date: string;
+  item_id: number;
+  item_code: string;
+  item_description: string;
+  uom_code: string;
+  received_qty: string;
+  issued_qty: string;
+  balance_qty: string;
+  location: string;
+  batch_no: string;
+  supplier_name: string;
+  qc_status: string;
+  grn_status: string;
+  category: string;
+}
+
 interface AutoIndentRow {
   id: number;
   item_id: number;
@@ -268,6 +291,56 @@ const CATEGORY_TONES: Record<string, 'neutral' | 'success' | 'warning' | 'info'>
   WIP: 'neutral',
 };
 
+/** p3-invsync: the Store Requisition Queue's advanced filters. */
+const REQ_QUEUE_FIELDS: AdvancedField[] = [
+  { key: 'requisitionNo', label: 'Requisition no.', placeholder: 'Starts with…' },
+  { key: 'itemCode', label: 'Item code', placeholder: 'Starts with…' },
+  { key: 'requester', label: 'Requested by', placeholder: 'Name or code' },
+  { key: 'department', label: 'Department', placeholder: 'Department' },
+  {
+    key: 'category', label: 'Stock group', type: 'select',
+    options: [{ value: 'GENERAL', label: 'General' }, { value: 'RM', label: 'RM' }, { value: 'FG', label: 'FG' }, { value: 'TRADING', label: 'Trading' }, { value: 'WIP', label: 'WIP' }],
+  },
+  { key: 'dateFrom', label: 'Requisition from', type: 'date' },
+  { key: 'dateTo', label: 'Requisition to', type: 'date' },
+];
+
+/** p3-invsync: the Stock Movement Ledger's advanced filters — each on what a ledger row holds. */
+const LEDGER_FIELDS: AdvancedField[] = [
+  { key: 'itemCode', label: 'Item code', placeholder: 'Starts with…' },
+  { key: 'referenceNo', label: 'Document no. (GRN / issue / slip)', placeholder: 'Starts with…' },
+  { key: 'mln', label: 'MLN / lot no.', placeholder: 'Starts with…' },
+  { key: 'poNo', label: 'PO no.', placeholder: 'Starts with…' },
+  { key: 'indentNo', label: 'Indent no.', placeholder: 'Starts with…' },
+  { key: 'supplier', label: 'Supplier', placeholder: 'Supplier name' },
+  { key: 'direction', label: 'Inward / outward', type: 'select', options: [{ value: 'IN', label: 'Inward' }, { value: 'OUT', label: 'Outward' }] },
+  { key: 'location', label: 'Location / store', placeholder: 'Location' },
+  { key: 'employee', label: 'Posted by (employee)', placeholder: 'Name or ID' },
+  { key: 'dateFrom', label: 'From date', type: 'date' },
+  { key: 'dateTo', label: 'To date', type: 'date' },
+];
+
+const STOCK_FIELDS: AdvancedField[] = [
+  { key: 'itemCode', label: 'Item code', placeholder: 'Starts with…' },
+  { key: 'dateFrom', label: 'From date', type: 'date' },
+  { key: 'dateTo', label: 'To date', type: 'date' },
+];
+
+const ADJUSTMENT_FIELDS: AdvancedField[] = [
+  { key: 'dateFrom', label: 'From date', type: 'date' },
+  { key: 'dateTo', label: 'To date', type: 'date' },
+];
+
+const MLN_FIELDS: AdvancedField[] = [
+  { key: 'mlnNo', label: 'MLN / Lot no.', placeholder: 'Starts with…' },
+  { key: 'itemCode', label: 'Item code', placeholder: 'Starts with…' },
+  { key: 'batchNo', label: 'Batch no.', placeholder: 'Batch…' },
+  { key: 'location', label: 'Location', placeholder: 'Location…' },
+  { key: 'status', label: 'Stock status', type: 'select', options: [{ value: 'ALL', label: 'All lots' }, { value: 'IN_STOCK', label: 'In stock (> 0)' }, { value: 'EXHAUSTED', label: 'Exhausted (0)' }] },
+  { key: 'dateFrom', label: 'Inward from', type: 'date' },
+  { key: 'dateTo', label: 'Inward to', type: 'date' },
+];
+
 /** The tabs that open a category workspace (CategoryWorkspaceView). */
 const CATEGORY_TABS = ['rm', 'fg', 'wip', 'trading', 'general'];
 
@@ -309,6 +382,10 @@ const PAGE_INFO: Record<string, { title: string; subtitle: string; businessSubti
   ledger: {
     title: 'Stock Movement Ledger',
     subtitle: 'Complete chronological audit trail of inward receipts, store issues and adjustments',
+  },
+  mln: {
+    title: 'MLN / Lot Register',
+    subtitle: 'Material Lot Number (MLN) register with batch, location, receipt date and FIFO availability',
   },
   adjustments: {
     title: 'Physical Count Adjustments',
@@ -352,6 +429,9 @@ export default function InventoryStockPage() {
   const [stockSearch, setStockSearch] = useState('');
   const [stockCategory, setStockCategory] = useState<string>(initialCategory);
   const [stockStatusFilter, setStockStatusFilter] = useState('ALL');
+  const [stockAdv, setStockAdv] = useState<AdvancedValues>({});
+  const [stockSortBy, setStockSortBy] = useState<string | undefined>(undefined);
+  const [stockSortDir, setStockSortDir] = useState<'asc' | 'desc'>('asc');
 
   // Movement Ledger
   const [ledgerPage, setLedgerPage] = useState(1);
@@ -359,11 +439,16 @@ export default function InventoryStockPage() {
   const [ledgerSearch, setLedgerSearch] = useState('');
   const [ledgerCategory, setLedgerCategory] = useState<string>('ALL');
   const [ledgerTxnType, setLedgerTxnType] = useState<string>('');
+  const [ledgerSortBy, setLedgerSortBy] = useState<string | undefined>(undefined);
+  const [ledgerSortDir, setLedgerSortDir] = useState<'asc' | 'desc'>('desc');
+  // p3-invsync: the ledger's advanced filters (server-side, combinable)
+  const [ledgerAdv, setLedgerAdv] = useState<AdvancedValues>({});
 
   // Adjustments
   const [adjPage, setAdjPage] = useState(1);
   const [adjPageSize, setAdjPageSize] = useState(25);
   const [adjSearch, setAdjSearch] = useState('');
+  const [adjAdv, setAdjAdv] = useState<AdvancedValues>({});
   const [isAdjModalOpen, setIsAdjModalOpen] = useState(false);
   const [adjItemSearch, setAdjItemSearch] = useState('');
   // The item only: its book stock is loaded when the modal opens (adjBookStock below).
@@ -387,6 +472,15 @@ export default function InventoryStockPage() {
   const [adjMode, setAdjMode] = useState<'TARGET' | 'DELTA'>('TARGET');
   const [reversingAdj, setReversingAdj] = useState<AdjustmentRow | null>(null);
   const [reverseReason, setReverseReason] = useState('');
+
+  // MLN / Lot Register
+  const [mlnPage, setMlnPage] = useState(1);
+  const [mlnPageSize, setMlnPageSize] = useState(25);
+  const [mlnSearch, setMlnSearch] = useState('');
+  const [mlnCategory, setMlnCategory] = useState<string>('ALL');
+  const [mlnAdv, setMlnAdv] = useState<AdvancedValues>({});
+  const [mlnSortBy, setMlnSortBy] = useState<string | undefined>(undefined);
+  const [mlnSortDir, setMlnSortDir] = useState<'asc' | 'desc'>('desc');
 
   // Requisition Queue
   const [reqQueueSearch, setReqQueueSearch] = useState('');
@@ -421,7 +515,10 @@ export default function InventoryStockPage() {
     mainGroupId: filters.mainGroupId,
     itemTypeId: filters.itemTypeId,
     itemId: filters.itemId,
+    uomId: filters.uomId,
     hodId: filters.hodId,
+    ...(stockSortBy ? { sortBy: stockSortBy, sortDir: stockSortDir } : {}),
+    ...stockAdv,
   };
 
   const { data: stockData, isLoading: stockLoading } = useQuery({
@@ -451,8 +548,11 @@ export default function InventoryStockPage() {
     search: ledgerSearch || undefined,
     category: ledgerCategory !== 'ALL' ? ledgerCategory : undefined,
     txnType: ledgerTxnType || undefined,
+    uomId: filters.uomId,
     fromDate: filters.dateFrom,
     toDate: filters.dateTo,
+    ...(ledgerSortBy ? { sortBy: ledgerSortBy, sortDir: ledgerSortDir } : {}),
+    ...ledgerAdv,
   };
 
   const { data: ledgerData, isLoading: ledgerLoading } = useQuery({
@@ -478,12 +578,40 @@ export default function InventoryStockPage() {
     search: adjSearch || undefined,
     fromDate: filters.dateFrom,
     toDate: filters.dateTo,
+    ...adjAdv,
   };
 
   const { data: adjData, isLoading: adjLoading } = useQuery({
     queryKey: ['inventory-adjustments', adjParams],
     queryFn: () => api.getWithMeta<AdjustmentRow[], PageMeta>(`/inventory/adjustments${qs(adjParams)}`),
     enabled: currentTab === 'adjustments',
+  });
+
+  // 5. MLN / Lot Register
+  const mlnParams = {
+    page: mlnPage,
+    pageSize: mlnPageSize,
+    search: mlnSearch || undefined,
+    category: mlnCategory !== 'ALL' ? mlnCategory : undefined,
+    ...(mlnSortBy ? { sortBy: mlnSortBy, sortDir: mlnSortDir } : {}),
+    ...mlnAdv,
+  };
+
+  const { data: mlnData, isLoading: mlnLoading } = useQuery({
+    queryKey: ['inventory-mln', mlnParams],
+    queryFn: () =>
+      api.getWithMeta<
+        MlnLotRow[],
+        PageMeta & {
+          summary?: {
+            totalMlns: number;
+            totalReceivedQty: number;
+            totalIssuedQty: number;
+            totalBalanceQty: number;
+          };
+        }
+      >(`/inventory/mln-lots${qs(mlnParams)}`),
+    enabled: currentTab === 'mln',
   });
 
   // Items search for adjustment modal
@@ -517,10 +645,12 @@ export default function InventoryStockPage() {
     setAdjActualCount((c) => countAfterBookRead(c, adjCountTyped, adjBookStock));
   }, [adjItemId, adjBookStock, adjCountTyped]);
 
-  // 5. Requisition Queue
+  // 5. Requisition Queue (p3-invsync: its advanced filters are applied by the server, around the queue's
+  // own availability order, so an item's available stock still counts every earlier claim on it)
+  const [reqQueueAdv, setReqQueueAdv] = useState<AdvancedValues>({});
   const { data: reqQueueData, isLoading: reqQueueLoading } = useQuery({
-    queryKey: ['inventory-requisition-queue'],
-    queryFn: () => api.get<RequisitionQueueRow[]>('/inventory/requisition-queue'),
+    queryKey: ['inventory-requisition-queue', reqQueueAdv],
+    queryFn: () => api.get<RequisitionQueueRow[]>(`/inventory/requisition-queue${qs(reqQueueAdv)}`),
     enabled: currentTab === 'requisition-queue',
   });
 
@@ -703,6 +833,16 @@ export default function InventoryStockPage() {
       toast.success('Movement ledger exported successfully.');
     } catch (err) {
       toast.fromError(err, 'Failed to export ledger CSV');
+    }
+  };
+
+  const exportMlnXlsx = async () => {
+    try {
+      const q = qs({ ...mlnParams, page: undefined, pageSize: undefined });
+      await downloadFile(`/inventory/mln-lots/export${q}`, `mln_lots_${mlnCategory.toLowerCase()}_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toast.success('MLN lot register exported successfully.');
+    } catch (err) {
+      toast.fromError(err, 'Failed to export MLN lot register');
     }
   };
 
@@ -1269,16 +1409,31 @@ export default function InventoryStockPage() {
       align: 'right',
       locked: true,
       render: (r) => {
+        // p7-del: Admin-only permanent delete of the suggestion (renders nothing for anyone else).
+        const permanentDelete = (
+          <PermanentDeleteButton type="auto-indent" id={r.id} docNo={`AUTO-${r.id}`}
+                                 invalidate={[['auto-indents'], ['auto-indents-stats']]} size="sm" />
+        );
         if (r.status === 'CONVERTED') {
-          return r.indent_id !== null ? (
-            <Link to={`/indents/${r.indent_id}`} className="btn btn-ghost btn-sm">
-              <FileText size={13} aria-hidden /> View Indent
-            </Link>
-          ) : null;
+          return (
+            <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
+              {r.indent_id !== null && (
+                <Link to={`/indents/${r.indent_id}`} className="btn btn-ghost btn-sm">
+                  <FileText size={13} aria-hidden /> View Indent
+                </Link>
+              )}
+              {permanentDelete}
+            </div>
+          );
         }
 
         if (r.status === 'REJECTED') {
-          return <span className="cell-muted" style={{ fontSize: 'var(--text-xs)' }}>Closed</span>;
+          return (
+            <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
+              <span className="cell-muted" style={{ fontSize: 'var(--text-xs)' }}>Closed</span>
+              {permanentDelete}
+            </div>
+          );
         }
 
         return (
@@ -1331,8 +1486,93 @@ export default function InventoryStockPage() {
                 Convert to Indent
               </Button>
             )}
+            {permanentDelete}
           </div>
         );
+      },
+    },
+  ];
+
+  // 6. MLN Lots Columns
+  const mlnColumns: Column<MlnLotRow>[] = [
+    {
+      key: 'mln_no',
+      header: 'MLN / Lot No.',
+      width: '140px',
+      render: (r) => <span className="cell-code font-medium">{r.mln_no}</span>,
+    },
+    {
+      key: 'grn_no',
+      header: 'GRN No. & Date',
+      width: '140px',
+      render: (r) => (
+        <div>
+          <Link to={`/grn/${r.grn_id}`} className="cell-code">{r.grn_no}</Link>
+          <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>{formatDate(r.grn_date)}</div>
+        </div>
+      ),
+    },
+    {
+      key: 'item_code',
+      header: 'Item',
+      render: (r) => (
+        <div>
+          <span className="cell-code font-medium">{r.item_code}</span>
+          <div className="cell-strong">{r.item_description}</div>
+          <div className="row" style={{ gap: 6, marginTop: 2, alignItems: 'center' }}>
+            <Badge tone={CATEGORY_TONES[r.category] || 'neutral'} plain>{r.category || 'GENERAL'}</Badge>
+            {r.supplier_name && <span style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>{r.supplier_name}</span>}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: 'batch_location',
+      header: 'Batch & Location',
+      render: (r) => (
+        <div style={{ fontSize: 'var(--text-xs)' }}>
+          {r.batch_no && <div>Batch: <span className="cell-code">{r.batch_no}</span></div>}
+          {r.location && <div style={{ color: 'var(--text-muted)' }}>Loc: {r.location}</div>}
+        </div>
+      ),
+    },
+    {
+      key: 'received_qty',
+      header: 'Received',
+      align: 'right',
+      render: (r) => (
+        <span className="num">{qty(r.received_qty)} {toShortUom(r.uom_code)}</span>
+      ),
+    },
+    {
+      key: 'issued_qty',
+      header: 'Issued',
+      align: 'right',
+      render: (r) => (
+        <span className="num cell-muted">{qty(r.issued_qty)} {toShortUom(r.uom_code)}</span>
+      ),
+    },
+    {
+      key: 'balance_qty',
+      header: 'Balance',
+      align: 'right',
+      render: (r) => {
+        const bal = Number(r.balance_qty || 0);
+        return (
+          <span className="num cell-strong" style={{ color: bal > 0 ? 'var(--brand-700)' : 'var(--text-faint)', fontSize: 'var(--text-sm)' }}>
+            {qty(r.balance_qty)} {toShortUom(r.uom_code)}
+          </span>
+        );
+      },
+    },
+    {
+      key: 'status',
+      header: 'Status',
+      align: 'center',
+      render: (r) => {
+        const bal = Number(r.balance_qty || 0);
+        if (bal <= 0) return <Badge tone="neutral">Exhausted</Badge>;
+        return <Badge tone="success">In Stock</Badge>;
       },
     },
   ];
@@ -1369,6 +1609,12 @@ export default function InventoryStockPage() {
             {currentTab === 'ledger' && can('inventory.export') && (
               <Button variant="secondary" size="sm" icon={<Download size={14} />} onClick={() => void exportLedgerCsv()}>
                 Export Ledger CSV
+              </Button>
+            )}
+
+            {currentTab === 'mln' && can('inventory.export') && (
+              <Button variant="secondary" size="sm" icon={<Download size={14} />} onClick={() => void exportMlnXlsx()}>
+                Export MLN Excel
               </Button>
             )}
 
@@ -1691,6 +1937,17 @@ export default function InventoryStockPage() {
               }
             />
             <CardBody flush>
+              <AdvancedFilters
+                fields={LEDGER_FIELDS}
+                values={ledgerAdv}
+                onApply={(v) => { setLedgerAdv(v); setLedgerPage(1); }}
+                summary={ledgerData?.meta?.summary ? (
+                  <>
+                    Filtered: <strong>{count(ledgerData.meta.summary.totalMovements ?? 0)}</strong> entries · inward{' '}
+                    <strong>{qty(ledgerData.meta.summary.totalInward ?? 0)}</strong> · outward <strong>{qty(ledgerData.meta.summary.totalOutward ?? 0)}</strong>
+                  </>
+                ) : null}
+              />
               <DataTable
                 columns={ledgerColumns}
                 rows={overviewData?.recentMovements || []}
@@ -1837,7 +2094,26 @@ export default function InventoryStockPage() {
               setFilters={setFilters}
               clearFilters={clearFilters}
               activeCount={activeCount}
-              show={['department', 'costCentre', 'hod', 'item', 'mainGroup', 'itemType']}
+              show={['department', 'costCentre', 'hod', 'item', 'uom', 'mainGroup', 'itemType']}
+              sort={{
+                options: [
+                  { value: 'stockStatus', label: 'Alert Status' },
+                  { value: 'itemCode', label: 'Item Code' },
+                  { value: 'itemDescription', label: 'Item Description' },
+                  { value: 'liveStock', label: 'Physical Stock' },
+                  { value: 'availableStock', label: 'Available Stock' },
+                  { value: 'valuation', label: 'Valuation' },
+                  { value: 'department', label: 'Department' },
+                  { value: 'category', label: 'Category' },
+                ],
+                sortBy: stockSortBy ?? 'stockStatus',
+                sortDir: stockSortDir,
+                onChange: (sb, sd) => {
+                  setStockSortBy(sb === 'stockStatus' && (sd ?? 'asc') === 'asc' ? undefined : sb);
+                  setStockSortDir(sd ?? 'asc');
+                  setStockPage(1);
+                },
+              }}
             />
           </div>
 
@@ -1860,11 +2136,20 @@ export default function InventoryStockPage() {
                     <option value="BELOW_REORDER">Below Reorder Level</option>
                     <option value="NORMAL">Healthy Stock</option>
                     <option value="EXCESS">Excess Stock</option>
+                    {/* p3-invsync: on the live quantity itself */}
+                    <option value="AVAILABLE">Available (&gt; 0)</option>
+                    <option value="ZERO_STOCK">Zero stock (= 0)</option>
+                    <option value="NEGATIVE_STOCK">Negative stock (&lt; 0)</option>
                   </Select>
                 </div>
               }
             />
             <CardBody flush>
+              <AdvancedFilters
+                fields={STOCK_FIELDS}
+                values={stockAdv}
+                onApply={(v) => { setStockAdv(v); setStockPage(1); }}
+              />
               <DataTable
                 columns={stockColumns}
                 rows={stockData?.data || []}
@@ -1876,6 +2161,13 @@ export default function InventoryStockPage() {
                   setStockPage(1);
                 }}
                 searchPlaceholder="Search item code, description, HSN…"
+                sortBy={stockSortBy}
+                sortDir={stockSortDir}
+                onSortChange={(sb, sd) => {
+                  setStockSortBy(sb);
+                  setStockSortDir(sd ?? 'asc');
+                  setStockPage(1);
+                }}
                 meta={stockData?.meta}
                 onPageChange={setStockPage}
                 onPageSizeChange={setStockPageSize}
@@ -1935,7 +2227,25 @@ export default function InventoryStockPage() {
               setFilters={setFilters}
               clearFilters={clearFilters}
               activeCount={activeCount}
-              show={['dateRange']}
+              show={['dateRange', 'uom']}
+              sort={{
+                options: [
+                  { value: 'txnDate', label: 'Transaction Date' },
+                  { value: 'itemCode', label: 'Item Code' },
+                  { value: 'txnType', label: 'Movement Type' },
+                  { value: 'referenceNo', label: 'Reference No' },
+                  { value: 'inwardQty', label: 'Inward Qty' },
+                  { value: 'outwardQty', label: 'Outward Qty' },
+                  { value: 'balanceQty', label: 'Balance Qty' },
+                ],
+                sortBy: ledgerSortBy ?? 'txnDate',
+                sortDir: ledgerSortDir,
+                onChange: (sb, sd) => {
+                  setLedgerSortBy(sb === 'txnDate' && (sd ?? 'desc') === 'desc' ? undefined : sb);
+                  setLedgerSortDir(sd ?? 'desc');
+                  setLedgerPage(1);
+                },
+              }}
             />
           </div>
 
@@ -1979,6 +2289,17 @@ export default function InventoryStockPage() {
               }
             />
             <CardBody flush>
+              <AdvancedFilters
+                fields={LEDGER_FIELDS}
+                values={ledgerAdv}
+                onApply={(v) => { setLedgerAdv(v); setLedgerPage(1); }}
+                summary={ledgerData?.meta?.summary ? (
+                  <>
+                    Filtered: <strong>{count(ledgerData.meta.summary.totalMovements ?? 0)}</strong> entries · inward{' '}
+                    <strong>{qty(ledgerData.meta.summary.totalInward ?? 0)}</strong> · outward <strong>{qty(ledgerData.meta.summary.totalOutward ?? 0)}</strong>
+                  </>
+                ) : null}
+              />
               <DataTable
                 columns={ledgerColumns}
                 rows={ledgerData?.data || []}
@@ -1990,6 +2311,13 @@ export default function InventoryStockPage() {
                   setLedgerPage(1);
                 }}
                 searchPlaceholder="Search item code, description, doc ref…"
+                sortBy={ledgerSortBy}
+                sortDir={ledgerSortDir}
+                onSortChange={(sb, sd) => {
+                  setLedgerSortBy(sb);
+                  setLedgerSortDir(sd ?? 'desc');
+                  setLedgerPage(1);
+                }}
                 meta={ledgerData?.meta}
                 onPageChange={setLedgerPage}
                 onPageSizeChange={setLedgerPageSize}
@@ -2027,7 +2355,25 @@ export default function InventoryStockPage() {
               setFilters={setFilters}
               clearFilters={clearFilters}
               activeCount={activeCount}
-              show={['dateRange']}
+              show={['dateRange', 'uom']}
+              sort={{
+                options: [
+                  { value: 'txnDate', label: 'Transaction Date' },
+                  { value: 'itemCode', label: 'Item Code' },
+                  { value: 'txnType', label: 'Movement Type' },
+                  { value: 'referenceNo', label: 'Reference No' },
+                  { value: 'inwardQty', label: 'Inward Qty' },
+                  { value: 'outwardQty', label: 'Outward Qty' },
+                  { value: 'balanceQty', label: 'Balance Qty' },
+                ],
+                sortBy: ledgerSortBy ?? 'txnDate',
+                sortDir: ledgerSortDir,
+                onChange: (sb, sd) => {
+                  setLedgerSortBy(sb === 'txnDate' && (sd ?? 'desc') === 'desc' ? undefined : sb);
+                  setLedgerSortDir(sd ?? 'desc');
+                  setLedgerPage(1);
+                },
+              }}
             />
           </div>
 
@@ -2054,6 +2400,11 @@ export default function InventoryStockPage() {
               }
             />
             <CardBody flush>
+              <AdvancedFilters
+                fields={ADJUSTMENT_FIELDS}
+                values={adjAdv}
+                onApply={(v) => { setAdjAdv(v); setAdjPage(1); }}
+              />
               <DataTable
                 columns={adjColumns}
                 rows={adjData?.data || []}
@@ -2070,6 +2421,110 @@ export default function InventoryStockPage() {
                 onPageSizeChange={setAdjPageSize}
                 emptyTitle="No stock adjustments found"
                 emptyMessage="No physical stock audit adjustments have been posted yet."
+              />
+            </CardBody>
+          </Card>
+        </>
+      )}
+
+      {/* ── MLN / LOT REGISTER TAB ────────────────────────────────────────────── */}
+      {currentTab === 'mln' && (
+        <>
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+              gap: 'var(--sp-3)',
+              marginBottom: 'var(--sp-4)',
+            }}
+          >
+            <StatTile
+              label="Total Material Lots"
+              value={count(mlnData?.meta?.summary?.totalMlns ?? mlnData?.meta?.total ?? 0)}
+              onClick={() => {
+                setMlnCategory('ALL');
+                setMlnPage(1);
+              }}
+            />
+            <StatTile
+              label="Total Received Qty"
+              value={qty(mlnData?.meta?.summary?.totalReceivedQty ?? 0)}
+              tone="info"
+              sub="Total inward quantity on lots"
+            />
+            <StatTile
+              label="Total Issued Qty"
+              value={qty(mlnData?.meta?.summary?.totalIssuedQty ?? 0)}
+              tone="warning"
+              sub="Total issued against lots"
+            />
+            <StatTile
+              label="Total Balance Qty"
+              value={qty(mlnData?.meta?.summary?.totalBalanceQty ?? 0)}
+              tone="success"
+              sub="Remaining lot stock on floor"
+            />
+          </div>
+
+          <Card>
+            <CardHeader
+              title="Material Lot Number (MLN) Register"
+              subtitle="Track lot numbers, GRN inward references, batch identifiers, store locations, and real-time lot balances"
+              actions={
+                <div className="row" style={{ gap: 'var(--sp-2)' }}>
+                  <Select
+                    value={mlnCategory}
+                    onChange={(e) => {
+                      setMlnCategory(e.target.value);
+                      setMlnPage(1);
+                    }}
+                    style={{ width: 160 }}
+                  >
+                    <option value="ALL">All Categories</option>
+                    <option value="GENERAL">General Store</option>
+                    <option value="RM">Raw Material</option>
+                    <option value="FG">Finished Goods</option>
+                    <option value="TRADING">Trading</option>
+                    <option value="WIP">WIP</option>
+                  </Select>
+                </div>
+              }
+            />
+            <CardBody flush>
+              <AdvancedFilters
+                fields={MLN_FIELDS}
+                values={mlnAdv}
+                onApply={(v) => { setMlnAdv(v); setMlnPage(1); }}
+                summary={mlnData?.meta?.summary ? (
+                  <>
+                    Filtered: <strong>{count(mlnData.meta.summary.totalMlns ?? 0)}</strong> lots · balance{' '}
+                    <strong>{qty(mlnData.meta.summary.totalBalanceQty ?? 0)}</strong>
+                  </>
+                ) : null}
+              />
+              <DataTable
+                columns={mlnColumns}
+                rows={mlnData?.data || []}
+                rowKey={(r) => r.id}
+                loading={mlnLoading}
+                search={mlnSearch}
+                onSearchChange={(s) => {
+                  setMlnSearch(s);
+                  setMlnPage(1);
+                }}
+                searchPlaceholder="Search MLN no, item code, GRN no…"
+                sortBy={mlnSortBy}
+                sortDir={mlnSortDir}
+                onSortChange={(sb, sd) => {
+                  setMlnSortBy(sb);
+                  setMlnSortDir(sd ?? 'desc');
+                  setMlnPage(1);
+                }}
+                meta={mlnData?.meta}
+                onPageChange={setMlnPage}
+                onPageSizeChange={setMlnPageSize}
+                emptyTitle="No MLN lots found"
+                emptyMessage="No material lot numbers match the selected criteria or filters."
               />
             </CardBody>
           </Card>
@@ -2155,6 +2610,12 @@ export default function InventoryStockPage() {
                 }
               />
               <CardBody flush>
+                <AdvancedFilters
+                  fields={REQ_QUEUE_FIELDS}
+                  values={reqQueueAdv}
+                  onApply={setReqQueueAdv}
+                  summary={<>Filtered: <strong>{count(filteredQueue.length)}</strong> lines · pending <strong>{qty(filteredQueue.reduce((a, r) => a + Number(r.balance_to_issue || 0), 0))}</strong></>}
+                />
                 <DataTable
                   columns={reqQueueColumns}
                   rows={filteredQueue}
@@ -2529,8 +2990,9 @@ export default function InventoryStockPage() {
                   </div>
                 )}
 
-                <Field label="Adjustment Reason" required>
+                <Field label="Adjustment Reason (optional)">
                   <Select value={adjReason} onChange={(e) => setAdjReason(e.target.value)}>
+                    <option value="">— No reason specified —</option>
                     <option value="Cycle Count Reconciliation">Cycle Count Reconciliation</option>
                     <option value="Damaged in Store / Scrapped">Damaged in Store / Scrapped</option>
                     <option value="Found Unrecorded Physical Stock">Found Unrecorded Physical Stock</option>
@@ -2576,7 +3038,6 @@ export default function InventoryStockPage() {
               </Button>
               <Button
                 variant="danger"
-                disabled={reverseReason.trim().length < 5}
                 loading={reverseAdj.isPending}
                 onClick={() => reverseAdj.submit({ id: reversingAdj.id, reason: reverseReason.trim() })}
               >
@@ -2585,9 +3046,9 @@ export default function InventoryStockPage() {
             </div>
           }
         >
-          <Field label="Why is it being reversed?" required hint="At least 5 characters. Saved in the audit log.">
+          <Field label="Reason for reversal (optional)" hint="Optional — saved in audit log when entered.">
             <Textarea
-              placeholder="e.g. Count was entered against the wrong item"
+              placeholder="Optional — e.g. Count was entered against the wrong item"
               value={reverseReason}
               onChange={(e) => setReverseReason(e.target.value)}
               rows={3}
@@ -2611,7 +3072,6 @@ export default function InventoryStockPage() {
               </Button>
               <Button
                 variant="danger"
-                disabled={!rejectionReason.trim()}
                 loading={rejectMutation.isPending}
                 onClick={() => rejectMutation.mutate({ id: rejectingItem.id, reason: rejectionReason })}
               >
@@ -2620,9 +3080,9 @@ export default function InventoryStockPage() {
             </div>
           }
         >
-          <Field label="Rejection Reason" required>
+          <Field label="Rejection Reason (optional)">
             <Textarea
-              placeholder="State why this automated suggestion is not being ordered (e.g. production stopped, alternate item in stock)…"
+              placeholder="Optional — why this automated suggestion is not being ordered…"
               value={rejectionReason}
               onChange={(e) => setRejectionReason(e.target.value)}
               rows={3}

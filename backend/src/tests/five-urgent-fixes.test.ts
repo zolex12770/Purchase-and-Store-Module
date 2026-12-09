@@ -8,6 +8,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+import { secondApproverToken } from './second-approver.js';
+import { typeLookup } from './type-lookups.js';
 import type { Express } from 'express';
 
 process.env.NODE_ENV = 'test';
@@ -44,6 +46,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   query = db.query as Q;
   app = createApp();
 
@@ -59,8 +63,8 @@ beforeAll(async () => {
     return r.body.data.id as number;
   };
 
-  indentTypeId = await mkLookup('INDENT_TYPE', 'FIX-IT', 'Fix Indent Type');
-  poTypeId = await mkLookup('PO_TYPE', 'FIX-PT', 'Fix PO Type');
+  indentTypeId = await typeLookup('INDENT_TYPE', 'FIX-IT', 'Fix Indent Type');
+  poTypeId = await typeLookup('PO_TYPE', 'FIX-PT', 'Fix PO Type');
   departmentId = await mkLookup('DEPARTMENT', 'FIX-D', 'Fix Department');
   costCentreId = await mkLookup('COST_CENTRE', 'FIX-CC', 'Fix Cost Centre');
 
@@ -186,7 +190,7 @@ describe('Area B: Issued Material Slip After Store Issue', () => {
     expect(reqRes.status).toBe(201);
     const reqId = Number(reqRes.body.data.id);
 
-    await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({});
+    await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({});
 
     const reqData = (await request(app).get(api(`/requisitions/${reqId}`)).set(auth(adminToken))).body.data;
     const reqLineId = reqData.lines[0].requisition_line_id;
@@ -230,10 +234,12 @@ describe('Area C: Optional QC Requirement Checkbox in GRN', () => {
     });
     const itemBId = Number(itemBRes.body.data.id);
 
-    // Receive Item A with manual override qcRequired = false (bypass QC)
+    // Receive Item A with manual override qcRequired = false (bypass QC). Since p3-items
+    // (domain/grn-qc-rule.ts) unticking an item the Item Master marks QC Required is a
+    // waiver: a user who may release QC (the admin here) gives it with a reason.
     const grnA = await request(app).post(api('/grn')).set(auth(adminToken)).send({
       mode: 'DIRECT', supplierId: testSupplierId, post: true,
-      lines: [{ itemId: itemAId, grnQty: '8', rate: '10', qcRequired: false }],
+      lines: [{ itemId: itemAId, grnQty: '8', rate: '10', qcRequired: false, qcOverrideReason: 'Manual bypass (test)' }],
     });
     expect(grnA.status).toBe(201);
     const grnAId = Number(grnA.body.data.id);

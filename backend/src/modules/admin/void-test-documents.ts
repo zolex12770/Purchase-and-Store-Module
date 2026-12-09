@@ -31,11 +31,21 @@ import { dec, toQty } from '../../domain/money.js';
 import { usableQtyOf, appendLedgerOnlyReversal } from '../../domain/stock.js';
 import { recomputeRequisitionStatus } from '../../domain/quantities.js';
 import { auditIn, type AuditActor } from '../../core/audit.js';
-import { ServerError } from '../../core/errors.js';
+import { ConflictError, ServerError } from '../../core/errors.js';
+import { fyDisplay } from '../../domain/financial-year.js';
 
 export const VOID_DOCUMENT_TYPES = ['GRN', 'REQUISITION_ISSUE', 'DIRECT_ISSUE'] as const;
 export type VoidDocumentType = (typeof VOID_DOCUMENT_TYPES)[number];
-export interface VoidDocumentRef { type: VoidDocumentType; number: string }
+export interface VoidDocumentRef {
+  type: VoidDocumentType;
+  number: string;
+  /**
+   * A GRN number is unique only within its financial year (migration 120): when several GRNs carry
+   * `number`, the financial year (YYYY-YY) or the id names the one meant. Ignored for the other types.
+   */
+  financialYear?: string;
+  id?: number;
+}
 
 /** Ledger sum + void must land on live stock this closely (NUMERIC(18,4)). */
 const TOLERANCE = dec('0.0001');
@@ -142,10 +152,31 @@ async function loadDocument(tx: Queryable, ref: VoidDocumentRef, lock: boolean):
   let ledger: LedgerNetRow[] = [];
 
   if (ref.type === 'GRN') {
-    const h = await txQueryOne<{ id: number; status: string; supplier_id: number | null }>(
-      tx, `SELECT id, status, supplier_id FROM grn_headers WHERE grn_no = $1${forUpdate}`, [ref.number],
+    const params: unknown[] = [ref.number];
+    let filter = '';
+    if (ref.financialYear) { params.push(ref.financialYear); filter += ` AND financial_year = $${params.length}`; }
+    if (ref.id != null) { params.push(ref.id); filter += ` AND id = $${params.length}`; }
+    const found = await txQuery<{ id: number; status: string; supplier_id: number | null; financial_year: string; grn_date: string }>(
+      tx,
+      `SELECT id, status, supplier_id, financial_year, grn_date::text AS grn_date FROM grn_headers
+        WHERE grn_no = $1${filter} ORDER BY grn_date, id${forUpdate}`,
+      params,
     );
-    if (!h) { doc.blockers.push(`GRN ${ref.number} was not found.`); return doc; }
+    if (found.length > 1) {
+      // Never one of several silently: the number restarts every 1 April, so two financial years may carry it.
+      const matches = found.map((g) => ({ id: Number(g.id), financialYear: g.financial_year, date: g.grn_date, status: g.status }));
+      throw ConflictError(
+        `${found.length} GRNs carry the number ${ref.number}: `
+          + `${matches.map((m) => `#${m.id} (${fyDisplay(m.financialYear)}, dated ${m.date}, ${m.status})`).join(', ')}. `
+          + 'Name the one meant by its financialYear or id. Nothing was voided.',
+        { number: ref.number, matches },
+      );
+    }
+    const h = found[0];
+    if (!h) {
+      doc.blockers.push(`GRN ${ref.number}${ref.financialYear ? ` of ${fyDisplay(ref.financialYear)}` : ''}${ref.id != null ? ` (#${ref.id})` : ''} was not found.`);
+      return doc;
+    }
     Object.assign(doc, { id: Number(h.id), status: h.status, referenceId: Number(h.id), supplierId: h.supplier_id == null ? null : Number(h.supplier_id) });
     const lines = await txQuery<{
       id: number; item_id: number; item_code: string; uom_id: number | null; grn_qty: string; accepted_qty: string | null;
@@ -264,10 +295,16 @@ export async function planTestDocumentVoid(
   const seen = new Set<string>();
   const documents: VoidDocument[] = [];
   for (const ref of refs) {
-    const key = `${ref.type}|${ref.number}`;
+    const key = `${ref.type}|${ref.number}|${ref.financialYear ?? ''}|${ref.id ?? ''}`;
     if (seen.has(key)) { blockers.push(`${ref.number} is listed more than once.`); continue; }
     seen.add(key);
-    documents.push(await loadDocument(tx, ref, opts.lock));
+    const doc = await loadDocument(tx, ref, opts.lock);
+    // The same document named two ways (by number, and by number and financial year) is still listed twice.
+    if (doc.id != null && documents.some((d) => d.type === doc.type && d.id === doc.id)) {
+      blockers.push(`${ref.number} is listed more than once.`);
+      continue;
+    }
+    documents.push(doc);
   }
   for (const d of documents) blockers.push(...d.blockers);
 

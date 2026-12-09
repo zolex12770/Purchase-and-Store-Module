@@ -26,9 +26,18 @@ export interface FilterState {
   qcStatus?: string[];
   hodStatus?: string[];
   storeStatus?: string[];
+  orderStatus?: string[];
   machineId?: string[];
   requesterId?: string[];
+  requesterUserId?: string[];
   hodId?: string[];
+  uomId?: string[];
+  /** p8: financial year(s) of the document. */
+  fy?: string[];
+  /** Typed filters (FilterBar text pills): document number, item code / description, job worker. */
+  docNo?: string;
+  itemText?: string;
+  jobWorker?: string;
   search?: string;
   page?: number;
   pageSize?: number;
@@ -42,7 +51,10 @@ export interface FilterState {
 const ARRAY_KEYS = new Set([
   'supplierId', 'itemId', 'departmentId', 'costCentreId', 'indentTypeId',
   'poTypeId', 'mainGroupId', 'subMainGroupId', 'itemTypeId', 'userId', 'status',
-  'qcStatus', 'hodStatus', 'storeStatus', 'machineId', 'requesterId', 'hodId',
+  'qcStatus', 'hodStatus', 'storeStatus', 'orderStatus', 'machineId', 'requesterId', 'requesterUserId', 'hodId',
+  'uomId',
+  // p8: financial year(s) of the document ('2025-26,2026-27').
+  'fy',
 ]);
 
 const NUMBER_KEYS = new Set(['page', 'pageSize']);
@@ -116,6 +128,16 @@ export function useFilters(defaults: FilterState = {}) {
   }, [filters]);
 
   return { filters, setFilters, clearFilters, activeCount, queryParams };
+}
+
+/**
+ * The business filters as one string (paging, sort and view aside), in key order: a list resets
+ * its ticked rows when this changes, so a selection never outlives the filters it was made under.
+ */
+export function filterIdentity(filters: FilterState): string {
+  return JSON.stringify(Object.entries(filters)
+    .filter(([k, v]) => !NON_FILTER_KEYS.has(k) && v !== undefined && v !== '' && !(Array.isArray(v) && v.length === 0))
+    .sort(([a], [b]) => a.localeCompare(b)));
 }
 
 /** Builds a link that carries the current filter context into a drill-down. */

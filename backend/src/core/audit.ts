@@ -20,7 +20,14 @@ export type AuditAction =
   | 'ROLE_ASSIGN' | 'PERMISSION_CHANGE' | 'SETTING_CHANGE'
   // Release 1 supplier mapping and store GRN import (r1-contract.md section 4).
   | 'SUPPLIER_HOLDER_CREATE' | 'SUPPLIER_CORRECT' | 'SUPPLIER_CONFIRM_NEW' | 'SUPPLIER_EXCEPTION_DISMISS'
-  | 'SUPPLIER_DEACTIVATE_EMPTIED' | 'SUPPLIER_BULK_CORRECT' | 'SYNC_CREATE_GRN' | 'SYNC_REPAIR';
+  | 'SUPPLIER_DEACTIVATE_EMPTIED' | 'SUPPLIER_BULK_CORRECT' | 'SYNC_CREATE_GRN' | 'SYNC_REPAIR'
+  // Migration 141: an authorised change of a recorded QC decision.
+  | 'QC_DECISION_CHANGE'
+  // Migration 147: an authorised amendment of an approved indent, an issued PO or a posted GRN.
+  | 'AMEND'
+  // p2-auth: password management and two-factor authentication (never with a secret in the row).
+  | 'PASSWORD_RESET_LINK' | 'PASSWORD_FORCE_CHANGE' | 'SESSION_REVOKE' | 'ACCOUNT_UNLOCK'
+  | 'TWO_FACTOR_ENABLE' | 'TWO_FACTOR_DISABLE' | 'TWO_FACTOR_RESET' | 'TWO_FACTOR_RECOVERY_CODES' | 'LOGIN_2FA_FAILED';
 
 export type AuditSource = 'API' | 'GOOGLE_SYNC' | 'IMPORT' | 'SYSTEM';
 
@@ -59,10 +66,15 @@ const SENSITIVE = new Set([
   'confirmPassword', 'refresh_token_hash', 'token', 'secret',
 ]);
 
-function scrub(value: unknown, depth = 0): unknown {
+export function scrub(value: unknown, depth = 0): unknown {
   if (value === undefined) return undefined;
   if (value === null || typeof value !== 'object' || depth > 8) return value;
   if (Array.isArray(value)) return value.map((v) => scrub(v, depth + 1));
+  // A value with its own JSON form (Date -> ISO instant, Decimal -> string, Buffer -> {type,data}) is kept in that
+  // form. Rebuilding it from Object.entries() lost it: PGlite returns DATE/TIMESTAMP columns as Date objects, and every
+  // date in an audit snapshot (e.g. a permanent delete's full row snapshot) was stored as {}.
+  const toJSON = (value as { toJSON?: unknown }).toJSON;
+  if (typeof toJSON === 'function') return scrub(toJSON.call(value), depth + 1);
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
     out[k] = SENSITIVE.has(k) ? '[redacted]' : scrub(v, depth + 1);
@@ -100,6 +112,12 @@ function toParams(entry: AuditEntry): unknown[] {
  */
 export async function auditIn(tx: Queryable, entry: AuditEntry): Promise<void> {
   await txQuery(tx, SQL, toParams(entry));
+}
+
+/** auditIn, answering the new audit_logs row's id (a record that points at its audit snapshot). */
+export async function auditInReturningId(tx: Queryable, entry: AuditEntry): Promise<number> {
+  const rows = await txQuery<{ id: string | number }>(tx, `${SQL} RETURNING id`, toParams(entry));
+  return Number(rows[0]!.id);
 }
 
 /**

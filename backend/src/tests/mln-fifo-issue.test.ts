@@ -22,6 +22,7 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+import { secondApproverToken } from './second-approver.js';
 import type { Express } from 'express';
 
 process.env.NODE_ENV = 'test';
@@ -59,6 +60,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   query = db.query as Q;
   app = createApp();
 
@@ -185,7 +188,7 @@ describe('MLN-wise FIFO & Manual Stock Issue', () => {
     const reqLineId = reqGet.body.data.lines[0].requisition_line_id;
 
     // Approve Requisition
-    const appRes = await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({});
+    const appRes = await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({});
     expect(appRes.status).toBe(200);
 
     // Store Issue 5 pcs with FIFO (no mlnAllocations passed)
@@ -259,7 +262,7 @@ describe('MLN-wise FIFO & Manual Stock Issue', () => {
     const reqGet = await request(app).get(api(`/requisitions/${reqId}`)).set(auth(adminToken));
     const reqLineId = reqGet.body.data.lines[0].requisition_line_id;
 
-    await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({});
+    await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({});
 
     // Issue with manual allocations: MLN-1 = 3, MLN-3 = 2
     const issueRes = await request(app).post(api(`/requisitions/${reqId}/issue`)).set(auth(adminToken)).send({
@@ -310,7 +313,7 @@ describe('MLN-wise FIFO & Manual Stock Issue', () => {
     const reqId = reqCreate.body.data.id;
     const reqGet = await request(app).get(api(`/requisitions/${reqId}`)).set(auth(adminToken));
     const reqLineId = reqGet.body.data.lines[0].requisition_line_id;
-    await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({});
+    await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({});
 
     // A. Over-allocation on single MLN: MLN-3 only has 1 available, asking for 2
     const overAllocRes = await request(app).post(api(`/requisitions/${reqId}/issue`)).set(auth(adminToken)).send({
@@ -421,7 +424,7 @@ describe('MLN-wise FIFO & Manual Stock Issue', () => {
     expect(created.status).toBe(201);
     const reqId = created.body.data.id as number;
     const reqLineId = (await request(app).get(api(`/requisitions/${reqId}`)).set(auth(adminToken))).body.data.lines[0].requisition_line_id as number;
-    expect((await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({})).status).toBe(200);
+    expect((await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({})).status).toBe(200);
     return { reqId, reqLineId };
   };
   const directIssue = (line: Record<string, unknown>) =>

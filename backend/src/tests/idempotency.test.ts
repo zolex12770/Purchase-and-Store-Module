@@ -23,6 +23,8 @@
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import request from 'supertest';
+import { secondApproverToken } from './second-approver.js';
+import { typeLookup } from './type-lookups.js';
 import express, { type Express, type Request, type Response, type NextFunction } from 'express';
 import crypto from 'node:crypto';
 
@@ -91,6 +93,8 @@ beforeAll(async () => {
   await conn.query('CREATE SCHEMA public');
   await runMigrations({ silent: true });
   await seedSystem();
+  // These tests use items without stock; the Zero Live Stock rule (ON by default) is covered by requisition-zero-stock.test.ts.
+  await (await import('../db/index.js')).query("UPDATE app_settings SET value = 'false'::jsonb WHERE key = 'requisition.restrict_zero_stock'");
   query = db.query as Q;
   app = createApp();
   const login = async (id: string, pw: string) => (await request(app).post(api('/auth/login')).send({ employeeId: id, password: pw })).body.data.accessToken as string;
@@ -104,7 +108,7 @@ beforeAll(async () => {
     expect(r.status).toBe(201);
     return r.body.data.id as number;
   };
-  indentTypeId = await mk('INDENT_TYPE', 'IDEM-IT', 'Idempotency Regular');
+  indentTypeId = await typeLookup('INDENT_TYPE', 'IDEM-IT', 'Idempotency Regular');
   departmentId = await mk('DEPARTMENT', 'IDEM-D', 'Idempotency Dept');
   costCentreId = await mk('COST_CENTRE', 'IDEM-CC', 'Idempotency Cost Centre');
   const supplier = await request(app).post(api('/suppliers')).set(auth(adminToken))
@@ -282,7 +286,7 @@ describe('a submission sent twice with one key runs once (S13)', () => {
       .send({ remarks: 'IDEM requisition', submit: true, lines: [{ itemId, requestedQty: '3' }] });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const reqId = created.body.data.id as number;
-    expect((await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(adminToken)).send({})).status).toBe(200);
+    expect((await request(app).post(api(`/requisitions/${reqId}/approve`)).set(auth(await secondApproverToken(app, adminToken))).send({})).status).toBe(200);
     const lineId = (await request(app).get(api(`/requisitions/${reqId}`)).set(auth(adminToken))).body.data.lines[0].requisition_line_id;
 
     const body = { lines: [{ requisitionLineId: lineId, issueQty: '3' }] };

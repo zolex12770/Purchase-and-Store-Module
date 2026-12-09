@@ -121,7 +121,7 @@ export default function Profile() {
       )}
 
       {tab === 'profile' && !forced && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: 'var(--sp-4)' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(360px, 100%), 1fr))', gap: 'var(--sp-4)' }}>
           <Card>
             <CardBody>
               <div className="row" style={{ gap: 'var(--sp-4)', marginBottom: 'var(--sp-5)' }}>

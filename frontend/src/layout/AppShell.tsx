@@ -15,23 +15,27 @@
  */
 import { useState, useEffect, useLayoutEffect, useMemo, useRef, useId, type CSSProperties, type ReactNode } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Search, Bell, ChevronDown, ChevronRight, LogOut, User as UserIcon, KeyRound,
-  PanelLeftClose, PanelLeft, Zap, X, Sun, Moon, Monitor,
+  PanelLeftClose, PanelLeft, X, Sun, Moon, Monitor, CheckCheck,
 } from 'lucide-react';
 import { useAuth } from '../lib/auth';
 import { useTheme, type ThemePreference } from '../lib/theme';
-import { api } from '../lib/api';
+import { api, qs } from '../lib/api';
 import { useSettings } from '../lib/masters';
 import {
   IconButton, MenuList, Popover, Segmented, Tooltip, menuKeyNav, useMenuAutofocus,
   type MenuAction,
 } from '../components/ui';
-import { initials } from '../lib/format';
+import { initials, relativeTime } from '../lib/format';
 import { DataStatusBadge } from '../components/health/DataStatusBadge';
 import { LiveSyncHeaderControl } from '../components/sync/LiveSyncHeaderControl';
+import { PrefetchStatus } from '../components/PrefetchStatus'; // perf: login prefetch progress
+import { FyBadge } from '../components/FyBadge'; // p8: FY badge on Indent / PO / GRN search results
 import { NAV, findActive, isGroup, navAllowed, type NavGroup, type NavItem } from './navModel';
+import { DrillProvider } from '../components/premium/DrillDialog'; // p9
+import { ZolexMark } from '../components/premium/ZolexMark'; // p9
 
 export { PageHeader } from './PageHeader';
 export type { PageAction, Crumb } from './PageHeader';
@@ -117,7 +121,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         }}
       >
         <Link to="/home" className="sidebar-brand" aria-label="ZOLEX home" style={rail ? { justifyContent: 'center', padding: 0 } : undefined}>
-          <span className="brand-mark" aria-hidden><Zap size={17} strokeWidth={2.5} /></span>
+          <span className="brand-mark" aria-hidden><ZolexMark size={20} /></span>
           {!rail && (
             <span style={{ minWidth: 0 }}>
               <span className="brand-word" style={{ display: 'block' }}>ZOLEX</span>
@@ -173,7 +177,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       >
         <TopBar section={active.section} onSignOut={async () => { await signOut(); navigate('/login'); }} />
         <main id="main-content" className="app-content" tabIndex={-1}>
-          {children}
+          {/* p9: one records popup for every premium card, chart and workflow step (useDrill). */}
+          <DrillProvider>{children}</DrillProvider>
         </main>
       </div>
     </div>
@@ -338,12 +343,36 @@ function TopBar({ section, onSignOut }: { section: string | null; onSignOut: () 
       {section && <span className="topbar-section">{section}</span>}
       <GlobalSearch compact={compact} expanded={searching} onExpandedChange={setSearching} />
       <div className="spacer" />
+      <PrefetchStatus compact={compact} />
       <LiveSyncHeaderControl />
       <DataStatusBadge />
+      <ThemeToggle />
       <NotificationBell />
       <div className="divider-v topbar-divider" style={{ height: 24, alignSelf: 'center' }} />
       <UserMenu onSignOut={onSignOut} />
     </header>
+  );
+}
+
+/* ── Header Dark / Light toggle (owner, 2026-12-04) ─────────────────────────
+ * One press flips the theme on screen (a 'system' choice is resolved first) and
+ * the choice is kept in this browser (lib/theme.tsx, localStorage zolex.theme),
+ * so it holds across screens and sign-ins. The account menu keeps the
+ * Light / Dark / System choice. */
+function ThemeToggle() {
+  const { resolved, toggle } = useTheme();
+  const toDark = resolved !== 'dark';
+  const label = toDark ? 'Switch to dark mode' : 'Switch to light mode';
+  return (
+    <IconButton
+      label={label}
+      icon={toDark ? <Moon size={18} /> : <Sun size={18} />}
+      size="md"
+      onClick={toggle}
+      tooltip={label}
+      data-testid="theme-toggle"
+      aria-pressed={!toDark}
+    />
   );
 }
 
@@ -370,6 +399,8 @@ function UserMenu({ onSignOut }: { onSignOut: () => void }) {
     // tab sync (ProfileRoute, audit UI-017).
     { key: 'profile', label: 'My profile', icon: <UserIcon size={16} />, onClick: () => navigate('/profile') },
     { key: 'password', label: 'Change password', icon: <KeyRound size={16} />, onClick: () => navigate('/profile?tab=password') },
+    // p2-auth: the signed-in user's two-factor authentication and recovery codes.
+    { key: 'security', label: 'Security & 2FA', icon: <KeyRound size={16} />, onClick: () => navigate('/security') },
     { key: 'signout', label: 'Sign out', icon: <LogOut size={16} />, onClick: onSignOut, separatorBefore: true },
   ];
 
@@ -401,8 +432,8 @@ function UserMenu({ onSignOut }: { onSignOut: () => void }) {
           <div style={{ fontSize: 'var(--fs-12)', color: 'var(--text-3)', marginTop: 1 }}>Employee ID {user?.employeeId}</div>
           {(user?.roles?.length ?? 0) > 0 && (
             <div className="row" style={{ gap: 4, marginTop: 8, flexWrap: 'wrap' }}>
-              {(user?.roles ?? []).map((r) => (
-                <span key={r} className="chip chip-neutral" style={{ textTransform: 'capitalize' }}>{r.replace(/_/g, ' ').toLowerCase()}</span>
+              {(Array.isArray(user?.roles) ? user.roles : []).map((r) => (
+                <span key={r} className="chip chip-neutral" style={{ textTransform: 'capitalize' }}>{String(r).replace(/_/g, ' ').toLowerCase()}</span>
               ))}
             </div>
           )}
@@ -430,7 +461,8 @@ function UserMenu({ onSignOut }: { onSignOut: () => void }) {
 interface SearchGroup {
   entity: string;
   label: string;
-  results: { id: string; title: string; subtitle: string; meta?: string; route: string }[];
+  /** p8: an Indent / PO / GRN result carries its financial year (two documents may share a number). */
+  results: { id: string; title: string; subtitle: string; meta?: string; route: string; financialYear?: string }[];
 }
 
 /**
@@ -610,6 +642,7 @@ function GlobalSearch({
                     >
                       <div className="row" style={{ gap: 8 }}>
                         <span className="search-result-title truncate grow">{r.title}</span>
+                        <FyBadge fy={r.financialYear} />
                         {r.meta && <span className="search-result-meta">{r.meta}</span>}
                       </div>
                       <div className="search-result-sub truncate">{r.subtitle}</div>
@@ -627,40 +660,52 @@ function GlobalSearch({
 
 /* ── Notifications: real operational signals, not decoration ─────────────── */
 
-interface ExceptionRow {
-  key: string;
-  label: string;
-  count: number;
-  severity: string;
-  description: string;
-  drilldown: string;
+interface NotificationItem {
+  id: number;
+  user_id: number | null;
+  title: string;
+  message: string;
+  severity: 'INFO' | 'WARNING' | 'CRITICAL';
+  category: 'PURCHASE' | 'STORE' | 'JOB_WORK' | 'SECURITY';
+  link_url?: string;
+  is_read: boolean;
+  created_at: string;
 }
 
-const SEVERITY_DOT: Record<string, string> = {
-  high: 'var(--tone-danger-solid)',
-  medium: 'var(--tone-attention-solid)',
-  low: 'var(--tone-info-solid)',
+const NOTIF_SEVERITY_DOT: Record<string, string> = {
+  CRITICAL: 'var(--tone-danger-solid, #ef4444)',
+  WARNING: 'var(--tone-attention-solid, #f59e0b)',
+  INFO: 'var(--tone-info-solid, #3b82f6)',
 };
 
 function NotificationBell() {
-  const { can } = useAuth();
-  const allowed = can('dashboard.analyze');
+  const qc = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState<string>('ALL');
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const navigate = useNavigate();
 
-  const { data, isError } = useQuery({
-    queryKey: ['analytics', 'exceptions', 'bell'],
-    queryFn: () => api.get<ExceptionRow[]>('/analytics/exceptions'),
-    enabled: allowed,
-    refetchInterval: 120_000,
-    staleTime: 60_000,
+  // 1. Live unread count (polls every 30 seconds)
+  const { data: countRes } = useQuery({
+    queryKey: ['notifs-count'],
+    queryFn: () => api.get<any>('/notifications/unread-count'),
+    refetchInterval: 30_000,
+  });
+  const unreadCount: number = (countRes as any)?.data?.unreadCount ?? (countRes as any)?.unreadCount ?? 0;
+
+  // 2. Notifications list (fetched when opened or category changed)
+  const { data: notifsRes, isLoading } = useQuery({
+    queryKey: ['notifs-list', categoryFilter],
+    queryFn: () => api.get<any>(`/notifications${qs({ category: categoryFilter !== 'ALL' ? categoryFilter : undefined })}`),
+    enabled: open,
+    staleTime: 10_000,
   });
 
-  // Focus moves to the first item as the panel opens (to the panel itself
-  // when it lists none), as in a menu: opened from the keyboard, focus stayed
-  // on the bell and the items came 17 Tabs later (review 2026-10-17).
+  const notifData = (notifsRes as any)?.data || notifsRes || {};
+  const notifications: NotificationItem[] = notifData.notifications || [];
+
+  // Focus management
   useEffect(() => {
     if (!open) return;
     const raf = requestAnimationFrame(() => {
@@ -670,14 +715,36 @@ function NotificationBell() {
     return () => cancelAnimationFrame(raf);
   }, [open]);
 
-  const alerts = (data ?? []).filter((e) => e.count > 0);
-  if (!allowed) return null;
+  // Mark all as read mutation
+  const markAllMutation = useMutation({
+    mutationFn: () => api.post('/notifications/mark-all-read'),
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['notifs-count'] });
+      void qc.invalidateQueries({ queryKey: ['notifs-list'] });
+    },
+  });
+
+  const handleItemClick = async (n: NotificationItem) => {
+    if (!n.is_read) {
+      try {
+        await api.post(`/notifications/${n.id}/read`);
+        void qc.invalidateQueries({ queryKey: ['notifs-count'] });
+        void qc.invalidateQueries({ queryKey: ['notifs-list'] });
+      } catch (e) {
+        // silently continue
+      }
+    }
+    setOpen(false);
+    if (n.link_url) {
+      navigate(n.link_url);
+    }
+  };
 
   return (
     <span className="notif-anchor">
       <IconButton
         ref={triggerRef}
-        label={alerts.length > 0 ? `Notifications: ${alerts.length} need attention` : 'Notifications'}
+        label={unreadCount > 0 ? `Notifications: ${unreadCount} unread` : 'Notifications'}
         icon={<Bell size={18} />}
         size="md"
         onClick={() => setOpen((v) => !v)}
@@ -685,38 +752,122 @@ function NotificationBell() {
         aria-expanded={open}
         tooltip={open ? false : 'Notifications'}
       />
-      {alerts.length > 0 && <span className="count-badge" aria-hidden>{alerts.length}</span>}
+      {unreadCount > 0 && <span className="count-badge" aria-hidden>{unreadCount}</span>}
 
-      <Popover anchorRef={triggerRef} open={open} onClose={() => setOpen(false)} align="end" minWidth={340} role="dialog" label="Attention required">
-        <div ref={panelRef} tabIndex={-1} style={{ width: 340, outline: 'none' }}>
-          <div style={{ padding: 'var(--space-3) var(--space-4)', borderBottom: '1px solid var(--border-subtle)' }}>
-            <div style={{ fontSize: 'var(--fs-14)', fontWeight: 600, color: 'var(--text-1)' }}>Attention required</div>
-            <div style={{ fontSize: 'var(--fs-12)', color: 'var(--text-3)', marginTop: 1 }}>Operational exceptions across procurement</div>
-          </div>
-          {alerts.length === 0 ? (
-            <div style={{ padding: 'var(--space-6)', textAlign: 'center', fontSize: 'var(--fs-13)', color: 'var(--text-3)' }}>
-              {/* "Nothing needs attention" only once the list has loaded:
-                  it was also what a failed or pending load said. */}
-              {data ? 'Nothing needs attention right now.' : isError ? 'Could not load the exceptions. The bell tries again every two minutes.' : 'Loading…'}
+      <Popover anchorRef={triggerRef} open={open} onClose={() => setOpen(false)} align="end" minWidth={380} role="dialog" label="Notifications">
+        <div ref={panelRef} tabIndex={-1} style={{ width: 380, outline: 'none', maxHeight: 480, display: 'flex', flexDirection: 'column' }}>
+          {/* Header */}
+          <div style={{ padding: 'var(--space-3) var(--space-4)', borderBottom: '1px solid var(--border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div>
+              <div style={{ fontSize: 'var(--fs-14)', fontWeight: 600, color: 'var(--text-1)' }}>Notifications &amp; Alerts</div>
+              <div style={{ fontSize: 'var(--fs-11)', color: 'var(--text-3)' }}>Real-time operations, inventory &amp; compliance signals</div>
             </div>
-          ) : (
-            alerts.map((a) => (
+            {unreadCount > 0 && (
               <button
-                key={a.key}
                 type="button"
-                className="notif-item"
-                onClick={() => { setOpen(false); navigate(a.drilldown); }}
+                onClick={() => markAllMutation.mutate()}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  fontSize: 'var(--fs-11)',
+                  color: 'var(--primary-600)',
+                  cursor: 'pointer',
+                  fontWeight: 600,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
               >
-                <span className="row" style={{ gap: 8 }}>
-                  <span style={{ width: 8, height: 8, borderRadius: '50%', flexShrink: 0, background: SEVERITY_DOT[a.severity] ?? SEVERITY_DOT.low }} aria-hidden />
-                  <span className="sr-only">{a.severity} severity:</span>
-                  <span className="grow truncate" style={{ fontSize: 'var(--fs-13)', fontWeight: 600, color: 'var(--text-1)' }}>{a.label}</span>
-                  <span className="num" style={{ fontSize: 'var(--fs-13)', fontWeight: 700, color: 'var(--text-1)' }}>{a.count}</span>
-                </span>
-                <span style={{ display: 'block', fontSize: 'var(--fs-12)', color: 'var(--text-3)', marginTop: 2, lineHeight: 1.4, paddingLeft: 16 }}>{a.description}</span>
+                <CheckCheck size={13} /> Mark all read
               </button>
-            ))
-          )}
+            )}
+          </div>
+
+          {/* Category Tabs */}
+          <div style={{ display: 'flex', gap: 4, padding: '6px 10px', borderBottom: '1px solid var(--border-subtle)', background: 'var(--surface-sunken)', overflowX: 'auto' }}>
+            {['ALL', 'PURCHASE', 'STORE', 'JOB_WORK', 'SECURITY'].map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategoryFilter(cat)}
+                style={{
+                  padding: '3px 8px',
+                  borderRadius: 'var(--radius-sm)',
+                  fontSize: 'var(--fs-11)',
+                  border: 'none',
+                  background: categoryFilter === cat ? 'var(--surface-base)' : 'transparent',
+                  fontWeight: categoryFilter === cat ? 700 : 400,
+                  color: categoryFilter === cat ? 'var(--text-1)' : 'var(--text-3)',
+                  cursor: 'pointer',
+                  boxShadow: categoryFilter === cat ? '0 1px 2px rgba(0,0,0,0.06)' : 'none',
+                }}
+              >
+                {cat === 'ALL' ? 'All' : cat === 'JOB_WORK' ? 'Job Work' : cat.charAt(0) + cat.slice(1).toLowerCase()}
+              </button>
+            ))}
+          </div>
+
+          {/* Notifications List */}
+          <div style={{ overflowY: 'auto', flex: 1, maxHeight: 360 }}>
+            {isLoading ? (
+              <div style={{ padding: 'var(--space-6)', textAlign: 'center', fontSize: 'var(--fs-13)', color: 'var(--text-3)' }}>
+                Loading notifications…
+              </div>
+            ) : notifications.length === 0 ? (
+              <div style={{ padding: 'var(--space-6)', textAlign: 'center', fontSize: 'var(--fs-13)', color: 'var(--text-3)' }}>
+                No notifications in this category.
+              </div>
+            ) : (
+              notifications.map((n) => {
+                const dotColor = NOTIF_SEVERITY_DOT[n.severity] || NOTIF_SEVERITY_DOT.INFO;
+
+                return (
+                  <button
+                    key={n.id}
+                    type="button"
+                    className="notif-item"
+                    onClick={() => handleItemClick(n)}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      background: n.is_read ? 'transparent' : 'var(--brand-50, rgba(59, 130, 246, 0.04))',
+                      padding: '10px 14px',
+                      borderBottom: '1px solid var(--border-subtle)',
+                      display: 'block',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
+                      <span
+                        style={{
+                          width: 8,
+                          height: 8,
+                          borderRadius: '50%',
+                          flexShrink: 0,
+                          marginTop: 5,
+                          background: dotColor,
+                        }}
+                        aria-hidden
+                      />
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <span style={{ fontSize: 'var(--fs-13)', fontWeight: n.is_read ? 500 : 700, color: 'var(--text-1)' }} className="truncate">
+                            {n.title}
+                          </span>
+                          <span style={{ fontSize: 'var(--fs-11)', color: 'var(--text-3)', flexShrink: 0 }}>
+                            {relativeTime(n.created_at)}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 'var(--fs-12)', color: 'var(--text-2)', marginTop: 2, lineHeight: 1.4 }}>
+                          {n.message}
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
         </div>
       </Popover>
     </span>

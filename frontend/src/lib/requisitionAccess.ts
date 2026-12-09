@@ -14,6 +14,9 @@
 export interface RequisitionParties {
   requester_user_id: number | string | null | undefined;
   hod_user_id: number | string | null | undefined;
+  created_by?: number | string | null;
+  /** The server's answer for the signed-in viewer (list rows): may they approve / reject / return it? */
+  viewer_may_decide?: boolean;
 }
 
 export interface RequisitionViewer {
@@ -40,13 +43,19 @@ export const mayChangeRequisition = (doc: RequisitionParties, viewer: Requisitio
 export const maySubmitRequisition = (doc: RequisitionParties, viewer: RequisitionViewer): boolean =>
   viewer.isSuperAdmin || isRaiser(doc, viewer);
 
-/** Approve, return and reject (hodOnly): only the HOD it is routed to, or a Super Admin. */
-export const mayDecideRequisition = (doc: RequisitionParties, viewer: RequisitionViewer): boolean =>
-  viewer.isSuperAdmin || isRequisitionHod(doc, viewer);
+/**
+ * Approve, return and reject (owner, 2026-12-01; backend domain/requisition-approval.ts): any approver
+ * may decide a requisition someone else raised, whatever its department; their OWN only an HOD, Admin or
+ * Super Admin. Who is which (HOD role, designated department HOD, system.admin, explicit grant) is the
+ * server's call: it sends `viewer_may_decide` with each row; without it nothing is offered.
+ */
+// eslint-disable-next-line @typescript-eslint/no-unused-vars
+export const mayDecideRequisition = (doc: RequisitionParties, _viewer: RequisitionViewer): boolean =>
+  doc.viewer_may_decide === true;
 
-/** Approving one's own requisition is for a Super Admin only (self-approval rule). */
+/** The same rule for approving. */
 export const mayApproveRequisition = (doc: RequisitionParties, viewer: RequisitionViewer): boolean =>
-  mayDecideRequisition(doc, viewer) && (viewer.isSuperAdmin || !isRaiser(doc, viewer));
+  mayDecideRequisition(doc, viewer);
 
 /* ── The create / edit form ─────────────────────────────────────────────────── */
 

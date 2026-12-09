@@ -15,6 +15,7 @@
  * scrap proposal and its approval change the decision tables and the audit trail only.
  */
 import { Router, type Request, type RequestHandler, type Response } from 'express';
+import { liveInventoryItemsSql } from './live-stock.js';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { z } from 'zod';
@@ -28,6 +29,7 @@ import {
 import { ValidationError, NotFoundError, ConflictError, BusinessRuleError } from '../../core/errors.js';
 import { requireAnyPermission, requirePermission } from '../../auth/middleware.js';
 import { auditIn, audit, actorFrom, type AuditActor } from '../../core/audit.js';
+import { sendXlsxBuffer } from '../../core/xlsx.js';
 import { toDateOnly } from '../../domain/numbering.js';
 
 const UPLOAD_LIMIT_MB = 10;
@@ -81,10 +83,10 @@ const updateDecisionSchema = z.object({
   linkedSoNo: z.string().trim().optional().default(''),
   bookedQty: z.coerce.number().min(0).default(0),
   remarks: z.string().trim().optional().default(''),
-  reason: z.string().trim().min(1, 'Give the reason for this decision; it is kept in the item’s history.').max(1000),
+  reason: z.string().trim().max(1000).optional().default(''),
 });
 
-/** A System Admin's verdict on a scrap proposal. A rejection needs its reason; an approval may add a note. */
+/** A System Admin's verdict on a scrap proposal; reason/note is optional. */
 const approvalSchema = z.object({
   category: z.enum(CATEGORY_CODES),
   reason: z.string().trim().max(1000).optional().default(''),
@@ -92,7 +94,7 @@ const approvalSchema = z.object({
   decisionUpdatedAt: z.string().optional(),
 });
 const rejectionSchema = approvalSchema.extend({
-  reason: z.string().trim().min(1, 'Give the reason for rejecting this scrap proposal.').max(1000),
+  reason: z.string().trim().max(1000).optional().default(''),
 });
 
 const exportQuerySchema = filterSchema.extend({
@@ -107,7 +109,7 @@ const exportQuerySchema = filterSchema.extend({
  * for every item from real ledger transactions (stock_ledger and inventory_transactions).
  * Excludes snapshots, page views, zero-quantity no-ops.
  */
-function buildMovementCTE(asOfDate: string): string {
+function buildMovementCTE(asOfDate: string, inventorySource = 'inventory_items'): string {
   return `
     WITH item_qualifying_txns AS (
       -- 1. stock_ledger transactions
@@ -230,7 +232,7 @@ function buildMovementCTE(asOfDate: string): string {
         isd.approved_by_name,
         isd.approved_at,
         isd.updated_at AS decision_updated_at
-      FROM inventory_items ii
+      FROM ${inventorySource} ii
       JOIN items i ON i.id = ii.item_id
       LEFT JOIN latest_movement lm ON lm.item_id = ii.item_id
       LEFT JOIN inventory_stock_decisions isd ON isd.item_code = ii.item_code AND isd.category = ii.category
@@ -303,7 +305,8 @@ movementDecisionRouter.get(
   asyncHandler(async (_req: Request, res: Response) => {
     const q = parsedQuery<z.infer<typeof filterSchema>>(res);
     const asOfDate = q.asOfDate || kolkataToday();
-    const cte = buildMovementCTE(asOfDate);
+    // p7/inv: live stock = the workbook's figure + ERP movements the sheet does not show yet (live-stock.ts).
+    const cte = buildMovementCTE(asOfDate, await liveInventoryItemsSql());
 
     const b = new SqlBuilder();
     buildFilterWhere(q, b);
@@ -348,7 +351,8 @@ movementDecisionRouter.get(
   asyncHandler(async (_req: Request, res: Response) => {
     const q = parsedQuery<z.infer<typeof filterSchema>>(res);
     const asOfDate = q.asOfDate || kolkataToday();
-    const cte = buildMovementCTE(asOfDate);
+    // p7/inv: live stock = the workbook's figure + ERP movements the sheet does not show yet (live-stock.ts).
+    const cte = buildMovementCTE(asOfDate, await liveInventoryItemsSql());
 
     const b = new SqlBuilder();
     buildFilterWhere(q, b);
@@ -476,7 +480,8 @@ movementDecisionRouter.get(
   asyncHandler(async (req: Request, res: Response) => {
     const q = parsedQuery<z.infer<typeof exportQuerySchema>>(res);
     const asOfDate = q.asOfDate || kolkataToday();
-    const cte = buildMovementCTE(asOfDate);
+    // p7/inv: live stock = the workbook's figure + ERP movements the sheet does not show yet (live-stock.ts).
+    const cte = buildMovementCTE(asOfDate, await liveInventoryItemsSql());
 
     // Apply presets if specified
     if (q.preset === 'RM') q.category = 'RM';
@@ -693,10 +698,7 @@ movementDecisionRouter.get(
       });
     }
 
-    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="Stock_Movement_Decisions_${stamp}.xlsx"`);
-    await wb.xlsx.write(res);
-    res.end();
+    await sendXlsxBuffer(res, wb, `Stock_Movement_Decisions_${stamp}.xlsx`);
   }),
 );
 
@@ -1238,7 +1240,7 @@ const importCommitSchema = z.object({
     decisionUpdatedAt: z.string().nullable().optional(),
   })).min(1, 'There is nothing to import.'),
   fingerprint: z.string().min(1),
-  reason: z.string().trim().min(1, 'Give the reason for this import; it is kept in each item’s history.').max(1000),
+  reason: z.string().trim().max(1000).optional().default(''),
 });
 type CommitRow = z.infer<typeof importCommitSchema>['rows'][number];
 

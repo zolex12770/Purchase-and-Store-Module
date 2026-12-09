@@ -20,6 +20,7 @@ import {
   Button, Card, Input, Badge, LoadingBlock, EmptyState, ErrorState, Modal, Field, Select, Textarea, Banner,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
+import { DateRangeFilter } from '../../components/FilterBar';
 import { HelpStrip } from '../../components/simple';
 import { useToast } from '../../components/Toast';
 import { useAuth } from '../../lib/auth';
@@ -375,6 +376,10 @@ export default function GstinLookupPage() {
   const [stateFilter, setStateFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [sourceFilter, setSourceFilter] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [sortBy, setSortBy] = useState('lookupTimestamp');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(1);
   const pageSize = 15;
 
@@ -420,8 +425,23 @@ export default function GstinLookupPage() {
     state: stateFilter.trim() || undefined,
     status: statusFilter || undefined,
     source: sourceFilter || undefined,
+    dateFrom: dateFrom || undefined,
+    dateTo: dateTo || undefined,
+    sortBy: sortBy !== 'lookupTimestamp' ? sortBy : undefined,
+    sortDir: sortDir !== 'desc' || sortBy !== 'lookupTimestamp' ? sortDir : undefined,
   };
-  const filtered = Boolean(filters.search || filters.state || filters.status || filters.source);
+  const filtered = Boolean(filters.search || filters.state || filters.status || filters.source || filters.dateFrom || filters.dateTo);
+  const clearRegisterFilters = () => {
+    setSearch('');
+    setStateFilter('');
+    setStatusFilter('');
+    setSourceFilter('');
+    setDateFrom('');
+    setDateTo('');
+    setSortBy('lookupTimestamp');
+    setSortDir('desc');
+    setPage(1);
+  };
   const register = useQuery({
     queryKey: ['gstin-records', filters, page],
     queryFn: () => api.getWithMeta<GstinRecord[], PageMeta>(`/gstin/records${qs({ ...filters, page, pageSize })}`),
@@ -1152,7 +1172,12 @@ export default function GstinLookupPage() {
             )}
           </div>
 
-          <div style={{ display: 'flex', gap: 8, marginTop: 'var(--sp-3)', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: 8, marginTop: 'var(--sp-3)', flexWrap: 'wrap', alignItems: 'center' }}>
+            <DateRangeFilter
+              dateFrom={dateFrom || undefined}
+              dateTo={dateTo || undefined}
+              onApply={(from, to) => { setDateFrom(from ?? ''); setDateTo(to ?? ''); setPage(1); }}
+            />
             <Input
               placeholder="Search GSTIN, legal or trade name"
               aria-label="Search the register"
@@ -1181,6 +1206,26 @@ export default function GstinLookupPage() {
               style={{ flex: '0 1 150px' }}
               options={SOURCE_FILTER_OPTIONS}
             />
+            <Select
+              aria-label="Sort GSTIN records"
+              value={sortBy}
+              onChange={(e) => { setSortBy(e.target.value); setPage(1); }}
+              style={{ flex: '0 1 150px' }}
+              options={[
+                { value: 'lookupTimestamp', label: 'Sort: Lookup Date' },
+                { value: 'gstin', label: 'Sort: GSTIN' },
+                { value: 'legalName', label: 'Sort: Legal Name' },
+                { value: 'status', label: 'Sort: Status' },
+              ]}
+            />
+            <Button variant="secondary" size="sm" onClick={() => { setSortDir((d) => (d === 'asc' ? 'desc' : 'asc')); setPage(1); }}>
+              {sortDir === 'asc' ? 'Asc' : 'Desc'}
+            </Button>
+            {filtered && (
+              <Button variant="ghost" size="sm" icon={<X size={13} />} onClick={clearRegisterFilters}>
+                Clear all
+              </Button>
+            )}
           </div>
         </div>
 
