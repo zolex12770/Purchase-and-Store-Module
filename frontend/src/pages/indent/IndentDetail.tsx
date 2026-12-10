@@ -46,6 +46,8 @@ interface IndentLine {
   indent_qty: string;
   ordered_qty: string;
   pending_qty: string;
+  live_stock_qty?: string | number | null;
+  pending_grn_qty?: string | number | null;
   estimated_rate: string | null;
   estimated_value: string;
   uom_code: string | null;
@@ -566,6 +568,8 @@ export default function IndentDetail() {
                   <th>URS</th>
                   <th className="right">Indent Qty</th>
                   <th className="center">UOM</th>
+                  <th className="right">Live Stock</th>
+                  <th className="right">Pending GRN</th>
                   <th className="right">Approved</th>
                   <th className="right">Ordered</th>
                   <th className="right">Pending PO</th>
@@ -620,6 +624,10 @@ export default function IndentDetail() {
                     </td>
                     <td className="right num cell-strong">{qty(l.indent_qty)}</td>
                     <td className="center"><Badge tone="neutral" plain>{l.uom_code ?? '—'}</Badge></td>
+                    <td className="right num cell-muted">{l.live_stock_qty != null ? qty(l.live_stock_qty) : '—'}</td>
+                    <td className="right num" style={{ color: Number(l.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-faint)', fontWeight: Number(l.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+                      {l.pending_grn_qty != null ? qty(l.pending_grn_qty) : '—'}
+                    </td>
                     <td className="right num">{l.approved_qty !== undefined ? qty(l.approved_qty) : '—'}</td>
                     <td className="right num">{qty(l.ordered_qty)}</td>
                     {(() => {
@@ -690,6 +698,8 @@ export default function IndentDetail() {
                 <tr>
                   <td colSpan={5}>Total</td>
                   <td className="right num">{qty(data.total_indent_qty)}</td>
+                  <td />
+                  <td />
                   <td />
                   <td className="right num">{data.total_approved_qty !== undefined ? qty(data.total_approved_qty) : '—'}</td>
                   <td className="right num">{qty(data.total_ordered_qty)}</td>

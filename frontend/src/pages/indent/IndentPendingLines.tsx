@@ -23,6 +23,7 @@ import { api, qs, ApiError, type PageMeta } from '../../lib/api';
 import { useDownload } from '../../lib/useDownload';
 import { useAuth } from '../../lib/auth';
 import { useFilters } from '../../lib/useFilters';
+import { handleSelectableRowKeyDown } from '../../lib/keyboardNav';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
@@ -331,6 +332,18 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
       render: (r) => (
         <span className="num" style={{ color: Number(r.pending_po_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
           {qty(r.pending_po_qty)}
+        </span>
+      ),
+    },
+    {
+      key: 'liveStock', header: 'Live Stock', align: 'right',
+      render: (r) => <span className="num cell-muted">{r.live_stock_qty != null ? qty(r.live_stock_qty) : '—'}</span>,
+    },
+    {
+      key: 'pendingGrn', header: 'Pending GRN', align: 'right',
+      render: (r) => (
+        <span className="num" style={{ color: Number(r.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-faint)', fontWeight: Number(r.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+          {r.pending_grn_qty != null ? qty(r.pending_grn_qty) : '—'}
         </span>
       ),
     },
@@ -739,6 +752,8 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
                       <th className="right">Approved</th>
                       <th className="right">Ordered</th>
                       <th className="right">Pending PO</th>
+                      <th className="right">Live Stock</th>
+                      <th className="right">Pending GRN</th>
                       <th style={{ textAlign: 'center' }}>Status</th>
                       <th className="right">Actions</th>
                     </tr>
@@ -761,7 +776,12 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
                           key={`grp-${head.indent_id}`}
                           className="pick-group"
                           style={{ cursor: 'pointer' }}
+                          tabIndex={0}
                           onClick={() => toggleIndentExpand(head.indent_id)}
+                          onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                            onToggle: groupPickable ? () => toggleMany(g.rows) : undefined,
+                            onEnter: () => toggleIndentExpand(head.indent_id),
+                          })}
                         >
                           <td onClick={(e) => e.stopPropagation()}>
                             {groupPickable && (
@@ -806,6 +826,8 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
                           <td className="right num" style={{ fontWeight: 700, color: sumPending > 0 ? 'var(--warning-700)' : 'var(--text-faint)' }}>
                             {qty(sumPending)}
                           </td>
+                          <td className="right num cell-muted">—</td>
+                          <td className="right num cell-muted">—</td>
                           <td style={{ textAlign: 'center' }}>
                             <StatusBadge status={head.indent_status} />
                           </td>
@@ -838,7 +860,12 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
                               key={r.indent_line_id}
                               className={`pick-line ${on ? 'is-picked' : ''}`}
                               style={{ background: 'var(--surface-zebra, #f8fafc)' }}
+                              tabIndex={0}
                               onClick={() => { if (selectable) toggle(r); }}
+                              onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                                onToggle: selectable ? () => toggle(r) : undefined,
+                                disabled: !selectable,
+                              })}
                             >
                               <td style={{ paddingLeft: 18 }} onClick={(e) => e.stopPropagation()}>
                                 {selectable && (
@@ -874,6 +901,10 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
                               <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(r.ordered_qty)}</td>
                               <td className="right num" style={{ fontWeight: 600, color: Number(r.pending_po_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)' }}>
                                 {qty(r.pending_po_qty)} {r.uom_code ?? ''}
+                              </td>
+                              <td className="right num cell-muted">{r.live_stock_qty != null ? qty(r.live_stock_qty) : '—'}</td>
+                              <td className="right num" style={{ color: Number(r.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-faint)', fontWeight: Number(r.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+                                {r.pending_grn_qty != null ? qty(r.pending_grn_qty) : '—'}
                               </td>
                               <td style={{ textAlign: 'center' }}>
                                 <div className="row" style={{ gap: 4, justifyContent: 'center', flexWrap: 'wrap' }}>

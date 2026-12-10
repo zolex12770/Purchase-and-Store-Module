@@ -56,6 +56,7 @@ interface RequisitionRow {
   item_codes: string | null;
   first_item_description: string | null;
   first_item_available_stock: string | null;
+  first_item_pending_grn_qty?: string | null;
   last_issue_slip_no: string | null;
   last_issue_date: string | null;
   total_requested_qty: string;
@@ -248,9 +249,15 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
       ),
     },
     {
-      key: 'stock', header: 'Available Stock', align: 'right', optional: true,
+      key: 'stock', header: 'Live Stock', align: 'right', optional: true,
       render: (r) => r.line_count === 1 && r.first_item_available_stock != null
         ? <span className="num cell-muted">{qty(r.first_item_available_stock)}</span>
+        : <span className="cell-faint">—</span>,
+    },
+    {
+      key: 'pendingGrn', header: 'Pending GRN', align: 'right', optional: true,
+      render: (r) => r.line_count === 1 && r.first_item_pending_grn_qty != null
+        ? <span className="num" style={{ color: Number(r.first_item_pending_grn_qty) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-faint)', fontWeight: Number(r.first_item_pending_grn_qty) > 0 ? 600 : 400 }}>{qty(r.first_item_pending_grn_qty)}</span>
         : <span className="cell-faint">—</span>,
     },
     { key: 'hodStatus', header: 'HOD Status', align: 'center', render: (r) => <StatusBadge status={r.hod_status} /> },

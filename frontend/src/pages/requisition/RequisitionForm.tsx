@@ -513,7 +513,8 @@ export default function RequisitionForm() {
                     <th style={{ minWidth: 120 }}>Main Group</th>
                     <th className="right" style={{ width: 100 }}>Requested Qty</th>
                     <th style={{ width: 80 }}>UOM</th>
-                    <th className="right" style={{ width: 120 }} title="Live stock less what approved requisitions still hold, read now">Live Available</th>
+                    <th className="right" style={{ width: 120 }} title="Live stock less what approved requisitions still hold, read now">Live Stock</th>
+                    <th className="right" style={{ width: 110 }}>Pending GRN</th>
                     <th style={{ minWidth: 160 }}>Remarks</th>
                   </tr>
                 </thead>
@@ -559,22 +560,27 @@ export default function RequisitionForm() {
                         const problem = lineError(l.uid) ?? (a?.blocked ? ZERO_STOCK_MESSAGE : undefined);
                         const short = a && !a.blocked && compareQty(a.availableQty, l.requestedQty) < 0;
                         return (
-                          <td
-                            className="right num"
-                            style={{
-                              color: problem ? 'var(--danger-600)' : short ? 'var(--warning-600)' : 'var(--text-faint)',
-                              fontWeight: problem || short ? 600 : 400,
-                              whiteSpace: 'normal',
-                            }}
-                            title={a ? `Live stock ${qty(a.liveStockQty)} − held by approved requisitions ${qty(a.allocatedQty)} = available ${qty(a.availableQty)}` : undefined}
-                          >
-                            {l.itemId == null ? '—' : a ? qty(a.availableQty) : availability.isLoading ? '…' : l.live ? qty(l.live.liveStockQty) : '—'}
-                            {problem && (
-                              <div role="alert" style={{ fontSize: 'var(--text-xs)', fontWeight: 500, textAlign: 'left', marginTop: 2 }}>
-                                {problem}
-                              </div>
-                            )}
-                          </td>
+                          <>
+                            <td
+                              className="right num"
+                              style={{
+                                color: problem ? 'var(--danger-600)' : short ? 'var(--warning-600)' : 'var(--text-faint)',
+                                fontWeight: problem || short ? 600 : 400,
+                                whiteSpace: 'normal',
+                              }}
+                              title={a ? `Live stock ${qty(a.liveStockQty)} − held by approved requisitions ${qty(a.allocatedQty)} = available ${qty(a.availableQty)}` : undefined}
+                            >
+                              {l.itemId == null ? '—' : a ? qty(a.availableQty) : availability.isLoading ? '…' : l.live ? qty(l.live.liveStockQty) : '—'}
+                              {problem && (
+                                <div role="alert" style={{ fontSize: 'var(--text-xs)', fontWeight: 500, textAlign: 'left', marginTop: 2 }}>
+                                  {problem}
+                                </div>
+                              )}
+                            </td>
+                            <td className="right num cell-muted">
+                              {l.live ? qty(l.live.pendingGrnQty) : '—'}
+                            </td>
+                          </>
                         );
                       })()}
                       <td>
@@ -590,6 +596,7 @@ export default function RequisitionForm() {
                         Total — {totals.items} item{totals.items === 1 ? '' : 's'}
                       </td>
                       <td className="right num cell-strong">{qty(totals.qty)}</td>
+                      <td />
                       <td />
                       <td />
                       <td />

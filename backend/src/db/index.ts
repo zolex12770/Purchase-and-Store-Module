@@ -136,3 +136,11 @@ export class SqlBuilder {
     return this.conditions.length === 0 ? '' : `AND ${this.conditions.join(' AND ')}`;
   }
 }
+
+/**
+ * Reusable LEFT JOIN providing item-wise open Pending GRN qty (`v_po_line_balance.open_pending_qty`),
+ * which excludes DRAFT, CANCELLED and SHORT_CLOSED POs and ignores voided/cancelled GRNs.
+ */
+export function itemPendingGrnJoin(itemIdExpr: string, alias = 'pgrn'): string {
+  return `LEFT JOIN (SELECT item_id, COALESCE(SUM(open_pending_qty), 0) AS pending_grn_qty FROM v_po_line_balance GROUP BY item_id) ${alias} ON ${alias}.item_id = ${itemIdExpr}`;
+}

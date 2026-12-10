@@ -20,6 +20,7 @@ import { Modal, Button, Badge, SkeletonTable } from './ui';
 import { api, qs } from '../lib/api';
 import { useDebounced } from './simple';
 import { isUnclassifiedUnder, type ItemOption } from '../lib/masters';
+import { handleSelectableRowKeyDown, isEditableOrInteractiveTarget } from '../lib/keyboardNav';
 
 export interface ItemPickerDialogProps {
   open: boolean;
@@ -222,7 +223,21 @@ export function ItemPickerDialog({
     availableItems.length > 0 && availableItems.every((it) => multiPicked.has(it.id));
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (multiSelect) return;
+    if (e.defaultPrevented) return;
+    if (multiSelect) {
+      if (e.key === 'ArrowDown' && tableContainerRef.current) {
+        const firstRow = tableContainerRef.current.querySelector<HTMLTableRowElement>('tbody tr[tabindex="0"]');
+        if (firstRow) {
+          e.preventDefault();
+          setSelectedIndex(0);
+          firstRow.focus();
+        }
+      }
+      return;
+    }
+    if ((e.key === ' ' || e.code === 'Space') && isEditableOrInteractiveTarget(e.target)) {
+      return;
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIndex((prev) => (prev < availableItems.length - 1 ? prev + 1 : prev));
@@ -234,12 +249,8 @@ export function ItemPickerDialog({
       if (selectedIndex >= 0 && selectedIndex < availableItems.length) {
         const item = availableItems[selectedIndex];
         if (item) {
-          if (multiSelect) {
-            toggleMultiItem(item);
-          } else {
-            onSelect?.(item);
-            onClose();
-          }
+          onSelect?.(item);
+          onClose();
         }
       }
     }
@@ -550,8 +561,21 @@ export function ItemPickerDialog({
                   return (
                     <tr
                       key={item.id}
+                      tabIndex={0}
+                      className={multiSelect ? `pick-line ${isMultiSelected ? 'is-picked' : ''}` : undefined}
                       onClick={() => handleRowClick(item, idx)}
                       onDoubleClick={() => handleRowDoubleClick(item)}
+                      onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                        onToggle: multiSelect ? () => toggleMultiItem(item) : undefined,
+                        onEnter: () => {
+                          if (multiSelect) {
+                            handleConfirmMulti();
+                          } else {
+                            onSelect?.(item);
+                            onClose();
+                          }
+                        },
+                      })}
                       style={{
                         cursor: 'pointer',
                         background: isMultiSelected

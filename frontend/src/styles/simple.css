@@ -121,6 +121,14 @@
 }
 .pick-table tr.pick-line { cursor: pointer; }
 .pick-table tr.pick-line:hover td { background: var(--surface-hover); }
+.pick-table tr.pick-line:focus-visible,
+.pick-table tr.pick-group:focus-visible,
+table.table tr[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: -2px;
+}
+.pick-table tr.pick-line:focus-visible td,
+.pick-table tr.pick-group:focus-visible td { background: var(--surface-hover); }
 .pick-table tr.pick-line.is-picked td { background: var(--surface-selected); }
 .pick-table tr.pick-line.is-picked td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 .pick-table tr.pick-line.is-blocked { cursor: not-allowed; }

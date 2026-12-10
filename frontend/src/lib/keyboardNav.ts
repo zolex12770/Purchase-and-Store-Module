@@ -576,3 +576,66 @@ export function handleFormKeyDown(
     }
   }
 }
+
+const NON_ROW_INTERACTIVE = 'input, textarea, select, option, button, a, [contenteditable="true"], [role="button"], [role="textbox"]';
+
+export function isEditableOrInteractiveTarget(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  return Boolean(el.closest(NON_ROW_INTERACTIVE));
+}
+
+/**
+ * Keyboard handler for selectable/clickable table rows (`tr[tabIndex={0}]`):
+ * - Space: toggles selection (`onToggle`) and calls `preventDefault()` so the page/scroll container
+ *   never jumps, while leaving search boxes, quantity inputs, dropdowns, buttons, links, and
+ *   direct checkbox inputs untouched.
+ * - ArrowUp / ArrowDown: moves focus between sibling focusable `tr[tabindex="0"]` rows.
+ * - Enter: triggers `onEnter` if provided.
+ */
+export function handleSelectableRowKeyDown(
+  e: React.KeyboardEvent<HTMLTableRowElement>,
+  opts: {
+    onToggle?: () => void;
+    onEnter?: () => void;
+    disabled?: boolean;
+  },
+) {
+  if (e.ctrlKey || e.altKey || e.metaKey) return;
+  const target = e.target as HTMLElement | null;
+
+  if (target && target !== e.currentTarget && isEditableOrInteractiveTarget(target)) {
+    return;
+  }
+
+  if (e.key === ' ' || e.code === 'Space') {
+    if (opts.onToggle) {
+      e.preventDefault();
+      if (!opts.disabled) opts.onToggle();
+    }
+    return;
+  }
+
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const tbody = e.currentTarget.closest('tbody');
+    if (!tbody) return;
+    const focusables = Array.from(tbody.querySelectorAll<HTMLTableRowElement>('tr[tabindex="0"]'))
+      .filter((r) => r.offsetParent !== null);
+    const idx = focusables.indexOf(e.currentTarget);
+    if (idx < 0) return;
+    const nextIdx = e.key === 'ArrowDown' ? idx + 1 : idx - 1;
+    if (nextIdx >= 0 && nextIdx < focusables.length) {
+      e.preventDefault();
+      focusables[nextIdx]!.focus();
+      focusables[nextIdx]!.scrollIntoView({ block: 'nearest' });
+    }
+    return;
+  }
+
+  if (e.key === 'Enter' && e.target === e.currentTarget) {
+    if (opts.onEnter) {
+      e.preventDefault();
+      opts.onEnter();
+    }
+  }
+}

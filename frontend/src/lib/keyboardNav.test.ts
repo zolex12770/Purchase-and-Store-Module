@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
   isCursorAtStart, isCursorAtEnd, handleFormKeyDown, navigateByArrow, handleDocumentKeyDown, installKeyboardNav,
-  layoutColumns, findVerticalCell, caretAtEdge, navKind,
+  layoutColumns, findVerticalCell, caretAtEdge, navKind, handleSelectableRowKeyDown,
 } from './keyboardNav';
 
 describe('keyboardNav', () => {
@@ -599,5 +599,110 @@ describe('pure helpers', () => {
     expect(kind(h('input', { type: 'range' }))).toBeNull();
     expect(kind(h('div'))).toBeNull();
     expect(navKind(null)).toBeNull();
+  });
+});
+
+describe('handleSelectableRowKeyDown (Spacebar multi-select)', () => {
+  function fakeRow(targetTag = 'TR', parentTbody?: { querySelectorAll: () => unknown[] }) {
+    const row = {
+      tagName: 'TR',
+      tabIndex: 0,
+      offsetParent: {},
+      closest(sel: string) {
+        if (sel === 'tbody') return parentTbody ?? null;
+        return null;
+      },
+      focus() { focusedRow = row; },
+      scrollIntoView() {},
+    };
+    const target = targetTag === 'TR'
+      ? row
+      : {
+          tagName: targetTag,
+          closest(sel: string) {
+            return sel.split(',').some((s) => s.trim().toUpperCase().startsWith(targetTag)) ? target : null;
+          },
+        };
+    return { row, target };
+  }
+
+  let focusedRow: unknown = null;
+
+  it('toggles selection on Spacebar when row is focused and prevents default scroll', () => {
+    let toggled = 0;
+    let prevented = 0;
+    const { row } = fakeRow('TR');
+    const event = {
+      key: ' ',
+      code: 'Space',
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      target: row,
+      currentTarget: row,
+      preventDefault: () => { prevented += 1; },
+    } as unknown as React.KeyboardEvent<HTMLTableRowElement>;
+
+    handleSelectableRowKeyDown(event, { onToggle: () => { toggled += 1; } });
+    expect(toggled).toBe(1);
+    expect(prevented).toBe(1);
+
+    handleSelectableRowKeyDown(event, { onToggle: () => { toggled += 1; } });
+    expect(toggled).toBe(2);
+    expect(prevented).toBe(2);
+  });
+
+  it('does not interfere with typing Space in search/quantity inputs or buttons inside a row', () => {
+    for (const tag of ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON']) {
+      let toggled = 0;
+      let prevented = 0;
+      const { row, target } = fakeRow(tag);
+      const event = {
+        key: ' ',
+        code: 'Space',
+        ctrlKey: false,
+        altKey: false,
+        metaKey: false,
+        target,
+        currentTarget: row,
+        preventDefault: () => { prevented += 1; },
+      } as unknown as React.KeyboardEvent<HTMLTableRowElement>;
+      handleSelectableRowKeyDown(event, { onToggle: () => { toggled += 1; } });
+      expect(toggled).toBe(0);
+      expect(prevented).toBe(0);
+    }
+  });
+
+  it('keeps Enter for onEnter and moves focus across rows on ArrowDown / ArrowUp', () => {
+    let entered = 0;
+    let toggled = 0;
+    const rows: unknown[] = [];
+    const tbody = { querySelectorAll: () => rows };
+    const r0 = fakeRow('TR', tbody).row;
+    const r1 = fakeRow('TR', tbody).row;
+    rows.push(r0, r1);
+
+    handleSelectableRowKeyDown({
+      key: 'Enter', ctrlKey: false, altKey: false, metaKey: false,
+      target: r0, currentTarget: r0, preventDefault: () => {},
+    } as unknown as React.KeyboardEvent<HTMLTableRowElement>, {
+      onToggle: () => { toggled += 1; },
+      onEnter: () => { entered += 1; },
+    });
+    expect(entered).toBe(1);
+    expect(toggled).toBe(0);
+
+    focusedRow = null;
+    handleSelectableRowKeyDown({
+      key: 'ArrowDown', ctrlKey: false, altKey: false, metaKey: false,
+      target: r0, currentTarget: r0, preventDefault: () => {},
+    } as unknown as React.KeyboardEvent<HTMLTableRowElement>, { onToggle: () => {} });
+    expect(focusedRow).toBe(r1);
+
+    handleSelectableRowKeyDown({
+      key: 'ArrowUp', ctrlKey: false, altKey: false, metaKey: false,
+      target: r1, currentTarget: r1, preventDefault: () => {},
+    } as unknown as React.KeyboardEvent<HTMLTableRowElement>, { onToggle: () => {} });
+    expect(focusedRow).toBe(r0);
   });
 });

@@ -22,6 +22,7 @@ import {
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
 import { useSupplierSearch } from '../../lib/masters';
+import { handleSelectableRowKeyDown } from '../../lib/keyboardNav';
 import { qty, formatDate, formatDateTime, text, DATE_PRESETS, datePresetKeyFor, type DatePresetKey } from '../../lib/format';
 
 interface LabelRow {
@@ -393,7 +394,16 @@ export default function GrnLabels() {
                     const st = labelStatus(r);
                     const isChecked = checked.has(r.id);
                     return (
-                      <tr key={r.id} className="clickable" onClick={() => toggleOne(r.id)}>
+                      <tr
+                        key={r.id}
+                        className="clickable"
+                        tabIndex={0}
+                        onClick={() => toggleOne(r.id)}
+                        onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                          onToggle: () => toggleOne(r.id),
+                          onEnter: () => toggleOne(r.id),
+                        })}
+                      >
                         <td onClick={(e) => e.stopPropagation()}>
                           <input type="checkbox" className="checkbox" checked={isChecked} onChange={() => toggleOne(r.id)} />
                         </td>

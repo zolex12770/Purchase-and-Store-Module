@@ -10,7 +10,7 @@
  */
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import { query, queryOne, execute, withTransaction, txQuery, txQueryOne, SqlBuilder, type Queryable } from '../../db/index.js';
+import { query, queryOne, execute, withTransaction, txQuery, txQueryOne, SqlBuilder, itemPendingGrnJoin, type Queryable } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
   parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvArray, csvIdArray,
@@ -314,6 +314,9 @@ router.get(
               (SELECT l.item_description FROM requisition_lines l WHERE l.requisition_id = h.id ORDER BY l.line_no LIMIT 1) AS first_item_description,
               (SELECT i.live_stock_qty FROM requisition_lines l JOIN items i ON i.id = l.item_id
                 WHERE l.requisition_id = h.id ORDER BY l.line_no LIMIT 1) AS first_item_available_stock,
+              (SELECT COALESCE(SUM(plb.open_pending_qty), 0) FROM requisition_lines l
+                 JOIN v_po_line_balance plb ON plb.item_id = l.item_id
+                WHERE l.requisition_id = h.id AND l.line_no = (SELECT MIN(l2.line_no) FROM requisition_lines l2 WHERE l2.requisition_id = h.id)) AS first_item_pending_grn_qty,
               (SELECT i.issue_slip_no FROM requisition_issues i WHERE i.requisition_id = h.id AND i.status = 'POSTED'
                 ORDER BY i.created_at DESC LIMIT 1) AS last_issue_slip_no,
               (SELECT MAX(i.issue_date) FROM requisition_issues i WHERE i.requisition_id = h.id AND i.status = 'POSTED') AS last_issue_date,
@@ -440,7 +443,10 @@ router.get(
     if (!header) throw NotFoundError('Requisition');
 
     const lines = await query(
-      `SELECT v.*, u.code AS uom_code, u.name AS uom_name, l.remarks, i.live_stock_qty AS available_stock,
+      `SELECT v.*, u.code AS uom_code, u.name AS uom_name, l.remarks,
+              COALESCE(i.live_stock_qty, 0) AS available_stock,
+              COALESCE(i.live_stock_qty, 0) AS live_stock_qty,
+              COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
               COALESCE(
                 NULLIF(i.standard_rate, 0),
                 -- the latest GRN rate: a line removed from its GRN (migration 147) keeps its rate but is not a receipt
@@ -460,6 +466,7 @@ router.get(
          FROM requisition_lines l
          JOIN v_requisition_line_balance v ON v.requisition_line_id = l.id
          LEFT JOIN items i ON i.id = l.item_id
+         ${itemPendingGrnJoin('l.item_id')}
          LEFT JOIN lookups u ON u.id = l.uom_id
         WHERE l.requisition_id = $1
         ORDER BY l.line_no`,

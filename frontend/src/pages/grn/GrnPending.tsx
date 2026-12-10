@@ -289,9 +289,6 @@ export default function GrnPending() {
                                 <td>
                                   <div className="cell-code">{r.item_code}</div>
                                   <div style={{ fontWeight: 600 }}>{r.item_description}</div>
-                                  {r.item_specification && (
-                                    <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
-                                  )}
                                   {r.indent_no && (
                                     <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>Indent {r.indent_no}</div>
                                   )}

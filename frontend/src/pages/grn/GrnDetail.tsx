@@ -531,11 +531,6 @@ function GrnDetailView() {
                         <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 500 }}>{l.item_name}</div>
                       )}
                       <div className="cell-wrap cell-strong">{l.item_description}</div>
-                      {l.item_specification && (
-                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
-                          {l.item_specification}
-                        </div>
-                      )}
                       {l.remarks && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--ink-700)', fontStyle: 'italic', marginTop: 2 }}>
                           Remark: {l.remarks}

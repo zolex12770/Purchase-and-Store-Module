@@ -85,6 +85,8 @@ export interface PendingLineRow {
   approved_qty: string;
   ordered_qty: string;
   pending_po_qty: string;
+  live_stock_qty?: string | number | null;
+  pending_grn_qty?: string | number | null;
   awaiting_approval_qty: string;
   approval_state: ApprovalState | string;
   approval_evidence: string | null;

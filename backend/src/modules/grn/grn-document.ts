@@ -86,7 +86,6 @@ export function renderGrnDocumentHtml(d: GrnDocumentData): string {
       <td class="l mono">${esc(l.item_code)}</td>
       <td class="l">
         <div class="item-desc">${esc(l.item_description)}</div>
-        ${l.item_specification ? `<div class="item-spec">${esc(l.item_specification)}</div>` : ''}
         ${l.hsn_code ? `<div class="item-hsn">HSN/SAC: ${esc(l.hsn_code)}</div>` : ''}
         <div class="item-src">
           ${l.po_no ? `PO: ${esc(l.po_no)}` : 'Direct receipt (no PO)'}

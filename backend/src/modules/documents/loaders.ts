@@ -610,7 +610,6 @@ async function grnModel(id: number): Promise<DocModel> {
     item_code: s(l.item_code),
     description: s(l.item_description),
     detail: [
-      s(l.item_specification),
       s(l.hsn_code) ? `HSN/SAC ${String(l.hsn_code)}` : null,
       l.invoice_qty != null ? `Invoice qty ${fmtQty(l.invoice_qty)}` : null,
       s(l.batch_no) ? `Batch ${String(l.batch_no)}` : null,

@@ -46,7 +46,6 @@ const PO_NAVY_DARK = '#0f294a';
 const PO_TINT_BG = '#eff6ff';
 const PO_SOFT_BG = '#f8fafc';
 const PO_ACCENT = '#b91c1c';
-const MAX_ITEMS_PER_PAGE = 5;
 const DEFAULT_PO_NOTE = 'Please Send Order Acceptance Immediately.\nSupply the Material with challan and Invoice in duplicate with separate cenvat copy.';
 const DEAR_LINE_1 = 'Dear Sir,';
 const DEAR_LINE_2 = 'We are pleased to place our order for the following items according to the';
@@ -190,74 +189,75 @@ function currencyNote(m: PoPrintMeta, cur: PoPrintCurrency): { label: string; te
 
 const MM = 96 / 25.4;
 const FRAME_BORDER = 1.5;
-/** The frame's inner width: A4 less the 7mm side margins, less the frame border. */
-const FRAME_W = 196 * MM - 2 * FRAME_BORDER;
-const SCREEN_FOOT_PX = 3 + 7.8 * 1.35;
+/** The frame's inner width: A4 less the 6mm side margins, less the frame border. */
+const FRAME_W = 198 * MM - 2 * FRAME_BORDER;
+const SCREEN_FOOT_PX = 3 + 7.6 * 1.3;
 /**
- * The frame's inner height on screen, the smaller of the two (297mm less 7mm + 10mm padding, the page
- * line under the frame and the frame border, about 1041.7px; print gives 277.5mm less the border, 1045.8px).
+ * The frame's inner height on screen and print (297mm less 6mm top + 8.5mm bottom margins/padding,
+ * screen foot line and frame border ≈ 1051px). Tighter A4 margins keep multi-item POs compact
+ * so 2-page orders do not spill unnecessarily onto a sparse 3rd page.
  */
-const FRAME_H = (297 - 17) * MM - SCREEN_FOOT_PX - 2 * FRAME_BORDER;
+const FRAME_H = (297 - 14.5) * MM - SCREEN_FOOT_PX - 2 * FRAME_BORDER;
 /** Kept free on every page against rounding and small font differences between machines. */
-const PAGE_SAFETY_PX = 14;
+const PAGE_SAFETY_PX = 8;
 const PAGE_BUDGET_PX = FRAME_H - PAGE_SAFETY_PX;
 /** The share of a box's width the text plan lets a line use (another font may be a little wider). */
 const FIT = 0.96;
 
-const LH = 1.35;
+const LH = 1.28;
 
 /** Item table columns: Sr. No., Description of Materials, Qty, Unit, Rate, Disc. %, Net Rate, Amount (percent). */
 const COLS = [5, 42, 8, 6, 10, 6, 10, 13] as const;
-const CELL_PAD_X = 5;
-const CELL_PAD_Y = 4;
-const CELL_PAD_BOT = 7;
-const ROW_FONT = 8.6;
-const SUB_FONT = 7.8;
-const SUB_LH = 1.3;
-const SUB_GAP = 2.5;
-const TH_FONT = 8.5;
-const TH_SUB_FONT = 7.4;
+const CELL_PAD_X = 4.5;
+const CELL_PAD_Y = 2.8;
+const CELL_PAD_BOT = 4.0;
+const ROW_FONT = 8.4;
+const SUB_FONT = 7.6;
+const SUB_LH = 1.24;
+const SUB_GAP = 1.5;
+const TH_FONT = 8.3;
+const TH_SUB_FONT = 7.2;
 
-const TOP_PAD_Y = 5.5;
+const TOP_PAD_Y = 4;
 const TOP_BORDER = 1.5;
-const TITLE_FONT = 14.5;
-const TOP_FONT = 8.6;
-const PAGENO_FONT = 7.8;
-const PAGENO_LH = 1.3;
+const TITLE_FONT = 14;
+const TOP_FONT = 8.4;
+const PAGENO_FONT = 7.6;
+const PAGENO_LH = 1.25;
 
-const BRAND_PAD_Y = 5;
-const BRAND_PAD_X = 11;
-const BRAND_GAP = 12;
-const LOGO_H = 44;
-const LOGO_MAX_W = 230;
-const CNAME_FONT = 13.5;
-const CNAME_LH = 1.2;
-const CMETA_FONT = 8.1;
-const CMETA_LH = 1.32;
-const CMETA_GAP = 1.2;
+const BRAND_PAD_Y = 3.5;
+const BRAND_PAD_X = 9;
+const BRAND_GAP = 10;
+const LOGO_H = 38;
+const LOGO_MAX_W = 220;
+const CNAME_FONT = 13;
+const CNAME_LH = 1.18;
+const CMETA_FONT = 7.9;
+const CMETA_LH = 1.26;
+const CMETA_GAP = 1;
 
-const KV_FONT = 8.4;
-const KV_LH = 1.32;
-const KV_PAD_Y = 1.1;
-const PARTY_PAD_Y = 4.5;
-const PARTY_PAD_X = 9;
+const KV_FONT = 8.2;
+const KV_LH = 1.24;
+const KV_PAD_Y = 0.7;
+const PARTY_PAD_Y = 3;
+const PARTY_PAD_X = 8;
 
 const SECTION_BORDER = 1.2;
 const FOOTER_BORDER = 1.5;
-const FILLER_MIN_PX = 18;
-const CONT_FONT = 8.2;
+const FILLER_MIN_PX = 6;
+const CONT_FONT = 8.0;
 const CONT_PAD_Y = 0;
 
-const WORDS_FONT = 8.6;
-const NOTE_FONT = 8.4;
-const NOTE_LH = 1.35;
-const TERMS_FONT = 8.2;
-const TERMS_LH = 1.32;
+const WORDS_FONT = 8.4;
+const NOTE_FONT = 8.2;
+const NOTE_LH = 1.28;
+const TERMS_FONT = 8.0;
+const TERMS_LH = 1.24;
 const TERMS_LABEL_W = 192;
 const TERMS_SEP_W = 9;
 const TERMS_SEQ_W = 18;
 const TERMS_CELL_PAD_X = 3;
-const EMPTY_TERMS_BOX_PX = 48;
+const EMPTY_TERMS_BOX_PX = 34;
 
 /** Width of an item-table column's text: its share of the frame less the cell padding and border. */
 const colText = (i: number): number => (COLS[i]! / 100) * FRAME_W - 2 * CELL_PAD_X - 1;
@@ -307,8 +307,8 @@ function partyPx(d: DocModel): number {
   const cellW = FRAME_W / 2 - 2 * PARTY_PAD_X - 1;
   const kvRow = (n: number) => 2 * KV_PAD_Y + Math.max(1, n) * KV_FONT * KV_LH;
   const leftV = cellW - 76 - 9 - 4;
-  const left = KV_FONT * KV_LH + 2
-    + Math.max(1, lines(m.supplierName ?? '—', cellW, 9.6, 800, { upper: true })) * 9.6 * LH + 3
+  const left = KV_FONT * KV_LH + 1.5
+    + Math.max(1, lines(m.supplierName ?? '—', cellW, 9.4, 800, { upper: true })) * 9.4 * LH + 2.5
     + kvRow(lines(m.supplierAddress ?? '—', leftV, KV_FONT, 600))
     + kvRow(lines(m.supplierGst ?? '—', leftV, KV_FONT, 800))
     + kvRow(lines(`${m.supplierStateCode ?? '—'}   State Name : ${m.supplierStateName ?? '—'}`, leftV, KV_FONT, 700));
@@ -320,7 +320,6 @@ function partyPx(d: DocModel): number {
     + kvRow(1)
     + kvRow(lines(m.supplierCode ?? '', rightV, KV_FONT, 600))
     + kvRow(lines(m.supplierContact ?? '', rightV, KV_FONT, 600))
-    + kvRow(1)
     + kvRow(lines(m.supplierMobile ?? '', rightV, KV_FONT, 600))
     + kvRow(lines(m.supplierEmail ?? '', rightV, KV_FONT, 600))
     + (m.indentNos ? kvRow(lines(m.indentNos, rightV, KV_FONT, 600)) : 0);
@@ -330,7 +329,7 @@ function partyPx(d: DocModel): number {
 function dearPx(): number {
   const l1 = lines(DEAR_LINE_1, FRAME_W - 18, KV_FONT, 400);
   const l2 = lines(DEAR_LINE_2, FRAME_W - 18, KV_FONT, 400);
-  return 2 * 4 + SECTION_BORDER + (l1 + l2) * KV_FONT * KV_LH;
+  return 2 * 2.5 + SECTION_BORDER + (l1 + l2) * KV_FONT * KV_LH;
 }
 
 function theadPx(): number {
@@ -401,7 +400,7 @@ function termRowPx(r: FlatTermRow): number {
   const valueW = FRAME_W - 18 - TERMS_LABEL_W - TERMS_SEP_W - TERMS_SEQ_W - 2 * TERMS_CELL_PAD_X;
   const v = lines(r.text, valueW, TERMS_FONT, 400);
   const k = r.showLabel ? lines(r.label, TERMS_LABEL_W - 2 * TERMS_CELL_PAD_X, TERMS_FONT, 700) : 0;
-  return 3 + (r.groupStart ? 2 : 0) + Math.max(1, v, k) * TERMS_FONT * TERMS_LH;
+  return 2 + (r.groupStart ? 1.5 : 0) + Math.max(1, v, k) * TERMS_FONT * TERMS_LH;
 }
 
 function effectivePoNote(m: PoPrintMeta): string {
@@ -411,12 +410,12 @@ function effectivePoNote(m: PoPrintMeta): string {
 function notePx(m: PoPrintMeta): number {
   const txt = effectivePoNote(m);
   const label = textWidth('Note :  ', NOTE_FONT, 700);
-  return SECTION_BORDER + 9 + Math.max(1, lines(txt, FRAME_W - 18, NOTE_FONT, 400, { preLine: true, firstLineIndent: label })) * NOTE_FONT * NOTE_LH;
+  return SECTION_BORDER + 7 + Math.max(1, lines(txt, FRAME_W - 18, NOTE_FONT, 400, { preLine: true, firstLineIndent: label })) * NOTE_FONT * NOTE_LH;
 }
 
 function signaturesPx(d: DocModel): number {
-  const forLines = Math.max(1, lines(`For , ${d.company.name}`, FRAME_W / 2 - 20, 8.6, 700, { upper: true }));
-  return SECTION_BORDER + 13 + forLines * 8.6 * LH + 28 + ROW_FONT * LH;
+  const forLines = Math.max(1, lines(`For , ${d.company.name}`, FRAME_W / 2 - 20, 8.4, 700, { upper: true }));
+  return SECTION_BORDER + 9 + forLines * 8.4 * LH + 22 + ROW_FONT * LH;
 }
 
 /** The estimated height (px) of every block of the printed PO, as the page plan uses them. */
@@ -524,14 +523,12 @@ export function paginatePurchaseOrder(d: DocModel): PoPagePlan[] {
     p.sigs = on;
   };
 
-  // 1. The item rows, page by page: up to 5 items per page wherever they fit
-  //    (never push the 5th item to the next page unnecessarily when it fits).
+  // 1. Fill each page naturally up to its usable content height (no artificial item cap
+  //    that breaks Page 1 early and forces 2-page orders onto a sparse 3rd page).
   let page = newPage();
   rows.forEach((_, i) => {
     page.items.push(i);
-    const overMaxCount = page.items.length > MAX_ITEMS_PER_PAGE;
-    const overHeight = page.items.length > 1 && !fits(page, false);
-    if (overMaxCount || overHeight) {
+    if (page.items.length > 1 && !fits(page, false)) {
       page.items.pop();
       page = newPage();
       page.items.push(i);
@@ -544,7 +541,6 @@ export function paginatePurchaseOrder(d: DocModel): PoPagePlan[] {
   if (fits(lastItems, true)) return finishPlan(pages, rows, terms);
   setFooter(lastItems, false);
   // ... or on a final page with empty item-table vertical columns above the bottom footer.
-  // Keep full 5-item pages intact rather than breaking a 5-item page into 4 + 1.
   {
     const next = newPage();
     setFooter(next, true);
@@ -636,7 +632,7 @@ const PO_CSS = `
       width: 210mm;
       height: 297mm;
       min-height: 297mm;
-      padding: 7mm 7mm 10mm 7mm;
+      padding: 6mm 6mm 8.5mm 6mm;
       margin-bottom: 14px;
       background: #fff;
       box-shadow: 0 3px 16px rgba(15, 23, 42, 0.16);
@@ -647,8 +643,8 @@ const PO_CSS = `
       display: flex;
       justify-content: space-between;
       align-items: center;
-      font-size: 7.8px;
-      line-height: 1.35;
+      font-size: 7.6px;
+      line-height: 1.3;
       color: #475569;
       padding-top: 3px;
       flex: none;
@@ -658,8 +654,8 @@ const PO_CSS = `
     body { width: auto; margin: 0; padding: 0; background: #fff; }
     .po-page {
       width: 100%;
-      height: 277.5mm;
-      min-height: 277.5mm;
+      height: 282mm;
+      min-height: 282mm;
       padding: 0;
       margin: 0;
       box-shadow: none;
@@ -765,10 +761,10 @@ const PO_CSS = `
     margin-bottom: 1px;
   }
   .po-sup-name {
-    font-size: 9.6px;
+    font-size: 9.4px;
     font-weight: 800;
     color: ${PO_NAVY_DARK};
-    margin-bottom: 3px;
+    margin-bottom: 2px;
     text-transform: uppercase;
     line-height: ${LH};
     overflow-wrap: anywhere;
@@ -791,7 +787,7 @@ const PO_CSS = `
 
   .po-dear {
     flex: none;
-    padding: 3.5px 9px;
+    padding: 2.5px 9px;
     border-bottom: ${SECTION_BORDER}px solid ${PO_FRAME};
     background: ${PO_TINT_BG};
     line-height: ${KV_LH};
@@ -908,30 +904,30 @@ ${COLS.map((w, i) => `  .po-col-${i + 1} { width: ${w}%; }`).join('\n')}
     page-break-inside: avoid;
   }
 
-  .po-terms { border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; padding: 4px 9px 6px; min-height: 46px; background: #ffffff; }
+  .po-terms { border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; padding: 3.5px 9px 4px; min-height: ${EMPTY_TERMS_BOX_PX}px; background: #ffffff; }
   .po-terms-title {
-    font-size: 8.8px;
+    font-size: 8.6px;
     font-weight: 800;
     color: ${PO_NAVY};
     text-transform: uppercase;
     letter-spacing: 0.4px;
     border-bottom: 1.5px solid #bfdbfe;
-    padding-bottom: 1.5px;
-    margin-bottom: 3px;
+    padding-bottom: 1px;
+    margin-bottom: 2px;
     break-after: avoid;
     page-break-after: avoid;
   }
-  .po-terms-cont { font-weight: 600; text-transform: none; color: #475569; font-size: 8px; }
+  .po-terms-cont { font-weight: 600; text-transform: none; color: #475569; font-size: 7.8px; }
   table.po-terms-table { width: 100%; font-size: ${TERMS_FONT}px; table-layout: fixed; }
-  table.po-terms-table td { padding: 1.5px ${TERMS_CELL_PAD_X}px; vertical-align: top; line-height: ${TERMS_LH}; }
+  table.po-terms-table td { padding: 1px ${TERMS_CELL_PAD_X}px; vertical-align: top; line-height: ${TERMS_LH}; }
   table.po-terms-table td.po-terms-k { width: ${TERMS_LABEL_W}px; font-weight: 700; color: ${PO_NAVY_DARK}; overflow-wrap: anywhere; }
   table.po-terms-table td.po-terms-sep { width: ${TERMS_SEP_W}px; text-align: center; font-weight: 700; color: ${PO_NAVY}; }
   table.po-terms-table td.po-terms-n { width: ${TERMS_SEQ_W}px; text-align: right; color: #475569; padding-right: 4px; }
   table.po-terms-table td.po-terms-v { overflow-wrap: anywhere; font-weight: 400; color: #1e293b; }
-  table.po-terms-table tr.po-terms-next > td { border-top: 1px dotted #cbd5e1; padding-top: 2.5px; }
+  table.po-terms-table tr.po-terms-next > td { border-top: 1px dotted #cbd5e1; padding-top: 1.5px; }
 
   .po-note {
-    padding: 4.5px 9px;
+    padding: 3.5px 9px;
     border-top: ${SECTION_BORDER}px solid ${PO_INNER_BORDER};
     font-size: ${NOTE_FONT}px;
     line-height: ${NOTE_LH};
@@ -944,10 +940,10 @@ ${COLS.map((w, i) => `  .po-col-${i + 1} { width: ${w}%; }`).join('\n')}
   }
 
   table.po-sigs { width: 100%; table-layout: fixed; border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; background: ${PO_SOFT_BG}; break-inside: avoid; page-break-inside: avoid; }
-  table.po-sigs td { width: 50%; padding: 5px 10px 6px; text-align: center; vertical-align: top; font-size: ${ROW_FONT}px; }
+  table.po-sigs td { width: 50%; padding: 4px 10px 4px; text-align: center; vertical-align: top; font-size: ${ROW_FONT}px; }
   table.po-sigs td:first-child { border-right: ${SECTION_BORDER}px solid ${PO_FRAME}; }
-  .po-sig-for { font-weight: 700; color: ${PO_NAVY_DARK}; text-transform: uppercase; font-size: 8.5px; }
-  .po-sig-space { height: 28px; display: flex; align-items: flex-end; justify-content: center; font-size: 8.6px; font-weight: 700; padding-bottom: 2px; color: #0f172a; }
+  .po-sig-for { font-weight: 700; color: ${PO_NAVY_DARK}; text-transform: uppercase; font-size: 8.4px; }
+  .po-sig-space { height: 22px; display: flex; align-items: flex-end; justify-content: center; font-size: 8.4px; font-weight: 700; padding-bottom: 2px; color: #0f172a; }
   .po-sig-role { font-weight: 700; color: ${PO_NAVY}; }
   .po-sig-sub { font-size: 7.7px; color: #475569; }
 `;
@@ -1051,7 +1047,6 @@ function partyHtml(d: DocModel): string {
           <tr><td class="po-kv-k">Expected Date</td><td class="po-kv-sep">:</td><td colspan="2" class="po-kv-v">${m.expectedDate ? esc(fmtSlashDate(m.expectedDate)) : '—'}</td></tr>
           <tr><td class="po-kv-k">Supplier Code</td><td class="po-kv-sep">:</td><td colspan="2" class="po-kv-v">${show(m.supplierCode)}</td></tr>
           <tr><td class="po-kv-k">Contact person</td><td class="po-kv-sep">:</td><td colspan="2" class="po-kv-v">${show(m.supplierContact)}</td></tr>
-          <tr><td class="po-kv-k">Tel No.</td><td class="po-kv-sep">:</td><td colspan="2" class="po-kv-v"></td></tr>
           <tr><td class="po-kv-k">Mobile no</td><td class="po-kv-sep">:</td><td colspan="2" class="po-kv-v">${show(m.supplierMobile)}</td></tr>
           <tr><td class="po-kv-k">E-mail</td><td class="po-kv-sep">:</td><td colspan="2" class="po-kv-v">${show(m.supplierEmail)}</td></tr>
           ${indentRow}
@@ -1238,7 +1233,7 @@ export function renderPurchaseOrderHtml(d: DocModel): string {
 ${PRINT_DOCUMENT_CSP_META}
 <title>${esc(d.docNo)}</title>
 <style>
-  @page { size: A4 portrait; margin: 7mm 7mm 10mm 7mm;
+  @page { size: A4 portrait; margin: 6mm 6mm 8.5mm 6mm;
     @bottom-left { content: ${cssString(`${d.company.brand || d.company.name} · P.O. ${d.docNo}`)}; font-size: 7.5px; color: #475569; font-family: 'Segoe UI', Arial, sans-serif; }
     @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 7.8px; font-weight: 700; color: #163663; font-family: 'Segoe UI', Arial, sans-serif; }
   }

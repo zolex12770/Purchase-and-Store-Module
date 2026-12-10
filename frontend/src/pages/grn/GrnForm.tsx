@@ -69,7 +69,7 @@ import {
 } from '../../lib/grnPick';
 import { grnSaveOutcome, lineQcView, lineQcProblem, qcOnLoad, QC_WAIVER_PERMISSION } from '../../lib/grnQc';
 import { refreshAfterGrnChange } from '../../lib/grnRefresh';
-import { handleFormKeyDown } from '../../lib/keyboardNav';
+import { handleFormKeyDown, handleSelectableRowKeyDown } from '../../lib/keyboardNav';
 import {
   grnExcessLines, excessLinesFromError, excessOf, excessWarning, withExcess, type ExcessConfirmation, type ExcessLine,
 } from '../../lib/excessQty';
@@ -1062,7 +1062,12 @@ function GrnFormView() {
                 const otherSupplier = lockSupplierId != null && head.supplier_id !== lockSupplierId;
                 return [
                   <tr key={`g${g.key}`} className={`pick-group ${pickable ? '' : 'is-blocked'}`}
-                      onClick={() => { if (pickable) pickPo(g.rows); else if (otherSupplier) explainOtherSupplier(head); }}>
+                      tabIndex={0}
+                      onClick={() => { if (pickable) pickPo(g.rows); else if (otherSupplier) explainOtherSupplier(head); }}
+                      onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                        onToggle: pickable ? () => pickPo(g.rows) : undefined,
+                        disabled: !pickable,
+                      })}>
                     <td>
                       <TriCheck state={state} disabled={!pickable} onChange={() => pickPo(g.rows)}
                                 label={`Select all pending items of PO ${head.po_no}`} />
@@ -1094,7 +1099,12 @@ function GrnFormView() {
                     return (
                       <tr key={r.po_line_id}
                           className={`pick-line ${on ? 'is-picked' : ''} ${reason ? 'is-blocked' : ''}`}
-                          onClick={() => pickLine(r)}>
+                          tabIndex={0}
+                          onClick={() => pickLine(r)}
+                          onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                            onToggle: () => pickLine(r),
+                            disabled: Boolean(reason),
+                          })}>
                         <td style={{ paddingLeft: 26 }}>
                           <input type="checkbox" className="pick-check" checked={on} disabled={Boolean(reason)}
                                  aria-label={`Select ${r.item_code} from PO ${r.po_no}`}
@@ -1103,9 +1113,6 @@ function GrnFormView() {
                         <td>
                           <div className="cell-code">{r.item_code}</div>
                           <div style={{ fontWeight: 600 }}>{r.item_description}</div>
-                          {r.item_specification && (
-                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
-                          )}
                           {/* The different-supplier reason is already stated once on the PO row. */}
                           {reason && reason !== GRN_BLOCK.OTHER_SUPPLIER && <span className="pick-reason">{reason}</span>}
                         </td>
@@ -1531,9 +1538,14 @@ function GrnFormView() {
                                     const reason = on ? null : blockReason(r);
                                     return (
                                       <tr key={r.po_line_id}
-                                          className={on ? 'is-picked' : reason ? 'is-blocked' : ''}
+                                          className={`pick-line ${on ? 'is-picked' : reason ? 'is-blocked' : ''}`}
                                           style={{ cursor: reason ? 'default' : 'pointer' }}
-                                          onClick={() => pickLine(r)}>
+                                          tabIndex={0}
+                                          onClick={() => pickLine(r)}
+                                          onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                                            onToggle: () => pickLine(r),
+                                            disabled: Boolean(reason),
+                                          })}>
                                         <td>
                                           <input type="checkbox" className="pick-check" checked={on} disabled={Boolean(reason)}
                                                  aria-label={`Select ${r.item_code} from PO ${r.po_no}`}
@@ -1542,9 +1554,6 @@ function GrnFormView() {
                                         <td>
                                           <div className="cell-code">{r.item_code}</div>
                                           <div style={{ fontWeight: 600 }}>{r.item_description}</div>
-                                          {r.item_specification && (
-                                            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
-                                          )}
                                           {reason && reason !== GRN_BLOCK.OTHER_SUPPLIER && <span className="pick-reason">{reason}</span>}
                                         </td>
                                         <td className="right num">{qty(r.po_qty)} {text(r.uom_code)}</td>
@@ -1818,9 +1827,6 @@ function GrnFormView() {
                             )}
                           </div>
                           <div className="cell-wrap cell-strong">{l.itemDescription}</div>
-                          {l.itemSpecification && (
-                            <div className="cell-wrap cell-muted" style={{ fontSize: 'var(--text-2xs)' }}>{l.itemSpecification}</div>
-                          )}
                           <div className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }}
                                title={l.mlnNo ? 'Assigned when this line was posted — never reissued' : 'MLN is issued automatically when this GRN is posted'}>
                             MLN: {l.mlnNo ?? 'given when posted'}

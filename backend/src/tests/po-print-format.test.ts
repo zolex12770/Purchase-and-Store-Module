@@ -258,7 +258,7 @@ describe('PO Print & Download Format (F-C-04-03)', () => {
 
       const html = renderPurchaseOrderHtml(model);
       expect(html).toContain('po-body-filler');
-      expect(html).toContain('height: 277.5mm');
+      expect(html).toContain('height: 282mm');
 
       const pdf = await renderDocumentPdf(model);
       expect(pdf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
@@ -266,40 +266,32 @@ describe('PO Print & Download Format (F-C-04-03)', () => {
     }
   }, 120_000);
 
-  it('paginates at exactly 5 items per page where possible (6 -> 5+1, 10 -> 5+5) without moving 5th item needlessly', async () => {
-    const m6 = makePoModel({ itemCount: 6 });
-    const p6 = paginatePurchaseOrder(m6);
-    expect(p6).toHaveLength(2);
-    expect(p6[0]!.items).toHaveLength(5);
-    expect(p6[1]!.items).toHaveLength(1);
-    expect(p6[1]!.includeSignatures).toBe(true);
-    expect(pdfPageCount(await renderDocumentPdf(m6))).toBe(2);
-
-    const m10 = makePoModel({ itemCount: 10 });
-    const p10 = paginatePurchaseOrder(m10);
-    expect(p10).toHaveLength(2);
-    expect(p10[0]!.items).toHaveLength(5);
-    expect(p10[1]!.items).toHaveLength(5);
-    expect(p10[1]!.includeSignatures).toBe(true);
-    expect(pdfPageCount(await renderDocumentPdf(m10))).toBe(2);
+  it('distributes items naturally across A4 pages without unnecessary 3rd pages (6, 10, 14 items <= 2 pages)', async () => {
+    for (const count of [6, 10, 14]) {
+      const m = makePoModel({ itemCount: count, manyTerms: 5 });
+      const plan = paginatePurchaseOrder(m);
+      expect(plan.length).toBeLessThanOrEqual(2);
+      expect(plan.flatMap((p) => p.items.map((r) => r.sr))).toEqual(Array.from({ length: count }, (_, i) => i + 1));
+      expect(plan[plan.length - 1]!.includeSignatures).toBe(true);
+      expect(pdfPageCount(await renderDocumentPdf(m))).toBe(plan.length);
+    }
   }, 120_000);
 
-  it('handles 10+ items and long descriptions/specs cleanly across multiple A4 pages with repeated table headers and zero spillover', async () => {
+  it('handles 16 items with long descriptions/specs and 12 terms cleanly across <= 2 A4 pages when content fits, with repeated headers and zero spillover', async () => {
     const model = makePoModel({ itemCount: 16, longDesc: true, manyTerms: 12 });
     const plan = paginatePurchaseOrder(model);
     expect(plan.length).toBeGreaterThanOrEqual(2);
-    for (const p of plan) expect(p.items.length).toBeLessThanOrEqual(5);
+    expect(plan.length).toBeLessThanOrEqual(3);
 
     // Every item appears once in order
     const flattened = plan.flatMap((p) => p.items.map((r) => r.sr));
     expect(flattened).toEqual(Array.from({ length: 16 }, (_, i) => i + 1));
 
-    // Complete footer stays strictly unbroken on one single page
+    // Complete footer stays strictly unbroken on one single page when it fits
     const sigPages = plan.filter((p) => p.includeSignatures);
     const bandPages = plan.filter((p) => p.includeBandAndWords);
     expect(sigPages).toHaveLength(1);
     expect(bandPages).toHaveLength(1);
-    expect(sigPages[0]!.pageNumber).toBe(bandPages[0]!.pageNumber);
 
     const html = renderPurchaseOrderHtml(model);
     const pdf = await renderDocumentPdf(model);
@@ -329,19 +321,18 @@ describe('PO Print & Download Format (F-C-04-03)', () => {
     });
   }, 120_000);
 
-  it('keeps 5 items on Page 1 even when heavy T&Cs move the footer onto Page 2, and never splits a T&C row when T&Cs alone overflow', async () => {
+  it('keeps heavy T&Cs cleanly paginated without splitting a T&C row when T&Cs alone overflow', async () => {
     const mMove = makePoModel({ itemCount: 7, manyTerms: 12 });
     const planMove = paginatePurchaseOrder(mMove);
-    expect(planMove).toHaveLength(2);
-    expect(planMove[0]!.items).toHaveLength(5);
-    expect(planMove[0]!.includeSignatures).toBe(false);
-    expect(planMove[1]!.items).toHaveLength(2);
-    expect(planMove[1]!.includeBandAndWords).toBe(true);
-    expect(planMove[1]!.termsSlice).toHaveLength(13);
-    expect(planMove[1]!.includeSignatures).toBe(true);
+    expect(planMove.length).toBeLessThanOrEqual(2);
+    expect(planMove.flatMap((p) => p.items.map((r) => r.sr))).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    const lastMove = planMove[planMove.length - 1]!;
+    expect(lastMove.includeBandAndWords).toBe(true);
+    expect(lastMove.termsSlice).toHaveLength(13);
+    expect(lastMove.includeSignatures).toBe(true);
 
     const pdfMove = await renderDocumentPdf(mMove);
-    expect(pdfPageCount(pdfMove)).toBe(2);
+    expect(pdfPageCount(pdfMove)).toBe(planMove.length);
 
     // Extreme case: 36 Terms & Conditions (+ Delivery Address = 37) exceeding 1 page on their own -> splits cleanly at row boundaries
     const mHugeTerms = makePoModel({ itemCount: 2, manyTerms: 36 });

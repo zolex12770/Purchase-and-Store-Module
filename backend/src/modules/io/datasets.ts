@@ -13,7 +13,7 @@
  * requisitions" view 22 requisitions and all 1,256 in the file.
  */
 import type { z } from 'zod';
-import type { SqlBuilder } from '../../db/index.js';
+import { itemPendingGrnJoin, type SqlBuilder } from '../../db/index.js';
 import { csvIdArray } from '../../core/http.js';
 import { listSchema as itemListSchema, buildItemFilter } from '../masters/item.routes.js';
 import { listSchema as supplierListSchema, buildSupplierFilter } from '../masters/supplier.routes.js';
@@ -245,6 +245,8 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'uom_code', header: 'UOM', width: 8 },
       { key: 'ordered_qty', header: 'Ordered Qty', type: 'number', width: 13 },
       { key: 'pending_qty', header: 'Pending Qty', type: 'number', width: 13 },
+      { key: 'live_stock_qty', header: 'Live Stock', type: 'number', width: 13 },
+      { key: 'pending_grn_qty', header: 'Pending GRN', type: 'number', width: 13 },
       { key: 'item_specification', header: 'Item Specification', width: 40 },
       { key: 'line_remarks', header: 'Line Remarks', width: 25 },
       { key: 'department_name', header: 'Department', width: 18 },
@@ -259,11 +261,15 @@ export const DATASETS: Record<string, DatasetDef> = {
       return {
         sql: `SELECT v.indent_no, ih.financial_year, v.indent_date, v.indent_status, v.line_no, v.item_code,
                      v.item_description, v.indent_qty, u.code AS uom_code, v.ordered_qty,
-                     v.pending_qty, v.item_specification, COALESCE(pil.remarks, '') AS line_remarks,
+                     v.pending_qty, COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
+                     COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
+                     v.item_specification, COALESCE(pil.remarks, '') AS line_remarks,
                      d.name AS department_name, cc.name AS cost_centre_name, v.line_status
                 FROM v_indent_line_balance v
                 JOIN purchase_indent_headers ih ON ih.id = v.indent_id
                 LEFT JOIN purchase_indent_lines pil ON pil.id = v.indent_line_id
+                LEFT JOIN items itm ON itm.id = v.item_id
+                ${itemPendingGrnJoin('v.item_id')}
                 LEFT JOIN lookups u  ON u.id  = v.uom_id
                 LEFT JOIN lookups d  ON d.id  = v.department_id
                 LEFT JOIN lookups cc ON cc.id = v.cost_centre_id

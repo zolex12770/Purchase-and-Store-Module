@@ -76,7 +76,7 @@ import {
   splitByIndentType, heldIndentType, otherIndentTypeReason, keepOnlyIndentType, seriesOfIndentLine,
   type SavedPoState,
 } from '../../lib/poFromIndent';
-import { handleFormKeyDown } from '../../lib/keyboardNav';
+import { handleFormKeyDown, handleSelectableRowKeyDown } from '../../lib/keyboardNav';
 import { newLineUid } from '../../lib/lineUid';
 import { checkLineQuantities, compareQty, isBlankLine, plainQty, sumQty } from '../../lib/quantity';
 import { useEditLoad, isStaleEdit } from '../../lib/editForm';
@@ -162,6 +162,8 @@ interface EligibleLine extends UrsSupplierFields {
   ordered_qty: string;
   /** Pending PO: the HOD-approved quantity less what valid POs hold (p3-flow: approved-based on the server). */
   pending_qty: string;
+  live_stock_qty?: string | number | null;
+  pending_grn_qty?: string | number | null;
   /** The HOD-approved quantity of the line (p3-flow, migration 067); absent on an older server. */
   approved_qty?: string;
   estimated_rate: string | null;
@@ -1535,6 +1537,8 @@ export default function PoForm() {
                           <th className="right">Asked Qty</th>
                           <th className="right">Ordered Qty</th>
                           <th className="right">Pending Qty</th>
+                          <th className="right">Live Stock</th>
+                          <th className="right">Pending GRN</th>
                           <th style={{ width: 140, textAlign: 'center' }}>Sources</th>
                         </tr>
                       </thead>
@@ -1550,7 +1554,13 @@ export default function PoForm() {
                           const totalPending = g.rows.reduce((s, r) => s + Number(r.pending_qty || 0), 0);
                           return [
                             <tr key={`item-${head.item_id}`} className={`pick-group ${pickable ? '' : 'is-blocked'}`}
-                                onClick={() => { if (pickable) pickIndent(g.rows); }}>
+                                tabIndex={0}
+                                onClick={() => { if (pickable) pickIndent(g.rows); }}
+                                onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                                  onToggle: pickable ? () => pickIndent(g.rows) : undefined,
+                                  onEnter: () => toggleExpandItem(head.item_id),
+                                  disabled: !pickable,
+                                })}>
                               <td>
                                 <TriCheck state={state} disabled={!pickable} onChange={() => pickIndent(g.rows)}
                                           label={`Select all indent quantities for item ${head.item_code}`} />
@@ -1572,6 +1582,10 @@ export default function PoForm() {
                               <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(totalOrdered)}</td>
                               <td className="right num" style={{ fontWeight: 700, color: 'var(--warning-700)' }}>
                                 {qty(totalPending)} {text(head.uom_code)}
+                              </td>
+                              <td className="right num cell-muted">{head.live_stock_qty != null ? qty(head.live_stock_qty) : '—'}</td>
+                              <td className="right num" style={{ color: Number(head.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-muted)', fontWeight: Number(head.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+                                {head.pending_grn_qty != null ? qty(head.pending_grn_qty) : '—'}
                               </td>
                               <td style={{ textAlign: 'center' }}>
                                 <Button
@@ -1595,7 +1609,12 @@ export default function PoForm() {
                               return (
                                 <tr key={r.indent_line_id} className={`pick-line ${on ? 'is-picked' : ''} ${blocked ? 'is-blocked' : ''}`}
                                     style={{ background: 'var(--surface-zebra, #f8fafc)' }}
-                                    onClick={() => pickLine(r)}>
+                                    tabIndex={0}
+                                    onClick={() => pickLine(r)}
+                                    onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                                      onToggle: () => pickLine(r),
+                                      disabled: blocked,
+                                    })}>
                                   <td style={{ paddingLeft: 26 }}>
                                     <input type="checkbox" className="pick-check" checked={on} disabled={blocked}
                                            aria-label={`Select indent ${r.indent_no}`}
@@ -1643,6 +1662,8 @@ export default function PoForm() {
                           <th className="right">Asked</th>
                           <th className="right">Already ordered</th>
                           <th className="right">Waiting to order</th>
+                          <th className="right">Live Stock</th>
+                          <th className="right">Pending GRN</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1653,7 +1674,12 @@ export default function PoForm() {
                           const pickable = g.rows.some((r) => canPick(r) || picked.has(r.indent_line_id));
                           return [
                             <tr key={`g${g.key}`} className={`pick-group ${pickable ? '' : 'is-blocked'}`}
-                                onClick={() => { if (pickable) pickIndent(g.rows); }}>
+                                tabIndex={0}
+                                onClick={() => { if (pickable) pickIndent(g.rows); }}
+                                onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                                  onToggle: pickable ? () => pickIndent(g.rows) : undefined,
+                                  disabled: !pickable,
+                                })}>
                               <td>
                                 <TriCheck state={state} disabled={!pickable} onChange={() => pickIndent(g.rows)}
                                           label={`Select all items of indent ${head.indent_no}`} />
@@ -1678,7 +1704,7 @@ export default function PoForm() {
                                   </span>
                                 )}
                               </td>
-                              <td colSpan={3} className="right" style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
+                              <td colSpan={5} className="right" style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
                                 {!pickable ? (blockReason(head, picked) ?? 'Another supplier').split(':')[0]
                                   : state === 'all' ? 'All items selected'
                                     : state === 'some' ? 'Some items selected'
@@ -1691,7 +1717,12 @@ export default function PoForm() {
                               const blocked = !on && !canPick(r);
                               return (
                                 <tr key={r.indent_line_id} className={`pick-line ${on ? 'is-picked' : ''} ${blocked ? 'is-blocked' : ''}`}
-                                    onClick={() => pickLine(r)}>
+                                    tabIndex={0}
+                                    onClick={() => pickLine(r)}
+                                    onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                                      onToggle: () => pickLine(r),
+                                      disabled: blocked,
+                                    })}>
                                   <td style={{ paddingLeft: 26 }}>
                                     <input type="checkbox" className="pick-check" checked={on} disabled={blocked}
                                            aria-label={`Select ${r.item_code} from indent ${r.indent_no}`}
@@ -1714,6 +1745,10 @@ export default function PoForm() {
                                     {r.approved_qty != null && Number(r.approved_qty) !== Number(r.indent_qty) && (
                                       <div style={{ fontSize: 'var(--text-2xs)', fontWeight: 400, color: 'var(--text-muted)' }}>of {qty(r.approved_qty)} HOD-approved</div>
                                     )}
+                                  </td>
+                                  <td className="right num cell-muted">{r.live_stock_qty != null ? qty(r.live_stock_qty) : '—'}</td>
+                                  <td className="right num" style={{ color: Number(r.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-muted)', fontWeight: Number(r.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+                                    {r.pending_grn_qty != null ? qty(r.pending_grn_qty) : '—'}
                                   </td>
                                 </tr>
                               );

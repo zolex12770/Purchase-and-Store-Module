@@ -293,9 +293,6 @@ export function GrnSubRow({ grnId }: { grnId: number }) {
                   <td>
                     <div className="cell-code">{l.item_code}</div>
                     <div style={{ fontWeight: 600 }}>{l.item_description}</div>
-                    {l.item_specification && (
-                      <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{l.item_specification}</div>
-                    )}
                   </td>
                   {lines.some((line) => line.po_no) && (
                     <td><span className="cell-code">{l.po_no ?? '—'}</span></td>
@@ -342,6 +339,8 @@ interface IndentLineData {
   indent_qty: string | number;
   ordered_qty: string | number;
   pending_qty: string | number;
+  live_stock_qty?: string | number | null;
+  pending_grn_qty?: string | number | null;
   department_name?: string | null;
   cost_centre_name?: string | null;
   line_status?: string | null;
@@ -426,6 +425,8 @@ export function IndentSubRow({ indentId }: { indentId: number }) {
                 <th className="right">Indent Qty</th>
                 <th className="right">Ordered Qty</th>
                 <th className="right">Waiting to Order</th>
+                <th className="right">Live Stock</th>
+                <th className="right">Pending GRN</th>
                 <th>Status</th>
               </tr>
             </thead>
@@ -450,6 +451,12 @@ export function IndentSubRow({ indentId }: { indentId: number }) {
                     <td className="right num" style={{ fontWeight: 700, color: isPending ? 'var(--warning-700)' : 'var(--text-muted)' }}>
                       {qty(l.pending_qty)} {text(l.uom_code)}
                     </td>
+                    <td className="right num" style={{ color: 'var(--text-muted)' }}>
+                      {l.live_stock_qty != null ? qty(l.live_stock_qty) : '—'}
+                    </td>
+                    <td className="right num" style={{ color: Number(l.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-muted)', fontWeight: Number(l.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+                      {l.pending_grn_qty != null ? qty(l.pending_grn_qty) : '—'}
+                    </td>
                     <td>
                       <StatusBadge status={Number(l.ordered_qty) > 0 ? 'PARTIALLY_ORDERED' : 'NOT_ORDERED'} plain />
                     </td>
@@ -473,6 +480,8 @@ interface RequisitionLineData {
   issued_qty: string | number;
   pending_qty: string | number;
   available_stock?: string | null;
+  live_stock_qty?: string | number | null;
+  pending_grn_qty?: string | number | null;
   line_status: string;
 }
 
@@ -538,7 +547,8 @@ export function RequisitionSubRow({ requisitionId }: { requisitionId: number }) 
               <tr>
                 <th style={{ width: 34 }}>#</th>
                 <th>Item</th>
-                <th className="right">Available Stock</th>
+                <th className="right">Live Stock</th>
+                <th className="right">Pending GRN</th>
                 <th className="right">Requested</th>
                 <th className="right">Issued</th>
                 <th className="right">Pending Issue</th>
@@ -556,7 +566,10 @@ export function RequisitionSubRow({ requisitionId }: { requisitionId: number }) 
                       <div style={{ fontWeight: 600 }}>{l.item_description}</div>
                     </td>
                     <td className="right num" style={{ color: 'var(--text-muted)' }}>
-                      {l.available_stock != null ? qty(l.available_stock) : '—'}
+                      {(l.live_stock_qty ?? l.available_stock) != null ? qty(l.live_stock_qty ?? l.available_stock!) : '—'}
+                    </td>
+                    <td className="right num" style={{ color: Number(l.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-muted)', fontWeight: Number(l.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+                      {l.pending_grn_qty != null ? qty(l.pending_grn_qty) : '—'}
                     </td>
                     <td className="right num">{qty(l.requested_qty)} {text(l.uom_code)}</td>
                     <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(l.issued_qty)}</td>

@@ -846,8 +846,8 @@ export default function IndentForm() {
                     <th style={{ minWidth: 160 }}>Remark</th>
                     <th style={{ minWidth: 200 }}>Machine No.</th>
                     <th style={{ minWidth: 130 }}>URS</th>
-                    <th className="right" style={{ width: 90 }}>Live Qty</th>
-                    <th className="right" style={{ width: 130 }}>Pending GRN Qty</th>
+                    <th className="right" style={{ width: 95 }}>Live Stock</th>
+                    <th className="right" style={{ width: 115 }}>Pending GRN</th>
                   </tr>
                 </thead>
                 <tbody>

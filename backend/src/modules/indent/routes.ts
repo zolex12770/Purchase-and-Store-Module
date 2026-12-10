@@ -8,7 +8,7 @@
  */
 import { Router } from 'express';
 import { z } from 'zod';
-import { query, queryOne, withTransaction, withSnapshot, txQuery, txQueryOne, SqlBuilder } from '../../db/index.js';
+import { query, queryOne, withTransaction, withSnapshot, txQuery, txQueryOne, SqlBuilder, itemPendingGrnJoin } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
   parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvArray, csvIdArray,
@@ -287,10 +287,26 @@ router.get(
               b.total_estimated_value, b.eligible_line_count,
               b.total_approved_qty, b.total_pending_po_qty, b.pending_hod_line_count, b.approved_line_count,
               b.rejected_line_count, b.open_line_count, b.approval_state, b.overdue_line_count,
+              st.live_stock_qty, st.pending_grn_qty, st.stock_uom_code,
               (CURRENT_DATE - h.indent_date)::int AS age_days,
               CASE WHEN ${decidableIndentSql(b.push(currentUserId ?? 0), 'h.department_id')} THEN TRUE ELSE FALSE END AS viewer_may_decide
          FROM purchase_indent_headers h
          JOIN v_indent_header_balance b ON b.indent_id = h.id
+         LEFT JOIN LATERAL (
+           SELECT CASE WHEN COUNT(DISTINCT u.id) <= 1 THEN COALESCE(SUM(di.live_stock_qty), 0) ELSE NULL END AS live_stock_qty,
+                  CASE WHEN COUNT(DISTINCT u.id) <= 1 THEN COALESCE(SUM(di.pending_grn_qty), 0) ELSE NULL END AS pending_grn_qty,
+                  CASE WHEN COUNT(DISTINCT u.id) = 1 THEN MAX(u.code) ELSE NULL END AS stock_uom_code
+             FROM (
+               SELECT DISTINCT il.item_id, il.uom_id,
+                      COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
+                      COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty
+                 FROM purchase_indent_lines il
+                 LEFT JOIN items itm ON itm.id = il.item_id
+                 ${itemPendingGrnJoin('il.item_id')}
+                WHERE il.indent_id = h.id
+             ) di
+             LEFT JOIN lookups u ON u.id = di.uom_id
+         ) st ON TRUE
          LEFT JOIN lookups it ON it.id = h.indent_type_id
          LEFT JOIN lookups d  ON d.id  = h.department_id
          LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
@@ -405,6 +421,8 @@ router.get(
               v.suggested_supplier_id, s.supplier_name AS suggested_supplier_name,
               ih.remarks AS indent_remarks,
               COALESCE(pil.remarks, '') AS line_remarks,
+              COALESCE(iml.live_stock_qty, 0) AS live_stock_qty,
+              COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
               (CURRENT_DATE - v.indent_date)::int AS age_days,
               -- Migration 148: the machine the indent line is for (the PO line derives its machine from it).
               pil.machine_id, pil.machine_no,
@@ -425,6 +443,7 @@ router.get(
          LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
          LEFT JOIN lookups it ON it.id = v.indent_type_id
          LEFT JOIN items iml ON iml.id = v.item_id
+         ${itemPendingGrnJoin('v.item_id')}
          LEFT JOIN lookups il ON il.id = iml.indent_type_id
          LEFT JOIN suppliers s ON s.id = v.suggested_supplier_id
          ${b.where()}
@@ -483,6 +502,8 @@ router.get(
               SUM(v.indent_qty) AS total_indent_qty,
               SUM(v.ordered_qty) AS total_ordered_qty,
               SUM(v.pending_po_qty) AS total_pending_qty,
+              COALESCE(MAX(iml.live_stock_qty), 0) AS live_stock_qty,
+              COALESCE(MAX(pgrn.pending_grn_qty), 0) AS pending_grn_qty,
               COUNT(DISTINCT v.indent_id)::int AS distinct_indents_count,
               COUNT(*)::int AS line_count,
               MIN(v.indent_date) AS earliest_indent_date,
@@ -521,6 +542,8 @@ router.get(
          LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
          LEFT JOIN lookups it ON it.id = v.indent_type_id
          LEFT JOIN suppliers s ON s.id = v.suggested_supplier_id
+         LEFT JOIN items iml ON iml.id = v.item_id
+         ${itemPendingGrnJoin('v.item_id')}
          ${b.where()}
         GROUP BY v.item_id, v.item_code, v.item_description, v.uom_id, u.code
         ORDER BY MAX((CURRENT_DATE - v.indent_date)::int) DESC, v.item_code ASC
@@ -564,7 +587,9 @@ export async function getIndentDocument(
   if (!header) return null;
 
   const rawLines = await query<Record<string, unknown> & { line_approval_status: string | null; is_closed: boolean; on_purchase_order: boolean }>(
-    `SELECT v.*, i.item_name, i.hsn_code, u.code AS uom_code, u.name AS uom_name,
+    `SELECT v.*, i.item_name, i.hsn_code, COALESCE(i.live_stock_qty, 0) AS live_stock_qty,
+            COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
+            u.code AS uom_code, u.name AS uom_name,
             d.name AS department_name, cc.name AS cost_centre_name,
             l.remarks, l.closed_reason, l.closed_at, cb.employee_name AS closed_by_name,
             l.approval_reason, l.approval_decided_at, l.approval_authority, l.approval_source,
@@ -593,6 +618,7 @@ export async function getIndentDocument(
        LEFT JOIN users cb ON cb.id = l.closed_by
        LEFT JOIN users ad ON ad.id = l.approval_decided_by
        JOIN items i ON i.id = v.item_id
+       ${itemPendingGrnJoin('v.item_id')}
        LEFT JOIN lookups iu ON iu.id = i.uom_id
        LEFT JOIN lookups u  ON u.id  = v.uom_id
        LEFT JOIN lookups d  ON d.id  = v.department_id

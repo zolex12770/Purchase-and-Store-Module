@@ -28,6 +28,7 @@ import { Banner, Button, EmptyState, ErrorState, IconButton, OverflowMenu, Popov
 import { autoFrozenRight, columnKind, planLegacyFooter, sentenceCaseHeader } from './dataTableModel';
 import type { PageMeta } from '../lib/api';
 import { tablePrefsStore, currentUserId } from '../lib/tableConfig/store';
+import { handleSelectableRowKeyDown } from '../lib/keyboardNav';
 
 export { sentenceCaseHeader } from './dataTableModel';
 
@@ -737,12 +738,11 @@ export function DataTable<T>({
                       <tr
                         className={`${onRowClick || (hasExpandable && expandOnRowClick) ? 'clickable' : ''} ${selectedKey === key || (selectable && ticked.has(key)) ? 'selected' : ''} ${isExpanded ? 'is-expanded' : ''}`}
                         onClick={handleRowClick}
-                        tabIndex={hasExpandable || onRowClick ? 0 : undefined}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' && e.target === e.currentTarget) {
-                            handleRowClick();
-                          }
-                        }}
+                        tabIndex={hasExpandable || onRowClick || selectable ? 0 : undefined}
+                        onKeyDown={(e) => handleSelectableRowKeyDown(e, {
+                          onToggle: selectable ? () => toggleTick(key) : undefined,
+                          onEnter: handleRowClick,
+                        })}
                       >
                         {selectable && (
                           <td style={{ width: 38, padding: '0 4px', textAlign: 'center' }} onClick={(e) => e.stopPropagation()}>

@@ -52,6 +52,8 @@ interface RequisitionLine {
   pending_qty: string;
   excess_qty: string;
   available_stock: string | null;
+  live_stock_qty?: string | number | null;
+  pending_grn_qty?: string | number | null;
   line_status: string;
   issue_count: number;
   remarks: string;
@@ -406,7 +408,8 @@ export default function RequisitionDetail() {
                   <th className="right">Issued</th>
                   <th className="right">Pending</th>
                   <th className="right">Excess</th>
-                  <th className="right">Available Stock</th>
+                  <th className="right">Live Stock</th>
+                  <th className="right">Pending GRN</th>
                   {canSeeFinancials && <th className="right" style={{ minWidth: 105 }}>Rate</th>}
                   {canSeeFinancials && <th className="right" style={{ minWidth: 110 }}>Value</th>}
                   <th className="center">Status</th>
@@ -429,7 +432,10 @@ export default function RequisitionDetail() {
                     <td className="right num">{qty(l.issued_qty)}</td>
                     <td className="right num" style={{ color: Number(l.pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>{qty(l.pending_qty)}</td>
                     <td className="right num" style={{ color: Number(l.excess_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)' }}>{qty(l.excess_qty)}</td>
-                    <td className="right num cell-muted">{l.available_stock != null ? qty(l.available_stock) : '—'}</td>
+                    <td className="right num cell-muted">{(l.live_stock_qty ?? l.available_stock) != null ? qty(l.live_stock_qty ?? l.available_stock!) : '—'}</td>
+                    <td className="right num" style={{ color: Number(l.pending_grn_qty ?? 0) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-faint)', fontWeight: Number(l.pending_grn_qty ?? 0) > 0 ? 600 : 400 }}>
+                      {l.pending_grn_qty != null ? qty(l.pending_grn_qty) : '—'}
+                    </td>
                     {canSeeFinancials && (
                       <td className="right num">
                         {l.estimated_rate != null && Number(l.estimated_rate) > 0 ? (
@@ -478,6 +484,7 @@ export default function RequisitionDetail() {
                   <td className="right num">{qty(totalIssued)}</td>
                   <td className="right num">{qty(totalPending)}</td>
                   <td className="right num">{qty(totalExcess)}</td>
+                  <td />
                   <td />
                   {canSeeFinancials && <td />}
                   {canSeeFinancials && (
@@ -882,7 +889,8 @@ function StoreIssueModal({
                 <th className="right">Requested</th>
                 <th className="right">Prev. Issued</th>
                 <th className="right">Pending</th>
-                <th className="right">Available Stock</th>
+                <th className="right">Live Stock</th>
+                <th className="right">Pending GRN</th>
                 <th style={{ width: 120 }}>MLN Lot</th>
                 <th className="right" style={{ width: 130 }}>Issue Qty</th>
               </tr>
@@ -900,7 +908,8 @@ function StoreIssueModal({
                     <td className="right num">{qty(l.requested_qty)} {toShortUom(l.uom_code)}</td>
                     <td className="right num">{qty(l.issued_qty)}</td>
                     <td className="right num" style={{ fontWeight: 600, color: Number(l.pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)' }}>{qty(l.pending_qty)}</td>
-                    <td className="right num cell-muted">{l.available_stock != null ? qty(l.available_stock) : '—'}</td>
+                    <td className="right num cell-muted">{(l.live_stock_qty ?? l.available_stock) != null ? qty(l.live_stock_qty ?? l.available_stock!) : '—'}</td>
+                    <td className="right num cell-muted">{l.pending_grn_qty != null ? qty(l.pending_grn_qty) : '—'}</td>
                     <td>
                       {allocs && allocs.length > 0 ? (
                         <Button

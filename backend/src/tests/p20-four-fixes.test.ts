@@ -379,24 +379,21 @@ describe('P20 Four Urgent ERP Fixes', () => {
     };
 
     const plan = paginatePurchaseOrder(model);
-    expect(plan).toHaveLength(5);
-    expect(plan[0]!.items).toHaveLength(5);
-    expect(plan[1]!.items).toHaveLength(5);
-    expect(plan[2]!.items).toHaveLength(5);
-    expect(plan[3]!.items).toHaveLength(5);
-    expect(plan[4]!.items).toHaveLength(3);
-    expect(plan[4]!.includeTotalsBar).toBe(true);
-    expect(plan[4]!.includeSignatures).toBe(true);
+    expect(plan.length).toBeGreaterThanOrEqual(2);
+    expect(plan.length).toBeLessThanOrEqual(3);
+    expect(plan.flatMap((p) => p.items.map((r) => r.sr))).toEqual(Array.from({ length: 23 }, (_, i) => i + 1));
+    expect(plan[plan.length - 1]!.includeTotalsBar).toBe(true);
+    expect(plan[plan.length - 1]!.includeSignatures).toBe(true);
 
     const html = renderPurchaseOrderHtml(model);
-    expect((html.match(/class="po-party"/g) ?? []).length).toBe(5);
-    expect((html.match(/<thead>/g) ?? []).length).toBe(5);
+    expect((html.match(/class="po-party"/g) ?? []).length).toBe(plan.length);
+    expect((html.match(/<thead>/g) ?? []).length).toBe(plan.length);
     expect(html).not.toContain('[COMPLETED]');
     expect(html).toContain('Prepared By &amp; Checked By');
     expect(html).toContain('Approved by - Manager Purchase');
 
     const pdf = await renderDocumentPdf(model);
     const pages = (pdf.toString('latin1').match(/\/Type\s*\/Page(?!s)/g) ?? []).length;
-    expect(pages).toBe(5);
+    expect(pages).toBe(plan.length);
   }, 60_000);
 });

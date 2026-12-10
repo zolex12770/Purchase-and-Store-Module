@@ -52,6 +52,9 @@ interface IndentRow {
   eligible_line_count: number;
   age_days: number;
   remarks: string;
+  live_stock_qty?: string | null;
+  pending_grn_qty?: string | null;
+  stock_uom_code?: string | null;
   uom_totals?: UomTotalRow[];
 }
 
@@ -185,6 +188,18 @@ export default function IndentList() {
           {r.uom_totals?.length && Number(r.total_pending_qty) > 0 ? formatUomTotals(r.uom_totals, 'pendingQty') : qty(r.total_pending_qty)}
         </span>
       ),
+    },
+    {
+      key: 'liveStock', header: 'Live Stock', align: 'right',
+      render: (r) => r.live_stock_qty != null
+        ? <span className="num cell-muted">{qty(r.live_stock_qty)}{r.stock_uom_code ? ` ${r.stock_uom_code}` : ''}</span>
+        : <span className="cell-faint" title="Multiple units on this indent — expand row for line-wise Live Stock">By line</span>,
+    },
+    {
+      key: 'pendingGrn', header: 'Pending GRN', align: 'right',
+      render: (r) => r.pending_grn_qty != null
+        ? <span className="num" style={{ color: Number(r.pending_grn_qty) > 0 ? 'var(--info-700, var(--ink-700))' : 'var(--text-faint)', fontWeight: Number(r.pending_grn_qty) > 0 ? 600 : 400 }}>{qty(r.pending_grn_qty)}{r.stock_uom_code ? ` ${r.stock_uom_code}` : ''}</span>
+        : <span className="cell-faint" title="Multiple units on this indent — expand row for line-wise Pending GRN">By line</span>,
     },
     {
       key: 'status', header: 'Status', sortKey: 'status', align: 'center',

@@ -20,7 +20,7 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
 import ExcelJS from 'exceljs';
-import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder } from '../../db/index.js';
+import { query, queryOne, withTransaction, txQuery, txQueryOne, SqlBuilder, itemPendingGrnJoin } from '../../db/index.js';
 import { asyncHandler, sendOk, sendPage, validateBody, validateQuery, parsedQuery, csvArray, csvIdArray, idParam } from '../../core/http.js';
 import { BusinessRuleError, NotFoundError, ValidationError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission, hasPermission } from '../../auth/middleware.js';
@@ -246,6 +246,7 @@ function rowSelect(userParam: string): string {
             v.department_id, d.name AS department_name, v.indent_type_id, it.name AS indent_type_name,
             h.suggested_supplier_id, ss.supplier_name AS suggested_supplier_name,
             v.required_by_date, v.indent_qty, v.approved_qty, v.ordered_qty, ${OPEN_PENDING_PO_SQL} AS pending_po_qty, v.pending_qty,
+            COALESCE(itm.live_stock_qty, 0) AS live_stock_qty, COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
             v.awaiting_approval_qty, v.approval_state, v.approval_evidence, v.order_status, v.line_complete,
             v.is_closed, il.closed_reason, il.closed_at, cu.employee_name AS closed_by_name,
             v.overdue, v.open_pending_qty, v.due_date, (CURRENT_DATE - v.indent_date)::int AS age_days,
@@ -257,6 +258,8 @@ function rowSelect(userParam: string): string {
 
 const ROW_JOINS = `
   JOIN purchase_indent_lines il ON il.id = v.indent_line_id
+  LEFT JOIN items itm ON itm.id = v.item_id
+  ${itemPendingGrnJoin('v.item_id')}
   LEFT JOIN lookups um ON um.id = v.uom_id
   LEFT JOIN users cu ON cu.id = il.closed_by`;
 
@@ -347,7 +350,8 @@ router.get(
       ['Required Date', 'required_by_date', 12], ['Raised By', 'raised_by_name', 20], ['Requested By', 'requester_name', 20],
       ['Approval Status', 'approval_state', 16], ['Approval Evidence', 'approval_evidence', 18],
       ['Indent Qty', 'indent_qty', 12], ['Approved Qty', 'approved_qty', 12], ['Ordered Qty', 'ordered_qty', 12],
-      ['Pending PO Qty', 'pending_po_qty', 14], ['Order Status', 'order_status', 18], ['Closed', 'is_closed', 8],
+      ['Pending PO Qty', 'pending_po_qty', 14], ['Live Stock', 'live_stock_qty', 13], ['Pending GRN', 'pending_grn_qty', 13],
+      ['Order Status', 'order_status', 18], ['Closed', 'is_closed', 8],
       ['Overdue', 'overdue', 8], ['Linked POs', 'linked_po_nos', 24], ['Suppliers', 'linked_suppliers', 30],
     ];
     ws.columns = cols.map(([header, key, width]) => ({ header, key, width }));
@@ -357,7 +361,8 @@ router.get(
         ...r,
         indent_date: asDate(r.indent_date), required_by_date: asDate(r.required_by_date),
         indent_qty: Number(r.indent_qty), approved_qty: Number(r.approved_qty), ordered_qty: Number(r.ordered_qty),
-        pending_po_qty: Number(r.pending_po_qty), is_closed: r.is_closed ? 'Yes' : 'No', overdue: r.overdue ? 'Yes' : 'No',
+        pending_po_qty: Number(r.pending_po_qty), live_stock_qty: Number(r.live_stock_qty ?? 0), pending_grn_qty: Number(r.pending_grn_qty ?? 0),
+        is_closed: r.is_closed ? 'Yes' : 'No', overdue: r.overdue ? 'Yes' : 'No',
       });
     }
     ws.addRow({});
