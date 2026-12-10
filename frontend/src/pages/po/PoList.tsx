@@ -24,7 +24,8 @@ import { PoSubRow } from '../../components/DocumentSubRows';
 import { StatTile, StatGrid, LineScopeNote } from '../../components/KpiCard';
 import { ReceiptEvidenceBadges, ReceiptEvidenceTiles } from '../../components/ReceiptEvidence';
 import { money, qty, formatDate, count, text, ageLabel } from '../../lib/format';
-import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+import { formatUomTotals, formatUomTooltip, resolvePoCardQtyFromFilters, type PoCardQtyMetric, type UomTotalRow } from '../../lib/uomFormat';
+import { useLookups } from '../../lib/masters';
 import { isReceiptEvidence, type ReceiptEvidenceSummary } from '../../lib/receiptEvidence';
 import { sourceModeLabel } from '../../lib/poFromIndent';
 import { useFinancialYears, fyLabel } from '../../lib/financialYear';
@@ -85,6 +86,7 @@ export default function PoList() {
   // p7-del: Admin / Super Admin see the permanent delete (lib/permanentDelete.ts).
   const isAdmin = canPermanentlyDelete(can);
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
+  const { data: lookups } = useLookups();
   const financialYears = useFinancialYears('po');
   const [quickViewId, setQuickViewId] = useState<number | null>(null);
   const [softCopy, setSoftCopy] = useState<{ id: number; docNo: string } | null>(null);
@@ -169,6 +171,10 @@ export default function PoList() {
   const categoryCounts = list.data?.meta.categoryCounts;
   const totalAll = categoryCounts?.all ?? Object.values(counts).reduce((a, b) => a + b, 0);
   const totals = list.data?.meta.totals;
+  const poQtyCards = totals ? resolvePoCardQtyFromFilters(totals, filters, lookups) : null;
+  const cardQtyNode = (m: PoCardQtyMetric) => (m.unit
+    ? <span className="uom-single" title={m.exact}>{m.text} <span className="uom-single-unit">{m.unit}</span></span>
+    : <span title={m.exact}>{m.text}</span>);
 
   const columns: Column<PoRow>[] = [
     {
@@ -303,9 +309,9 @@ export default function PoList() {
         <StatGrid min={180} style={{ marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Purchase Orders" value={count(totals.poCount ?? list.data?.meta.total ?? 0)} />
           <StatTile label="Line Items" value={count(totals.lineCount ?? 0)} />
-          <StatTile label="Ordered Qty" value={qty(totals.totalPoQty ?? 0)} uomRows={totals.byUom} uomMeasure="poQty" />
-          <StatTile label="Received Qty" value={qty(totals.totalReceivedQty ?? 0)} uomRows={totals.byUom} uomMeasure="receivedQty" tone="success" />
-          <StatTile label="Pending Qty" value={qty(totals.totalPendingQty ?? 0)} uomRows={Number(totals.totalPendingQty ?? 0) > 0 ? totals.byUom : undefined} uomMeasure="pendingQty" tone={Number(totals.totalPendingQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Ordered Qty" value={cardQtyNode(poQtyCards!.ordered)} />
+          <StatTile label="Received Qty" value={cardQtyNode(poQtyCards!.received)} tone="success" />
+          <StatTile label="Pending Qty" value={cardQtyNode(poQtyCards!.pending)} tone={poQtyCards!.pending.raw > 0 ? 'warning' : 'default'} />
           <StatTile label="Total PO Value" value={money(totals.value)} sub="Excludes cancelled" />
           <StatTile label="Received Value" value={money(totals.received)} tone="success" />
           <StatTile label="Pending Value" value={money(totals.pending)} tone={Number(totals.pending) > 0 ? 'warning' : 'default'} sub="Committed pending receipt" />
