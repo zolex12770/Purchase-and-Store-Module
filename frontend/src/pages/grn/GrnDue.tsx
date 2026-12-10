@@ -23,10 +23,10 @@ import { DataTable, type Column } from '../../components/DataTable';
 import { RequesterSelect } from '../../components/MasterSelect';
 import { Badge, Button, Card, ConfirmDialog, Field, Input, Segmented, Select } from '../../components/ui';
 import { useToast } from '../../components/Toast';
-import { StatTile } from '../../components/KpiCard';
+import { StatTile, StatGrid } from '../../components/KpiCard';
 import { HelpStrip, useDebounced } from '../../components/simple';
 import { qty, money, formatDate, text, count } from '../../lib/format';
-import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+import { type UomTotalRow } from '../../lib/uomFormat';
 import {
   CHIPS, DUE_SOURCE_LABEL, DUE_STATUS_LABEL, DUE_STATUS_TONE, RECEIPT_STATUS_LABEL, VIEW_LABEL,
   chipCount, chipLabel, chipOf, dueQueryParams, dueWords,
@@ -293,19 +293,20 @@ export default function GrnDue() {
         )}
       </HelpStrip>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 'var(--sp-3)', margin: 'var(--sp-3) 0' }}>
+      <StatGrid min={180} style={{ margin: 'var(--sp-3) 0' }}>
         <StatTile label="Overdue lines" value={meta ? count(meta.statusCounts.OVERDUE.lines) : null} tone={meta && meta.statusCounts.OVERDUE.lines > 0 ? 'danger' : 'default'} loading={list.isLoading} onClick={() => setFilters({ status: ['OVERDUE'] })} />
         <StatTile label="Due today" value={meta ? count(meta.statusCounts.DUE_TODAY.lines) : null} tone={meta && meta.statusCounts.DUE_TODAY.lines > 0 ? 'warning' : 'default'} loading={list.isLoading} onClick={() => setFilters({ status: ['DUE_TODAY'] })} />
         <StatTile label="No due date" value={meta ? count(meta.statusCounts.NO_DUE_DATE.lines) : null} loading={list.isLoading} onClick={() => setFilters({ status: ['NO_DUE_DATE'] })} />
         <StatTile
           label="Pending quantity"
-          value={meta ? (meta.totals.byUom?.length && Number(meta.totals.pendingQty) > 0 ? formatUomTotals(meta.totals.byUom, 'pendingQty') : qty(meta.totals.pendingQty)) : null}
-          sub={meta ? (formatUomTooltip(meta.totals.byUom, 'pendingQty') ?? 'in the rows below') : 'in the rows below'}
+          value={meta ? qty(meta.totals.pendingQty) : null}
+          uomRows={meta && Number(meta.totals.pendingQty) > 0 ? meta.totals.byUom : undefined}
+          uomMeasure="pendingQty"
           loading={list.isLoading}
         />
         <StatTile label="Pending value" value={meta ? money(meta.totals.pendingAmount) : null} loading={list.isLoading} />
         <StatTile label="POs · suppliers" value={meta ? `${count(meta.totals.poCount)} · ${count(meta.totals.supplierCount)}` : null} loading={list.isLoading} />
-      </div>
+      </StatGrid>
 
       <Card>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--sp-3)', alignItems: 'center', justifyContent: 'space-between', padding: 'var(--sp-3) var(--sp-4) 0' }}>

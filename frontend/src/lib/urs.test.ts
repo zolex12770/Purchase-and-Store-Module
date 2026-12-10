@@ -106,19 +106,18 @@ describe('validateUrs: told before saving', () => {
     for (const good of ['0', '125.5', '1.2345', ' 99 ', '1,250.50', '12,50,000']) {
       expect(validateUrs(filled({ supplier1Rate: good }))).toEqual({});
     }
-    expect(validateUrs(filled({ finalRate: '1.23456' })).finalRate).toMatch(/^The final rate must be a number/);
+    expect(validateUrs(filled({ supplier2Rate: '1.23456' })).supplier2Rate).toMatch(/^Supplier 2 rate must be a number/);
   });
 
   it('a blank rate needs nothing', () => {
     expect(validateUrs(filled({ supplier1Rate: '', supplier2Rate: '   ', finalRate: null, supplier1Id: null, supplier2Id: null, finalSupplierId: null }))).toEqual({});
   });
 
-  it('a rate needs its supplier', () => {
+  it('a rate needs its supplier (Final supplier is removed from URS)', () => {
     const e = validateUrs(filled({ supplier1Id: null, supplier2Id: null, finalSupplierId: null }));
     expect(e).toEqual({
       supplier1Rate: 'Choose Supplier 1 for this rate, or clear the rate.',
       supplier2Rate: 'Choose Supplier 2 for this rate, or clear the rate.',
-      finalRate: 'Choose the final supplier for the negotiated rate, or clear the rate.',
     });
   });
 
@@ -195,10 +194,11 @@ describe('a saved URS back into the form', () => {
     });
   });
 
-  it('saved and sent again unchanged, a URS sends what it holds', () => {
+  it('saved and sent again unchanged, a URS sends Supplier 1 & 2 and clears Final supplier', () => {
     const sent = ursPayload(ursFromView(savedView()));
     expect(sent.supplier1Rate).toBe('125.5');
-    expect(sent.finalRate).toBe('120');
+    expect(sent.finalSupplierId).toBeNull();
+    expect(sent.finalRate).toBeNull();
     expect(sent.purchaseType).toBe('JOB_WORK');
     expect(sent.machineId).toBe(7);
   });
@@ -406,7 +406,7 @@ describe('the URS requests', () => {
     const put = vi.spyOn(api, 'put').mockResolvedValue(savedView());
     await updateUrs(41, filled(), '2026-12-05T08:30:00.123Z');
     expect(put.mock.calls[0]![0]).toBe('/urs/41');
-    expect(put.mock.calls[0]![1]).toMatchObject({ expectedUpdatedAt: '2026-12-05T08:30:00.123Z', finalRate: '120' });
+    expect(put.mock.calls[0]![1]).toMatchObject({ expectedUpdatedAt: '2026-12-05T08:30:00.123Z', supplier1Rate: '125.50' });
     await updateUrs(41, filled(), null);
     expect(put.mock.calls[1]![1]).not.toHaveProperty('expectedUpdatedAt');
   });

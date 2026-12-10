@@ -157,7 +157,9 @@
 .kpi-card:not([data-accent])::before { opacity: 1; background: var(--lux-metal); height: 3px; }
 .kpi-label { text-transform: uppercase; letter-spacing: .06em; font-size: var(--fs-11); font-weight: var(--fw-bold); color: var(--text-3); }
 .kpi-value { background: var(--lux-title); -webkit-background-clip: text; background-clip: text; color: transparent; }
-.kpi-value .row { -webkit-text-fill-color: var(--text-4); }
+.kpi-value .row,
+.kpi-value .uom-chips,
+.kpi-value .uom-single { background: none; -webkit-background-clip: border-box; background-clip: border-box; -webkit-text-fill-color: initial; color: var(--text-1); }
 .kpi-icon { color: var(--accent); }
 
 .stat-strip, .stat-tile, .filter-bar {

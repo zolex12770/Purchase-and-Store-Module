@@ -15,12 +15,19 @@ export interface UomTotalRow {
 }
 
 export interface FormatUomOptions {
-  /** Maximum number of units shown inline before "+N more" (default 2). */
+  /** Maximum number of units shown inline (defaults to Infinity — never hides UOMs behind "+N more"). */
   maxInline?: number;
   /** Compact numerals (12.5 K) for tight KPI tiles instead of exact Indian-grouped qty. */
   compact?: boolean;
   /** Value returned when all entries are 0 or empty (default '0'). */
   fallback?: string;
+}
+
+export interface UomBreakdownEntry {
+  unit: string;
+  value: number;
+  raw: string | number;
+  formatted: string;
 }
 
 function unitLabel(raw: string | null | undefined): string {
@@ -43,25 +50,36 @@ function nonZeroEntries(
   return out;
 }
 
+/** Structured per-UOM breakdown list for rendering separate UOM chips without mixing units. */
+export function uomBreakdown(
+  rows: ReadonlyArray<UomTotalRow> | null | undefined,
+  measure = 'qty',
+  options?: { compact?: boolean },
+): UomBreakdownEntry[] {
+  const compact = options?.compact ?? false;
+  const fmtNum = (raw: string | number) => (compact ? numberCompact(raw) : qty(raw));
+  return nonZeroEntries(rows, measure).map((e) => ({
+    ...e,
+    formatted: fmtNum(e.raw),
+  }));
+}
+
 /**
- * Formats an array of UOM buckets as e.g. `"150 Nos · 42.5 Kg"` or
- * `"150 Nos · 42.5 Kg +2 more"`. Returns `fallback` (default `'0'`) if empty.
+ * Formats an array of UOM buckets as e.g. `"150 Nos · 42.5 Kg · 40 Mtr"`.
+ * Shows every non-zero unit clearly by default without hiding figures behind `+ more`.
  */
 export function formatUomTotals(
   rows: ReadonlyArray<UomTotalRow> | null | undefined,
   measure = 'qty',
   options?: FormatUomOptions,
 ): string {
-  const maxInline = options?.maxInline ?? 2;
-  const compact = options?.compact ?? false;
+  const maxInline = options?.maxInline ?? Infinity;
   const fallback = options?.fallback ?? '0';
-  const entries = nonZeroEntries(rows, measure);
+  const entries = uomBreakdown(rows, measure, { compact: options?.compact });
   if (entries.length === 0) return fallback;
 
-  const fmtNum = (raw: string | number) => (compact ? numberCompact(raw) : qty(raw));
-  const shown = entries.slice(0, maxInline).map((e) => `${fmtNum(e.raw)} ${e.unit}`);
-  const extra = entries.length - shown.length;
-  return extra > 0 ? `${shown.join(' · ')} +${extra} more` : shown.join(' · ');
+  const shown = entries.slice(0, maxInline).map((e) => `${e.formatted} ${e.unit}`);
+  return shown.join(' · ');
 }
 
 /** Full multi-unit breakdown for tooltips / tile subtitles. */

@@ -21,11 +21,11 @@ import { FilterBar } from '../../components/FilterBar';
 import {
   Button, Card, LoadingBlock, EmptyState, ErrorState,
 } from '../../components/ui';
-import { StatTile } from '../../components/KpiCard';
+import { StatTile, StatGrid } from '../../components/KpiCard';
 import { HelpStrip, ReceiptBadge } from '../../components/simple';
 import { groupRows } from '../../lib/pickSelection';
 import { qty, money, formatDate, text, count } from '../../lib/format';
-import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+import { type UomTotalRow } from '../../lib/uomFormat';
 
 /** GET /grn/po-items/totals: the list's figures over every matching line. */
 interface PendingTotals {
@@ -147,13 +147,16 @@ export default function GrnPending() {
         Its pending items will be ready for you — you only enter the quantity that actually came.
       </HelpStrip>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
+      <StatGrid min={180}>
         <StatTile label="Purchase orders pending" value={tile(t && String(t.po_count))} tone={t && t.po_count > 0 ? 'warning' : undefined} />
         <StatTile label="Items pending" value={tile(t && String(t.line_count))} />
         <StatTile
           label="Pending quantity"
-          value={t ? (t.by_uom?.length && Number(t.pending_qty) > 0 ? formatUomTotals(t.by_uom, 'pendingQty') : qty(Number(t.pending_qty))) : tile(undefined)}
-          sub={t ? formatUomTooltip(t.by_uom, 'pendingQty') : undefined}
+          value={t ? qty(Number(t.pending_qty)) : tile(undefined)}
+          uomRows={t && Number(t.pending_qty) > 0 ? t.by_uom : undefined}
+          uomMeasure="pendingQty"
+          tone={t && Number(t.pending_qty) > 0 ? 'warning' : 'default'}
+          loading={!t}
         />
         <StatTile
           label="Pending value"
@@ -161,7 +164,7 @@ export default function GrnPending() {
           sub={t?.pending_total_value ? `Incl. GST: ${money(Number(t.pending_total_value))}` : undefined}
         />
         <StatTile label="Suppliers" value={tile(t && String(t.supplier_count))} />
-      </div>
+      </StatGrid>
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}

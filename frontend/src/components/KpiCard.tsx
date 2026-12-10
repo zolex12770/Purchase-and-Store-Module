@@ -18,8 +18,8 @@ import {
   IndianRupee, Package, Hash, Clock, Percent,
 } from 'lucide-react';
 import { Children, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { moneyCompact, numberCompact, percent, count } from '../lib/format';
-import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../lib/uomFormat';
+import { moneyCompact, numberCompact, percent, count, qty } from '../lib/format';
+import { formatUomTotals, formatUomTooltip, uomBreakdown, type UomTotalRow } from '../lib/uomFormat';
 import { useCountUp } from '../lib/useCountUp';
 import { chooseDisplay, compactOf, FIT_RANGES, MISSING_VALUE } from '../lib/kpiFit';
 import { Skeleton, Tooltip } from './ui';
@@ -141,6 +141,40 @@ export function FitText({
   );
 }
 
+/** Crisp per-UOM chips (KG, NOS, PCS, LTR, ...) that never blend units or hide values behind "+ more". */
+export function UomChips({
+  rows, measure = 'qty', compact = false, tone = 'default', fallback = '0',
+}: {
+  rows: ReadonlyArray<UomTotalRow> | null | undefined;
+  measure?: string;
+  compact?: boolean;
+  tone?: StatTone;
+  fallback?: string;
+}) {
+  const entries = uomBreakdown(rows, measure, { compact });
+  if (entries.length === 0) {
+    return <span className={`stat-value tone-${tone}`}>{fallback}</span>;
+  }
+  if (entries.length === 1) {
+    const only = entries[0]!;
+    return (
+      <span className={`stat-value tone-${tone} uom-single`} title={`${qty(only.raw)} ${only.unit}`}>
+        {only.formatted} <span className="uom-single-unit">{only.unit}</span>
+      </span>
+    );
+  }
+  return (
+    <div className="uom-chips" title={entries.map((e) => `${qty(e.raw)} ${e.unit}`).join(' · ')}>
+      {entries.map((e) => (
+        <span key={e.unit} className={`uom-chip tone-${tone}`}>
+          <span className="uom-chip-v">{e.formatted}</span>
+          <span className="uom-chip-u">{e.unit}</span>
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export function KpiCard({
   metric, onClick, accent, compact, loading, error,
 }: {
@@ -175,7 +209,7 @@ export function KpiCard({
   const shown = missing
     ? MISSING_VALUE
     : hasUomBreakdown
-      ? formatUomTotals(metric.byUom, 'qty', { maxInline: 2, compact: true })
+      ? formatUomTotals(metric.byUom, 'qty', { compact: true })
       : Number.isFinite(numeric)
         ? formatValue(animated, metric.unit)
         : formatValue(metric.value, metric.unit);
@@ -204,7 +238,9 @@ export function KpiCard({
             —<AlertTriangle size={16} style={{ color: 'var(--tone-danger-fg)' }} aria-label="Could not be computed" />
           </span>
         ) : missing ? <span title="Not available" style={{ color: 'var(--text-4)' }}>{MISSING_VALUE}</span>
-          : <FitText text={shown} exact={uomExact} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
+          : hasUomBreakdown
+            ? <UomChips rows={metric.byUom} measure="qty" compact={compact} tone={metric.inverse ? 'warning' : 'default'} />
+            : <FitText text={shown} exact={uomExact} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
       </div>
 
       <div className="kpi-foot">
@@ -309,7 +345,7 @@ function StatValue({
  * filters the view shows when it is the active filter (`selected`).
  */
 export function StatTile({
-  label, value, tone = 'default', sub, onClick, loading, error, selected, exact,
+  label, value, tone = 'default', sub, onClick, loading, error, selected, exact, uomRows, uomMeasure,
 }: {
   label: string;
   /** The figure; null when there is none (shows "—", never 0). */
@@ -323,20 +359,29 @@ export function StatTile({
   error?: unknown;
   /** This tile is the filter currently applied. */
   selected?: boolean;
+  /** Per-UOM rows to render clean unit breakdown pills without blending units. */
+  uomRows?: ReadonlyArray<UomTotalRow> | null;
+  uomMeasure?: string;
 }) {
+  const showUom = uomRows !== undefined && !loading && !error;
+  const hasUomEntries = showUom && uomBreakdown(uomRows, uomMeasure ?? 'qty').length > 0;
   const body = (
     <>
       <div className="stat-label">{label}</div>
-      <StatValue value={value} tone={tone} loading={loading} error={error} exact={exact} />
+      <div className="stat-tile-body">
+        {showUom && hasUomEntries
+          ? <UomChips rows={uomRows} measure={uomMeasure ?? 'qty'} tone={tone} />
+          : <StatValue value={value} tone={tone} loading={loading} error={error} exact={exact} />}
+      </div>
       {sub && <div className="stat-sub">{sub}</div>}
     </>
   );
   const style = { ['--tile-rail' as string]: RAIL[tone] } as CSSProperties;
-  if (!onClick) return <div className="stat-tile" style={style}>{body}</div>;
+  if (!onClick) return <div className={`stat-tile tone-${tone}`} style={style}>{body}</div>;
   return (
     <button
       type="button"
-      className={`stat-tile is-clickable ${selected ? 'is-selected' : ''}`}
+      className={`stat-tile tone-${tone} is-clickable ${selected ? 'is-selected' : ''}`}
       style={style}
       onClick={onClick}
       aria-pressed={selected === undefined ? undefined : selected}
@@ -347,13 +392,11 @@ export function StatTile({
 }
 
 /**
- * The grid of StatTiles: tiles keep a compact default width (`min`, 168 px) and share
- * the row; on a narrow screen a tile takes the whole row rather than overflowing it.
- * Replaces the inline `repeat(auto-fit, minmax(150px, 1fr))` grids, whose fixed track
- * minimum overflowed a container narrower than 150 px.
+ * The grid of StatTiles: tiles keep a compact default width (`min`, 185 px) and share
+ * the row cleanly across breakpoints.
  */
 export function StatGrid({
-  children, min = 168, style, className = '',
+  children, min = 185, style, className = '',
 }: { children: ReactNode; min?: number; style?: CSSProperties; className?: string }) {
   return (
     <div className={`stat-grid ${className}`.trim()} style={{ ['--tile-min' as string]: `${min}px`, ...style } as CSSProperties}>

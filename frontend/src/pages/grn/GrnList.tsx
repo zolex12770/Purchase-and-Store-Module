@@ -18,7 +18,7 @@ import { Button, Tabs, StatusBadge } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
 import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { GrnSubRow } from '../../components/DocumentSubRows';
-import { StatTile, LineScopeNote } from '../../components/KpiCard';
+import { StatTile, StatGrid, LineScopeNote } from '../../components/KpiCard';
 import { money, qty, formatDate, count, text } from '../../lib/format';
 import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
 import { useFinancialYears, fyLabel } from '../../lib/financialYear';
@@ -217,9 +217,9 @@ export default function GrnList() {
       />
 
       {totals && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
+        <StatGrid min={180} style={{ marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Total GRNs" value={count(totals.grnCount)} sub={`${count(totals.lineCount)} line item(s)`} />
-          <StatTile label="Total Received Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'qty') : qty(totals.totalQty)} sub={formatUomTooltip(totals.byUom, 'qty')} />
+          <StatTile label="Total Received Qty" value={qty(totals.totalQty)} uomRows={totals.byUom} uomMeasure="qty" />
           <StatTile label="Total Value" value={money(totals.totalAmount)} />
           {/* Each QC tile opens the list filtered by exactly the codes it counts. */}
           <StatTile label="Pending QC" value={count(totals.pendingQcCount)} sub={pendingQcDetail}
@@ -231,7 +231,7 @@ export default function GrnList() {
             <StatTile label="QC Failed" value={count(totals.qcFailedCount)} tone="danger"
                       onClick={() => setFilters({ qcStatus: ['QC_FAILED'] })} />
           )}
-        </div>
+        </StatGrid>
       )}
       {totals?.lineScoped && <LineScopeNote document="receipt" />}
 

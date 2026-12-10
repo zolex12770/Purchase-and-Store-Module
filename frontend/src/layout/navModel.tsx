@@ -6,7 +6,7 @@ import type { ReactNode } from 'react';
 import {
   LayoutDashboard, Database, FileText, ShoppingCart, Truck, Shield, RefreshCw, Package, Building2, Tags,
   Users as UsersIcon, ScrollText, HardDriveDownload, ArrowLeftRight, Settings, CircleAlert, Zap, Tag,
-  ClipboardList, PackageSearch, PackageCheck, ListChecks, Home, ShieldCheck, Boxes, PackageMinus, History,
+  PackageSearch, PackageCheck, ListChecks, Home, ShieldCheck, Boxes, PackageMinus, History,
   ClipboardCheck, Layers, BarChart3, Factory, Warehouse, Wrench, Activity,
   Bell, KeyRound, Barcode, Gauge,
 } from 'lucide-react';
@@ -148,13 +148,10 @@ export const NAV: NavEntry[] = [
   {
     label: 'Purchase order', icon: <ShoppingCart size={16} />, base: '/purchase-orders', hue: 'var(--module-po)',
     items: [
-      { to: '/purchase-orders', label: 'All purchase orders', icon: <ShoppingCart size={14} />, permission: 'po.view' },
-      { to: '/purchase-orders/awaiting', label: 'Indent Pending For PO', icon: <ClipboardList size={14} />, permission: 'po.create' },
-      { to: '/purchase-orders/pending', label: 'Open POs', icon: <CircleAlert size={14} />, permission: 'po.view' },
-      { to: '/purchase-orders/complete', label: 'Completed POs', icon: <PackageCheck size={14} />, permission: 'po.view' },
-      // p3-flow: sheet POs that draw on indent lines without HOD approval (kept, flagged).
-      { to: '/purchase-orders/indent-exceptions', label: 'POs on unapproved indent lines', icon: <CircleAlert size={14} />, permission: 'po.view' },
-      { to: '/purchase-orders/analysis', label: 'PO analysis', icon: <BarChart3 size={14} />, ...analysisRights('po') },
+      { to: '/purchase-orders', label: 'All PO', icon: <ShoppingCart size={14} />, permission: 'po.view' },
+      { to: '/purchase-orders/to-receive', label: 'Pending to be Received', icon: <CircleAlert size={14} />, permission: 'po.view' },
+      { to: '/purchase-orders/partial', label: 'Partially Received', icon: <PackageSearch size={14} />, permission: 'po.view' },
+      { to: '/purchase-orders/complete', label: 'Fully Received', icon: <PackageCheck size={14} />, permission: 'po.view' },
     ],
   },
   {

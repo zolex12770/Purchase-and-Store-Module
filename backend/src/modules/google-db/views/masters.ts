@@ -95,6 +95,7 @@ export const ITEM_MASTER: BusinessView = {
       'Max Stock': 'max_stock',
       'Reorder Level': 'reorder_level',
       Active: 'is_active',
+      'URS Require': 'urs_require',
       // `Current Live Stock` is deliberately NOT importable: it is derived from
       // the stock ledger, and letting a sheet overwrite it would let a typo
       // silently replace the ERP's own stock arithmetic.

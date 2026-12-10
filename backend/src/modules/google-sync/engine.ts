@@ -1422,7 +1422,7 @@ function noteColumnLCell(rowCtx: RowContext, code: string, indentTypeId: number 
   rowCtx.undo.push(() => counts.set(spelling, (counts.get(spelling) ?? 1) - 1));
 }
 
-async function syncItemRow(rowCtx: RowContext): Promise<void> {
+export async function syncItemRow(rowCtx: RowContext): Promise<void> {
   // p4-itype: a cell showing a sheet error or a "Loading..." placeholder is read as blank, so the
   // item keeps the value the ERP holds for that field (never replaced by an unavailable one).
   const ctx = withUnavailableCellsBlanked(rowCtx);
@@ -1567,9 +1567,11 @@ async function syncItemRow(rowCtx: RowContext): Promise<void> {
   const itemName = has('item_name') ? (ctx.values.item_name ?? '').trim() : '';
   const rackId = has('rack_id') ? (ctx.values.rack_id ?? '').trim() : '';
   const ursRaw = (ctx.values.urs_require ?? '').trim().toUpperCase();
-  const ursRequire = has('urs_require')
-    ? (ursRaw === 'YES' || ursRaw === 'Y' || ursRaw === 'TRUE' || ursRaw === '1')
-    : null;
+  const ursRequire: boolean | null = !has('urs_require') || ursRaw === ''
+    ? null
+    : (ursRaw === 'YES' || ursRaw === 'Y' || ursRaw === 'TRUE' || ursRaw === '1'
+        ? true
+        : (ursRaw === 'NO' || ursRaw === 'N' || ursRaw === 'FALSE' || ursRaw === '0' ? false : null));
 
   const isTradingItem = Boolean(
     /\bTRADING\b/i.test(ctx.values.item_type ?? '') ||
@@ -1600,14 +1602,17 @@ async function syncItemRow(rowCtx: RowContext): Promise<void> {
               lead_time_days = COALESCE($22::int, lead_time_days),
               indent_type_source = CASE WHEN indent_type_source = 'MANUAL' THEN indent_type_source
                                         WHEN $8::bigint IS NOT NULL THEN 'SHEET' ELSE indent_type_source END,
-              urs_require = COALESCE($23::boolean, urs_require),
+              urs_require = CASE WHEN urs_require_source = 'MANUAL' AND $23::boolean IS DISTINCT FROM TRUE THEN urs_require
+                                 WHEN $23::boolean IS NULL THEN urs_require ELSE $23::boolean END,
+              urs_require_source = CASE WHEN urs_require_source = 'MANUAL' AND $23::boolean IS DISTINCT FROM TRUE THEN urs_require_source
+                                        WHEN $23::boolean IS NOT NULL THEN 'SHEET' ELSE urs_require_source END,
               inventory_category = CASE WHEN $24::boolean THEN 'TRADING' ELSE inventory_category END,
               updated_at = now()
         WHERE id = $1
           AND (item_description, item_type_id, department_id, cost_centre_id, main_group_id,
                sub_main_group_id, indent_type_id, uom_id, hsn_code, item_specification,
                min_stock, max_stock, reorder_level, reorder_qty, standard_rate, gst_rate, is_active, qc_required,
-               item_name, rack_id, lead_time_days, indent_type_source, urs_require, inventory_category)
+               item_name, rack_id, lead_time_days, indent_type_source, urs_require, urs_require_source, inventory_category)
               IS DISTINCT FROM
               ($2::text, COALESCE($3::bigint, item_type_id), COALESCE($4::bigint, department_id),
                COALESCE($5::bigint, cost_centre_id), COALESCE($6::bigint, main_group_id),
@@ -1624,7 +1629,10 @@ async function syncItemRow(rowCtx: RowContext): Promise<void> {
                COALESCE($22::int, lead_time_days),
                CASE WHEN indent_type_source = 'MANUAL' THEN indent_type_source
                     WHEN $8::bigint IS NOT NULL THEN 'SHEET' ELSE indent_type_source END,
-               COALESCE($23::boolean, urs_require),
+               CASE WHEN urs_require_source = 'MANUAL' AND $23::boolean IS DISTINCT FROM TRUE THEN urs_require
+                    WHEN $23::boolean IS NULL THEN urs_require ELSE $23::boolean END,
+               CASE WHEN urs_require_source = 'MANUAL' AND $23::boolean IS DISTINCT FROM TRUE THEN urs_require_source
+                    WHEN $23::boolean IS NOT NULL THEN 'SHEET' ELSE urs_require_source END,
                CASE WHEN $24::boolean THEN 'TRADING' ELSE inventory_category END)
         RETURNING id, main_group_id, sub_main_group_id`,
       [existing.id, ...params, isActive, qcRequired, itemName, rackId, leadTimeDays, ursRequire, isTradingItem],

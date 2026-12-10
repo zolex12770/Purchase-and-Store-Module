@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { formatUomTotals, formatUomTooltip, isUsableUom } from './uomFormat';
+import { formatUomTotals, formatUomTooltip, isUsableUom, uomBreakdown } from './uomFormat';
 
 describe('uomFormat', () => {
   it('formats single and multiple UOM buckets without blending them', () => {
@@ -12,15 +12,17 @@ describe('uomFormat', () => {
     ).toBe('150 Nos · 42.5 Kg');
   });
 
-  it('caps inline entries with +N more and keeps complete tooltip', () => {
+  it('shows all non-zero UOMs clearly without +N more truncation and keeps structured breakdown', () => {
     const rows = [
       { uomId: 1, uom: 'NOS', qty: '1200' },
       { uomId: 2, uom: 'KG', qty: '85' },
       { uomId: 3, uom: 'MTR', qty: '40' },
       { uomId: 4, uom: 'LTR', qty: '0' },
     ];
-    expect(formatUomTotals(rows, 'qty', { maxInline: 2 })).toBe('1,200 Nos · 85 Kg +1 more');
+    expect(formatUomTotals(rows, 'qty')).toBe('1,200 Nos · 85 Kg · 40 Mtr');
+    expect(formatUomTotals(rows, 'qty')).not.toContain('more');
     expect(formatUomTooltip(rows, 'qty')).toBe('1,200 Nos · 85 Kg · 40 Mtr');
+    expect(uomBreakdown(rows, 'qty').map((e) => `${e.formatted} ${e.unit}`)).toEqual(['1,200 Nos', '85 Kg', '40 Mtr']);
   });
 
   it('supports named measures and compact formatting', () => {

@@ -379,20 +379,24 @@ describe('P20 Four Urgent ERP Fixes', () => {
     };
 
     const plan = paginatePurchaseOrder(model);
-    expect(plan).toHaveLength(3);
-    expect(plan[2]!.items).toHaveLength(0);
-    expect(plan[2]!.includeTotalsBar).toBe(true);
-    expect(plan[2]!.includeSignatures).toBe(true);
+    expect(plan).toHaveLength(5);
+    expect(plan[0]!.items).toHaveLength(5);
+    expect(plan[1]!.items).toHaveLength(5);
+    expect(plan[2]!.items).toHaveLength(5);
+    expect(plan[3]!.items).toHaveLength(5);
+    expect(plan[4]!.items).toHaveLength(3);
+    expect(plan[4]!.includeTotalsBar).toBe(true);
+    expect(plan[4]!.includeSignatures).toBe(true);
 
     const html = renderPurchaseOrderHtml(model);
-    expect((html.match(/class="po-party"/g) ?? []).length).toBe(3);
-    expect((html.match(/<thead>/g) ?? []).length).toBe(3);
+    expect((html.match(/class="po-party"/g) ?? []).length).toBe(5);
+    expect((html.match(/<thead>/g) ?? []).length).toBe(5);
     expect(html).not.toContain('[COMPLETED]');
     expect(html).toContain('Prepared By &amp; Checked By');
     expect(html).toContain('Approved by - Manager Purchase');
 
     const pdf = await renderDocumentPdf(model);
     const pages = (pdf.toString('latin1').match(/\/Type\s*\/Page(?!s)/g) ?? []).length;
-    expect(pages).toBe(3);
+    expect(pages).toBe(5);
   }, 60_000);
 });

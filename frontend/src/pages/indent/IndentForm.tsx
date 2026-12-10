@@ -350,8 +350,8 @@ export default function IndentForm() {
                 departmentId: p.departmentId ?? departmentId,
                 costCentreId: p.costCentreId ?? costCentreId,
                 live: p.live,
-                // Asked below for this item.
-                isNewItem: false,
+                // Item Master Column V (ursRequire) controls whether URS is required.
+                isNewItem: Boolean(p.ursRequire),
               }
             : l,
         ),
@@ -402,6 +402,7 @@ export default function IndentForm() {
       itemSpecification: it.item_specification || '',
       departmentId: departmentId,
       costCentreId: costCentreId,
+      isNewItem: Boolean(it.urs_require),
     }));
 
     setLines((prev) => {

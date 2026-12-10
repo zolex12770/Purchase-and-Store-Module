@@ -32,11 +32,10 @@ import {
   Card, CardBody, Banner, Badge, ErrorState, EmptyState, Skeleton,
 } from '../../components/ui';
 import { RequesterSelect } from '../../components/MasterSelect';
-import { StatTile } from '../../components/KpiCard';
+import { StatTile, StatGrid } from '../../components/KpiCard';
 import { SelectionBar, TriCheck, useDebounced } from '../../components/simple';
 import { groupRows, groupState, countWords } from '../../lib/pickSelection';
 import { qty, formatDate, count, text } from '../../lib/format';
-import { formatUomTotals, formatUomTooltip } from '../../lib/uomFormat';
 import { useFinancialYears, fyLabel, withFy } from '../../lib/financialYear';
 import { FyBadge } from '../../components/FyBadge';
 import {
@@ -491,14 +490,14 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
       />
 
       {totals && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
+        <StatGrid min={180} style={{ marginBottom: 'var(--sp-4)' }}>
           <StatTile label="Lines" value={count(totals.lineCount)} sub={`${count(totals.indentCount)} indent(s)`} />
-          <StatTile label="Indent Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'indentQty') : qty(totals.totalIndentQty)} sub={formatUomTooltip(totals.byUom, 'indentQty')} />
-          <StatTile label="Approved Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'approvedQty') : qty(totals.totalApprovedQty)} sub={formatUomTooltip(totals.byUom, 'approvedQty')} tone="success" />
-          <StatTile label="Ordered Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'orderedQty') : qty(totals.totalOrderedQty)} sub={formatUomTooltip(totals.byUom, 'orderedQty')} tone="info" />
-          <StatTile label="Pending PO Qty" value={totals.byUom?.length && Number(totals.totalPendingPoQty) > 0 ? formatUomTotals(totals.byUom, 'pendingPoQty') : qty(totals.totalPendingPoQty)} sub={formatUomTooltip(totals.byUom, 'pendingPoQty')} tone={Number(totals.totalPendingPoQty) > 0 ? 'warning' : 'default'} />
-          <StatTile label="Awaiting HOD Approval" value={totals.byUom?.length && Number(totals.totalAwaitingApprovalQty) > 0 ? formatUomTotals(totals.byUom, 'awaitingApprovalQty') : qty(totals.totalAwaitingApprovalQty)} sub={formatUomTooltip(totals.byUom, 'awaitingApprovalQty')} tone={Number(totals.totalAwaitingApprovalQty) > 0 ? 'warning' : 'default'} />
-        </div>
+          <StatTile label="Indent Qty" value={qty(totals.totalIndentQty)} uomRows={totals.byUom} uomMeasure="indentQty" />
+          <StatTile label="Approved Qty" value={qty(totals.totalApprovedQty)} uomRows={totals.byUom} uomMeasure="approvedQty" tone="success" />
+          <StatTile label="Ordered Qty" value={qty(totals.totalOrderedQty)} uomRows={totals.byUom} uomMeasure="orderedQty" tone="info" />
+          <StatTile label="Pending PO Qty" value={qty(totals.totalPendingPoQty)} uomRows={Number(totals.totalPendingPoQty) > 0 ? totals.byUom : undefined} uomMeasure="pendingPoQty" tone={Number(totals.totalPendingPoQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Awaiting HOD Approval" value={qty(totals.totalAwaitingApprovalQty)} uomRows={Number(totals.totalAwaitingApprovalQty) > 0 ? totals.byUom : undefined} uomMeasure="awaitingApprovalQty" tone={Number(totals.totalAwaitingApprovalQty) > 0 ? 'warning' : 'default'} />
+        </StatGrid>
       )}
 
       {controls.showViews && (

@@ -28,9 +28,9 @@ import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { Button, Tabs, StatusBadge, ConfirmDialog, Select } from '../../components/ui';
 import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
-import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+import { type UomTotalRow } from '../../lib/uomFormat';
 import { RequisitionSubRow } from '../../components/DocumentSubRows';
-import { StatTile } from '../../components/KpiCard';
+import { StatTile, StatGrid } from '../../components/KpiCard';
 import { qty, formatDate, count, text } from '../../lib/format';
 
 interface RequisitionRow {
@@ -327,7 +327,7 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
       />
 
       {showDashboard && dashboard.data ? (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
+        <StatGrid min={180}>
           <StatTile label="My Requisitions" value={String(dashboard.data.myRequisitions)} onClick={() => navigate('/requisitions/mine')} />
           <StatTile label="Waiting for Approval" value={String(dashboard.data.pendingHodApproval)} tone="warning" onClick={() => goFiltered({ status: ['PENDING_APPROVAL'] })} />
           <StatTile label="HOD Approved" value={String(dashboard.data.hodApproved)} tone="success" onClick={() => goFiltered({ hodStatus: ['APPROVED'] })} />
@@ -336,20 +336,20 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
           <StatTile label="Awaiting Store Issue" value={String(dashboard.data.awaitingStoreIssue)} tone="info" onClick={() => navigate('/requisitions/store-queue')} />
           <StatTile label="Partially Issued" value={String(dashboard.data.partiallyIssued)} tone="warning" onClick={() => goFiltered({ status: ['PARTIALLY_ISSUED'] })} />
           <StatTile label="Fully Issued" value={String(dashboard.data.fullyIssued)} tone="success" onClick={() => goFiltered({ status: ['FULLY_ISSUED'] })} />
-          <StatTile label="Total Requested Qty" value={dashboard.data.byUom?.length ? formatUomTotals(dashboard.data.byUom, 'requestedQty') : qty(dashboard.data.totalRequestedQty)} sub={formatUomTooltip(dashboard.data.byUom, 'requestedQty')} />
-          <StatTile label="Total Issued Qty" value={dashboard.data.byUom?.length ? formatUomTotals(dashboard.data.byUom, 'issuedQty') : qty(dashboard.data.totalIssuedQty)} sub={formatUomTooltip(dashboard.data.byUom, 'issuedQty')} tone="success" />
-          <StatTile label="Current Pending Qty" value={dashboard.data.byUom?.length && Number(dashboard.data.totalPendingQty) > 0 ? formatUomTotals(dashboard.data.byUom, 'pendingQty') : qty(dashboard.data.totalPendingQty)} sub={formatUomTooltip(dashboard.data.byUom, 'pendingQty')} tone={Number(dashboard.data.totalPendingQty) > 0 ? 'warning' : 'default'} />
-          <StatTile label="Over-Issued Qty" value={dashboard.data.byUom?.length && Number(dashboard.data.totalExcessQty) > 0 ? formatUomTotals(dashboard.data.byUom, 'excessQty') : qty(dashboard.data.totalExcessQty)} sub={formatUomTooltip(dashboard.data.byUom, 'excessQty')} tone={Number(dashboard.data.totalExcessQty) > 0 ? 'warning' : 'default'} />
-        </div>
+          <StatTile label="Total Requested Qty" value={qty(dashboard.data.totalRequestedQty)} uomRows={dashboard.data.byUom} uomMeasure="requestedQty" />
+          <StatTile label="Total Issued Qty" value={qty(dashboard.data.totalIssuedQty)} uomRows={dashboard.data.byUom} uomMeasure="issuedQty" tone="success" />
+          <StatTile label="Current Pending Qty" value={qty(dashboard.data.totalPendingQty)} uomRows={Number(dashboard.data.totalPendingQty) > 0 ? dashboard.data.byUom : undefined} uomMeasure="pendingQty" tone={Number(dashboard.data.totalPendingQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Over-Issued Qty" value={qty(dashboard.data.totalExcessQty)} uomRows={Number(dashboard.data.totalExcessQty) > 0 ? dashboard.data.byUom : undefined} uomMeasure="excessQty" tone={Number(dashboard.data.totalExcessQty) > 0 ? 'warning' : 'default'} />
+        </StatGrid>
       ) : list.data?.meta.totals ? (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
+        <StatGrid min={180}>
           <StatTile label="Requisitions" value={count(list.data.meta.totals.requisitionCount)} />
           <StatTile label="Line Items" value={count(list.data.meta.totals.lineCount)} />
-          <StatTile label="Requested Qty" value={list.data.meta.totals.byUom?.length ? formatUomTotals(list.data.meta.totals.byUom, 'requestedQty') : qty(list.data.meta.totals.totalRequestedQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'requestedQty')} />
-          <StatTile label="Issued Qty" value={list.data.meta.totals.byUom?.length ? formatUomTotals(list.data.meta.totals.byUom, 'issuedQty') : qty(list.data.meta.totals.totalIssuedQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'issuedQty')} tone="success" />
-          <StatTile label="Pending Qty" value={list.data.meta.totals.byUom?.length && list.data.meta.totals.totalPendingQty > 0 ? formatUomTotals(list.data.meta.totals.byUom, 'pendingQty') : qty(list.data.meta.totals.totalPendingQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'pendingQty')} tone={list.data.meta.totals.totalPendingQty > 0 ? 'warning' : 'default'} />
-          <StatTile label="Over-Issued Qty" value={list.data.meta.totals.byUom?.length && list.data.meta.totals.totalExcessQty > 0 ? formatUomTotals(list.data.meta.totals.byUom, 'excessQty') : qty(list.data.meta.totals.totalExcessQty)} sub={formatUomTooltip(list.data.meta.totals.byUom, 'excessQty')} tone={list.data.meta.totals.totalExcessQty > 0 ? 'warning' : 'default'} />
-        </div>
+          <StatTile label="Requested Qty" value={qty(list.data.meta.totals.totalRequestedQty)} uomRows={list.data.meta.totals.byUom} uomMeasure="requestedQty" />
+          <StatTile label="Issued Qty" value={qty(list.data.meta.totals.totalIssuedQty)} uomRows={list.data.meta.totals.byUom} uomMeasure="issuedQty" tone="success" />
+          <StatTile label="Pending Qty" value={qty(list.data.meta.totals.totalPendingQty)} uomRows={list.data.meta.totals.totalPendingQty > 0 ? list.data.meta.totals.byUom : undefined} uomMeasure="pendingQty" tone={list.data.meta.totals.totalPendingQty > 0 ? 'warning' : 'default'} />
+          <StatTile label="Over-Issued Qty" value={qty(list.data.meta.totals.totalExcessQty)} uomRows={list.data.meta.totals.totalExcessQty > 0 ? list.data.meta.totals.byUom : undefined} uomMeasure="excessQty" tone={list.data.meta.totals.totalExcessQty > 0 ? 'warning' : 'default'} />
+        </StatGrid>
       ) : null}
 
       {showStatusTabs && (

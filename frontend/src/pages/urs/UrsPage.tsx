@@ -233,13 +233,6 @@ export default function UrsPage() {
                       <td>{text(v.supplier2UomCode)}</td>
                       <td className="cell-wrap"><Long value={v.supplier2Quotation} /></td>
                     </tr>
-                    <tr>
-                      <td className="cell-strong">Final (negotiated)</td>
-                      <td className="cell-strong">{text(v.finalSupplierName)}</td>
-                      <td className="right num cell-strong">{ursRateText(v.finalRate)}</td>
-                      <td className="cell-muted">—</td>
-                      <td className="cell-muted">The quotations above keep their quoted rates.</td>
-                    </tr>
                   </tbody>
                 </table>
               </div>

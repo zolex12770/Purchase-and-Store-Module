@@ -38,8 +38,15 @@ import { textWidth, wrappedLineCount, type FontWeight } from './text-metrics.js'
 
 const IST = 'Asia/Kolkata';
 
-const PO_FRAME = '#000000';
+const PO_FRAME = '#1e3a5f';
+const PO_INNER_BORDER = '#cbd5e1';
+const PO_SUB_BORDER = '#64748b';
+const PO_NAVY = '#163663';
+const PO_NAVY_DARK = '#0f294a';
+const PO_TINT_BG = '#eff6ff';
+const PO_SOFT_BG = '#f8fafc';
 const PO_ACCENT = '#b91c1c';
+const MAX_ITEMS_PER_PAGE = 5;
 const DEFAULT_PO_NOTE = 'Please Send Order Acceptance Immediately.\nSupply the Material with challan and Invoice in duplicate with separate cenvat copy.';
 const DEAR_LINE_1 = 'Dear Sir,';
 const DEAR_LINE_2 = 'We are pleased to place our order for the following items according to the';
@@ -202,55 +209,55 @@ const LH = 1.35;
 /** Item table columns: Sr. No., Description of Materials, Qty, Unit, Rate, Disc. %, Net Rate, Amount (percent). */
 const COLS = [5, 42, 8, 6, 10, 6, 10, 13] as const;
 const CELL_PAD_X = 5;
-const CELL_PAD_Y = 5.5;
-const CELL_PAD_BOT = 24;
-const ROW_FONT = 8.8;
-const SUB_FONT = 8;
-const SUB_LH = 1.35;
-const SUB_GAP = 3.5;
+const CELL_PAD_Y = 4;
+const CELL_PAD_BOT = 7;
+const ROW_FONT = 8.6;
+const SUB_FONT = 7.8;
+const SUB_LH = 1.3;
+const SUB_GAP = 2.5;
 const TH_FONT = 8.5;
 const TH_SUB_FONT = 7.4;
 
-const TOP_PAD_Y = 5;
-const TOP_BORDER = 1.2;
+const TOP_PAD_Y = 5.5;
+const TOP_BORDER = 1.5;
 const TITLE_FONT = 14.5;
 const TOP_FONT = 8.6;
 const PAGENO_FONT = 7.8;
 const PAGENO_LH = 1.3;
 
-const BRAND_PAD_Y = 6;
+const BRAND_PAD_Y = 5;
 const BRAND_PAD_X = 11;
 const BRAND_GAP = 12;
-const LOGO_H = 48;
-const LOGO_MAX_W = 240;
-const CNAME_FONT = 14;
+const LOGO_H = 44;
+const LOGO_MAX_W = 230;
+const CNAME_FONT = 13.5;
 const CNAME_LH = 1.2;
-const CMETA_FONT = 8.3;
-const CMETA_LH = 1.35;
-const CMETA_GAP = 1.5;
+const CMETA_FONT = 8.1;
+const CMETA_LH = 1.32;
+const CMETA_GAP = 1.2;
 
-const KV_FONT = 8.6;
-const KV_LH = 1.35;
-const KV_PAD_Y = 1.2;
-const PARTY_PAD_Y = 5;
+const KV_FONT = 8.4;
+const KV_LH = 1.32;
+const KV_PAD_Y = 1.1;
+const PARTY_PAD_Y = 4.5;
 const PARTY_PAD_X = 9;
 
-const SECTION_BORDER = 1.1;
-const FOOTER_BORDER = 1.2;
-const FILLER_MIN_PX = 4;
+const SECTION_BORDER = 1.2;
+const FOOTER_BORDER = 1.5;
+const FILLER_MIN_PX = 18;
 const CONT_FONT = 8.2;
 const CONT_PAD_Y = 0;
 
-const WORDS_FONT = 8.8;
-const NOTE_FONT = 8.6;
-const NOTE_LH = 1.38;
-const TERMS_FONT = 8.4;
-const TERMS_LH = 1.36;
+const WORDS_FONT = 8.6;
+const NOTE_FONT = 8.4;
+const NOTE_LH = 1.35;
+const TERMS_FONT = 8.2;
+const TERMS_LH = 1.32;
 const TERMS_LABEL_W = 192;
 const TERMS_SEP_W = 9;
 const TERMS_SEQ_W = 18;
 const TERMS_CELL_PAD_X = 3;
-const EMPTY_TERMS_BOX_PX = 54;
+const EMPTY_TERMS_BOX_PX = 48;
 
 /** Width of an item-table column's text: its share of the frame less the cell padding and border. */
 const colText = (i: number): number => (COLS[i]! / 100) * FRAME_W - 2 * CELL_PAD_X - 1;
@@ -517,11 +524,14 @@ export function paginatePurchaseOrder(d: DocModel): PoPagePlan[] {
     p.sigs = on;
   };
 
-  // 1. The item rows, page by page: a page takes rows while they fit.
+  // 1. The item rows, page by page: up to 5 items per page wherever they fit
+  //    (never push the 5th item to the next page unnecessarily when it fits).
   let page = newPage();
   rows.forEach((_, i) => {
     page.items.push(i);
-    if (page.items.length > 1 && !fits(page, false)) {
+    const overMaxCount = page.items.length > MAX_ITEMS_PER_PAGE;
+    const overHeight = page.items.length > 1 && !fits(page, false);
+    if (overMaxCount || overHeight) {
       page.items.pop();
       page = newPage();
       page.items.push(i);
@@ -533,19 +543,8 @@ export function paginatePurchaseOrder(d: DocModel): PoPagePlan[] {
   setFooter(lastItems, true);
   if (fits(lastItems, true)) return finishPlan(pages, rows, terms);
   setFooter(lastItems, false);
-  const availLast = x.pageBudget - (lastItems.first ? x.page1Header : x.contHeader);
-  const lastFillRatio = bodyPx(lastItems, false) / Math.max(1, availLast);
-  // ... or on a new page under the last row when items only spanned 1 page or last page is lightly filled ...
-  if (lastItems.items.length >= 2 && (pages.length === 1 || lastFillRatio < 0.72)) {
-    const moved = lastItems.items.pop()!;
-    const next = newPage();
-    next.items.push(moved);
-    setFooter(next, true);
-    if (fits(next, true)) return finishPlan(pages, rows, terms);
-    pages.pop();
-    lastItems.items.push(moved);
-  }
-  // ... or on a final page with empty item-table vertical columns above the bottom footer (matching F-C-04-03 Page 3).
+  // ... or on a final page with empty item-table vertical columns above the bottom footer.
+  // Keep full 5-item pages intact rather than breaking a 5-item page into 4 + 1.
   {
     const next = newPage();
     setFooter(next, true);
@@ -689,21 +688,32 @@ const PO_CSS = `
     justify-content: space-between;
     gap: 8px;
     padding: ${TOP_PAD_Y}px 10px;
-    background: #fff;
+    background: linear-gradient(90deg, ${PO_NAVY_DARK} 0%, ${PO_NAVY} 55%, #1e40af 100%);
+    color: #ffffff;
     border-bottom: ${TOP_BORDER}px solid ${PO_FRAME};
   }
-  .po-top-l, .po-top-r { width: 175px; font-size: ${TOP_FONT}px; color: #111827; white-space: nowrap; }
-  .po-top-r { text-align: right; font-weight: 500; color: #111827; }
+  .po-top-l, .po-top-r { width: 175px; font-size: ${TOP_FONT}px; color: #e2e8f0; white-space: nowrap; }
+  .po-top-r { text-align: right; font-weight: 700; color: #ffffff; letter-spacing: 0.25px; }
   .po-top h1 {
     flex: 1;
     margin: 0;
     text-align: center;
     font-size: ${TITLE_FONT}px;
-    letter-spacing: 0.6px;
-    font-weight: 500;
-    color: #111827;
+    letter-spacing: 1.1px;
+    font-weight: 800;
+    color: #ffffff;
+    text-transform: uppercase;
   }
-  .po-flag { color: ${PO_ACCENT}; font-weight: 800; margin-left: 5px; }
+  .po-flag {
+    display: inline-block;
+    background: #fef2f2;
+    color: ${PO_ACCENT};
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-weight: 800;
+    margin-left: 2px;
+    border: 1px solid #fecaca;
+  }
 
   .po-brand {
     flex: none;
@@ -712,18 +722,19 @@ const PO_CSS = `
     align-items: center;
     padding: ${BRAND_PAD_Y}px ${BRAND_PAD_X}px;
     border-bottom: ${SECTION_BORDER}px solid ${PO_FRAME};
-    background: #fff;
+    border-left: 4px solid ${PO_ACCENT};
+    background: linear-gradient(180deg, #ffffff 0%, ${PO_SOFT_BG} 100%);
   }
   .logo { height: ${LOGO_H}px; width: auto; max-width: ${LOGO_MAX_W}px; object-fit: contain; display: block; flex: none; }
   .po-cname {
     font-size: ${CNAME_FONT}px;
-    font-weight: 600;
-    color: ${PO_ACCENT};
-    letter-spacing: 0.35px;
+    font-weight: 800;
+    color: ${PO_NAVY_DARK};
+    letter-spacing: 0.4px;
     text-transform: uppercase;
     line-height: ${CNAME_LH};
   }
-  .po-cmeta { font-size: ${CMETA_FONT}px; color: #111827; margin-top: ${CMETA_GAP}px; line-height: ${CMETA_LH}; }
+  .po-cmeta { font-size: ${CMETA_FONT}px; color: #334155; margin-top: ${CMETA_GAP}px; line-height: ${CMETA_LH}; }
 
   table { border-collapse: collapse; }
   table thead { display: table-header-group; }
@@ -734,20 +745,29 @@ const PO_CSS = `
     width: 100%;
     border-bottom: ${SECTION_BORDER}px solid ${PO_FRAME};
     table-layout: fixed;
+    background: #ffffff;
   }
   table.po-party > tbody > tr > td { vertical-align: top; padding: ${PARTY_PAD_Y}px ${PARTY_PAD_X}px; }
   table.po-party td.po-party-left {
     width: 50%;
     border-right: ${SECTION_BORDER}px solid ${PO_FRAME};
-    line-height: 1.4;
-    font-size: 8.6px;
+    line-height: 1.38;
+    font-size: 8.5px;
+    background: #ffffff;
   }
-  table.po-party td.po-party-right { width: 50%; background: #fff; }
-  .po-sup-lbl { font-size: 8.5px; color: #111827; margin-bottom: 1px; }
+  table.po-party td.po-party-right { width: 50%; background: ${PO_SOFT_BG}; }
+  .po-sup-lbl {
+    font-size: 7.8px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: ${PO_NAVY};
+    margin-bottom: 1px;
+  }
   .po-sup-name {
     font-size: 9.6px;
-    font-weight: 700;
-    color: #000;
+    font-weight: 800;
+    color: ${PO_NAVY_DARK};
     margin-bottom: 3px;
     text-transform: uppercase;
     line-height: ${LH};
@@ -755,21 +775,29 @@ const PO_CSS = `
   }
   table.po-kv-table { width: 100%; font-size: ${KV_FONT}px; }
   table.po-kv-table td { padding: ${KV_PAD_Y}px 2px; vertical-align: top; line-height: ${KV_LH}; }
-  td.po-kv-k { color: #111827; font-weight: 400; white-space: nowrap; width: 92px; }
-  td.po-kv-k-sm { color: #111827; font-weight: 400; white-space: nowrap; width: 76px; }
-  td.po-kv-sep { width: 9px; text-align: center; color: #111827; }
-  td.po-kv-v { font-weight: 500; color: #000; overflow-wrap: anywhere; }
-  td.po-kv-v b { font-weight: 700; }
-  td.po-kv-d { text-align: left; white-space: nowrap; padding-left: 10px; }
+  tr.po-kv-hi td {
+    background: ${PO_TINT_BG};
+    color: ${PO_NAVY_DARK};
+    font-weight: 700;
+    border-bottom: 1px solid #bfdbfe;
+  }
+  tr.po-kv-hi td.po-kv-v, tr.po-kv-hi td.po-kv-d { font-weight: 800; color: #1e3a8a; }
+  td.po-kv-k { color: #334155; font-weight: 600; white-space: nowrap; width: 92px; }
+  td.po-kv-k-sm { color: #334155; font-weight: 600; white-space: nowrap; width: 76px; }
+  td.po-kv-sep { width: 9px; text-align: center; color: #475569; font-weight: 700; }
+  td.po-kv-v { font-weight: 600; color: #0f172a; overflow-wrap: anywhere; }
+  td.po-kv-v b { font-weight: 800; }
+  td.po-kv-d { text-align: left; white-space: nowrap; padding-left: 10px; font-weight: 600; color: #0f172a; }
 
   .po-dear {
     flex: none;
-    padding: 4px 9px;
+    padding: 3.5px 9px;
     border-bottom: ${SECTION_BORDER}px solid ${PO_FRAME};
-    background: #fff;
+    background: ${PO_TINT_BG};
     line-height: ${KV_LH};
     font-size: ${KV_FONT}px;
-    color: #111827;
+    color: ${PO_NAVY_DARK};
+    font-weight: 500;
   }
 
   .po-items-stage {
@@ -781,32 +809,34 @@ const PO_CSS = `
 
   table.lines { width: 100%; margin: 0; table-layout: fixed; flex: none; }
   table.lines th {
-    background: #fff;
-    color: #000;
+    background: ${PO_NAVY};
+    color: #ffffff;
     font-size: ${TH_FONT}px;
-    font-weight: 500;
+    font-weight: 700;
     padding: ${CELL_PAD_Y}px ${CELL_PAD_X}px;
-    border-right: 1px solid ${PO_FRAME};
+    border-right: 1px solid rgba(255, 255, 255, 0.25);
     border-bottom: ${SECTION_BORDER}px solid ${PO_FRAME};
     text-align: center;
     vertical-align: middle;
     white-space: nowrap;
   }
-  table.lines th .th-sub { display: block; font-size: ${TH_SUB_FONT}px; font-weight: 500; color: #000; margin-top: 0.5px; }
+  table.lines th .th-sub { display: block; font-size: ${TH_SUB_FONT}px; font-weight: 600; color: #cbd5e1; margin-top: 0.5px; }
+  table.lines tbody tr:nth-child(even) td { background: ${PO_SOFT_BG}; }
   table.lines td {
     padding: ${CELL_PAD_Y}px ${CELL_PAD_X}px ${CELL_PAD_BOT}px;
-    border-bottom: none;
-    border-right: 1px solid ${PO_FRAME};
+    border-bottom: 1px solid #e2e8f0;
+    border-right: 1px solid ${PO_INNER_BORDER};
     vertical-align: top;
     font-size: ${ROW_FONT}px;
+    color: #0f172a;
   }
   table.lines th:last-child, table.lines td:last-child { border-right: none; }
-  table.lines td.r { white-space: nowrap; }
-  table.lines td.desc { overflow-wrap: anywhere; font-weight: 500; color: #000; }
-  table.lines td.uom { overflow-wrap: anywhere; }
+  table.lines td.r { white-space: nowrap; font-variant-numeric: tabular-nums; font-weight: 600; }
+  table.lines td.desc { overflow-wrap: anywhere; font-weight: 600; color: #0f172a; }
+  table.lines td.uom { overflow-wrap: anywhere; font-weight: 600; color: #334155; }
   table.lines td.r { text-align: right; }
   table.lines td.c { text-align: center; }
-  .sub { font-size: ${SUB_FONT}px; font-weight: 400; color: #111827; margin-top: ${SUB_GAP}px; line-height: ${SUB_LH}; white-space: pre-line; }
+  .sub { font-size: ${SUB_FONT}px; font-weight: 400; color: #475569; margin-top: ${SUB_GAP}px; line-height: ${SUB_LH}; white-space: pre-line; }
   .empty { padding: 12px 9px; color: #475569; font-style: italic; }
 
   /* Extends the 8 column borders cleanly through any open body space down to the footer or page bottom */
@@ -817,7 +847,7 @@ const PO_CSS = `
     min-height: ${FILLER_MIN_PX}px;
     background: #fff;
   }
-  .po-body-filler > div { border-right: 1px solid ${PO_FRAME}; height: 100%; }
+  .po-body-filler > div { border-right: 1px solid ${PO_INNER_BORDER}; height: 100%; }
   .po-body-filler > div:last-child { border-right: none; }
 ${COLS.map((w, i) => `  .po-col-${i + 1} { width: ${w}%; }`).join('\n')}
 
@@ -836,85 +866,89 @@ ${COLS.map((w, i) => `  .po-col-${i + 1} { width: ${w}%; }`).join('\n')}
   table.po-totals-strip { width: 100%; table-layout: fixed; border-bottom: ${SECTION_BORDER}px solid ${PO_FRAME}; }
   table.po-totals-strip td {
     padding: 3.5px 5px;
-    font-weight: 600;
+    font-weight: 700;
     font-size: 9px;
-    background: #fff;
-    color: #000;
-    border-right: 1px solid ${PO_FRAME};
+    background: ${PO_TINT_BG};
+    color: ${PO_NAVY_DARK};
+    border-right: 1px solid ${PO_INNER_BORDER};
     white-space: nowrap;
   }
   table.po-totals-strip td:last-child { border-right: none; }
-  table.po-totals-strip td.r { text-align: right; }
+  table.po-totals-strip td.r { text-align: right; font-variant-numeric: tabular-nums; }
 
   table.po-band { width: 100%; break-inside: avoid; page-break-inside: avoid; }
   table.po-band > tbody > tr > td { vertical-align: top; padding: 0; }
-  table.po-band td.po-band-l { padding: 4px 8px; }
-  table.po-band td.po-band-r { width: 258px; border-left: ${SECTION_BORDER}px solid ${PO_FRAME}; background: #fff; }
-  .po-gst-title { font-size: 8px; font-weight: 700; color: #000; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 2.5px; }
+  table.po-band td.po-band-l { padding: 4px 8px; background: #ffffff; }
+  table.po-band td.po-band-r { width: 258px; border-left: ${SECTION_BORDER}px solid ${PO_FRAME}; background: ${PO_SOFT_BG}; }
+  .po-gst-title { font-size: 8px; font-weight: 800; color: ${PO_NAVY}; text-transform: uppercase; letter-spacing: 0.45px; margin-bottom: 2.5px; }
   table.po-gst { width: 100%; font-size: 8.2px; }
-  table.po-gst th { background: #fff; color: #000; font-weight: 700; padding: 2px 5px; border: 1px solid ${PO_FRAME}; text-align: right; white-space: nowrap; }
-  table.po-gst td { padding: 2px 5px; border: 1px solid ${PO_FRAME}; text-align: right; white-space: nowrap; }
+  table.po-gst th { background: ${PO_TINT_BG}; color: ${PO_NAVY_DARK}; font-weight: 700; padding: 2px 5px; border: 1px solid ${PO_SUB_BORDER}; text-align: right; white-space: nowrap; }
+  table.po-gst td { padding: 2px 5px; border: 1px solid ${PO_INNER_BORDER}; text-align: right; white-space: nowrap; color: #0f172a; }
   table.po-gst th:first-child, table.po-gst td:first-child { text-align: left; }
-  table.po-gst tr.sum td { font-weight: 700; background: #fff; }
-  .po-stat-band { border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; padding: 4px 9px; background: #fff; }
-  table.po-stat { font-size: 8.5px; }
-  table.po-stat td { padding: 1px 2px; vertical-align: top; }
+  table.po-gst tr.sum td { font-weight: 800; background: ${PO_SOFT_BG}; border-top: 1px solid ${PO_SUB_BORDER}; }
+  .po-stat-band { border-top: ${SECTION_BORDER}px solid ${PO_INNER_BORDER}; padding: 4px 9px; background: ${PO_SOFT_BG}; }
+  table.po-stat { font-size: 8.4px; }
+  table.po-stat td { padding: 1px 2px; vertical-align: top; color: #334155; }
   .po-amounts { padding: 3px 8px; }
   .po-amounts .kv { display: flex; justify-content: space-between; gap: 8px; padding: 1.5px 0; font-size: ${ROW_FONT}px; }
-  .po-amounts .kv .k { color: #000; font-weight: 500; }
-  .po-amounts .kv .v { font-weight: 500; text-align: right; white-space: nowrap; color: #000; }
-  .po-grand { border-top: ${FOOTER_BORDER}px solid ${PO_FRAME}; background: #fff; padding: 4px 8px; }
-  .po-grand .kv { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; font-size: 9.8px; color: #000; }
-  .po-grand .kv .v { white-space: nowrap; }
+  .po-amounts .kv .k { color: #334155; font-weight: 600; }
+  .po-amounts .kv .v { font-weight: 700; text-align: right; white-space: nowrap; color: #0f172a; font-variant-numeric: tabular-nums; }
+  .po-grand { border-top: ${FOOTER_BORDER}px solid ${PO_FRAME}; background: ${PO_NAVY}; padding: 4px 8px; }
+  .po-grand .kv { display: flex; justify-content: space-between; gap: 8px; font-weight: 800; font-size: 9.8px; color: #ffffff; }
+  .po-grand .kv .v { white-space: nowrap; font-variant-numeric: tabular-nums; color: #fef08a; }
 
   .po-words, .po-fx {
     padding: 4px 9px;
-    border-top: ${SECTION_BORDER}px solid ${PO_FRAME};
+    border-top: ${SECTION_BORDER}px solid ${PO_INNER_BORDER};
     font-size: ${WORDS_FONT}px;
-    background: #fff;
+    background: ${PO_TINT_BG};
+    color: ${PO_NAVY_DARK};
     overflow-wrap: anywhere;
     break-inside: avoid;
     page-break-inside: avoid;
   }
 
-  .po-terms { border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; padding: 4px 9px 6px; min-height: 52px; }
+  .po-terms { border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; padding: 4px 9px 6px; min-height: 46px; background: #ffffff; }
   .po-terms-title {
     font-size: 8.8px;
-    font-weight: 500;
-    color: #000;
-    text-decoration: underline;
+    font-weight: 800;
+    color: ${PO_NAVY};
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    border-bottom: 1.5px solid #bfdbfe;
+    padding-bottom: 1.5px;
     margin-bottom: 3px;
     break-after: avoid;
     page-break-after: avoid;
   }
-  .po-terms-cont { font-weight: 400; text-decoration: none; color: #475569; font-size: 8px; }
+  .po-terms-cont { font-weight: 600; text-transform: none; color: #475569; font-size: 8px; }
   table.po-terms-table { width: 100%; font-size: ${TERMS_FONT}px; table-layout: fixed; }
   table.po-terms-table td { padding: 1.5px ${TERMS_CELL_PAD_X}px; vertical-align: top; line-height: ${TERMS_LH}; }
-  table.po-terms-table td.po-terms-k { width: ${TERMS_LABEL_W}px; font-weight: 700; color: #000; overflow-wrap: anywhere; }
-  table.po-terms-table td.po-terms-sep { width: ${TERMS_SEP_W}px; text-align: center; font-weight: 700; }
-  table.po-terms-table td.po-terms-n { width: ${TERMS_SEQ_W}px; text-align: right; color: #000; padding-right: 4px; }
-  table.po-terms-table td.po-terms-v { overflow-wrap: anywhere; font-weight: 400; color: #000; }
-  table.po-terms-table tr.po-terms-next > td { border-top: 1px dotted #94a3b8; padding-top: 2.5px; }
+  table.po-terms-table td.po-terms-k { width: ${TERMS_LABEL_W}px; font-weight: 700; color: ${PO_NAVY_DARK}; overflow-wrap: anywhere; }
+  table.po-terms-table td.po-terms-sep { width: ${TERMS_SEP_W}px; text-align: center; font-weight: 700; color: ${PO_NAVY}; }
+  table.po-terms-table td.po-terms-n { width: ${TERMS_SEQ_W}px; text-align: right; color: #475569; padding-right: 4px; }
+  table.po-terms-table td.po-terms-v { overflow-wrap: anywhere; font-weight: 400; color: #1e293b; }
+  table.po-terms-table tr.po-terms-next > td { border-top: 1px dotted #cbd5e1; padding-top: 2.5px; }
 
   .po-note {
     padding: 4.5px 9px;
-    border-top: ${SECTION_BORDER}px solid ${PO_FRAME};
+    border-top: ${SECTION_BORDER}px solid ${PO_INNER_BORDER};
     font-size: ${NOTE_FONT}px;
     line-height: ${NOTE_LH};
-    background: #fff;
-    color: #000;
+    background: #fffbeb;
+    color: #78350f;
     white-space: pre-line;
     overflow-wrap: anywhere;
     break-inside: avoid;
     page-break-inside: avoid;
   }
 
-  table.po-sigs { width: 100%; table-layout: fixed; border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; break-inside: avoid; page-break-inside: avoid; }
+  table.po-sigs { width: 100%; table-layout: fixed; border-top: ${SECTION_BORDER}px solid ${PO_FRAME}; background: ${PO_SOFT_BG}; break-inside: avoid; page-break-inside: avoid; }
   table.po-sigs td { width: 50%; padding: 5px 10px 6px; text-align: center; vertical-align: top; font-size: ${ROW_FONT}px; }
   table.po-sigs td:first-child { border-right: ${SECTION_BORDER}px solid ${PO_FRAME}; }
-  .po-sig-for { font-weight: 500; color: #000; text-transform: uppercase; font-size: 8.6px; }
-  .po-sig-space { height: 28px; display: flex; align-items: flex-end; justify-content: center; font-size: 8.6px; font-weight: 600; padding-bottom: 2px; color: #000; }
-  .po-sig-role { font-weight: 500; color: #000; }
+  .po-sig-for { font-weight: 700; color: ${PO_NAVY_DARK}; text-transform: uppercase; font-size: 8.5px; }
+  .po-sig-space { height: 28px; display: flex; align-items: flex-end; justify-content: center; font-size: 8.6px; font-weight: 700; padding-bottom: 2px; color: #0f172a; }
+  .po-sig-role { font-weight: 700; color: ${PO_NAVY}; }
   .po-sig-sub { font-size: 7.7px; color: #475569; }
 `;
 
@@ -1004,7 +1038,7 @@ function partyHtml(d: DocModel): string {
       </td>
       <td class="po-party-right">
         <table class="po-kv-table"><tbody>
-          <tr>
+          <tr class="po-kv-hi">
             <td class="po-kv-k">P.O. NO.</td><td class="po-kv-sep">:</td>
             <td class="po-kv-v">${esc(d.docNo)}</td>
             <td class="po-kv-d">Date &nbsp;&nbsp; : &nbsp; ${esc(fmtSlashDate(d.docDate))}</td>
@@ -1191,7 +1225,7 @@ export function renderPurchaseOrderHtml(d: DocModel): string {
         ${footerBlockHtml(d, page, cur)}
       </div>
       <div class="po-screen-foot">
-        <span></span>
+        <span>Purchase Order · ${esc(d.docNo)}</span>
         <span>Page ${page.pageNumber} of ${totalPages}</span>
       </div>
     </section>`;
@@ -1205,7 +1239,8 @@ ${PRINT_DOCUMENT_CSP_META}
 <title>${esc(d.docNo)}</title>
 <style>
   @page { size: A4 portrait; margin: 7mm 7mm 10mm 7mm;
-    @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 7.5px; color: #111827; font-family: 'Segoe UI', Arial, sans-serif; }
+    @bottom-left { content: ${cssString(`${d.company.brand || d.company.name} · P.O. ${d.docNo}`)}; font-size: 7.5px; color: #475569; font-family: 'Segoe UI', Arial, sans-serif; }
+    @bottom-right { content: "Page " counter(page) " of " counter(pages); font-size: 7.8px; font-weight: 700; color: #163663; font-family: 'Segoe UI', Arial, sans-serif; }
   }
 ${PO_CSS}
 </style>

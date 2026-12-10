@@ -872,10 +872,11 @@ router.post(
             main_group_id, sub_main_group_id, indent_type_id, uom_id, hsn_code,
             item_specification, standard_rate, reorder_level, min_stock, max_stock,
             reorder_qty, gst_rate, is_active, qc_required, created_by, updated_by, source_date, source_time,
-            indent_type_source, lead_time_days, item_name, urs_require, inventory_category)
+            indent_type_source, lead_time_days, item_name, urs_require, urs_require_source, inventory_category)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,COALESCE($19::boolean, FALSE),$20,$20,
                  CURRENT_DATE, to_char(now(),'HH24:MI:SS'),
                  CASE WHEN $8::bigint IS NULL THEN NULL ELSE 'MANUAL' END, $21::int, $22::text, COALESCE($23::boolean, FALSE),
+                 CASE WHEN $23::boolean IS NOT NULL THEN 'MANUAL' ELSE NULL END,
                  COALESCE($24::text, 'GENERAL'))
          -- qc_required: $19 is null when the request leaves it out (no QC for a new item).
          RETURNING id`,
@@ -932,6 +933,7 @@ router.put(
                 standard_rate = $12, reorder_level = $13, min_stock = $14, max_stock = $15,
                 reorder_qty = $16, gst_rate = $17, is_active = $18, qc_required = COALESCE($19::boolean, qc_required),
                 urs_require = CASE WHEN $27::boolean THEN $28::boolean ELSE urs_require END,
+                urs_require_source = CASE WHEN $27::boolean AND (urs_require IS DISTINCT FROM $28::boolean OR $28::boolean IS TRUE) THEN 'MANUAL' ELSE urs_require_source END,
                 lead_time_days = CASE WHEN $22::boolean THEN $23::int ELSE lead_time_days END,
                 inventory_category = COALESCE($29::text, inventory_category),
                 updated_by = $20, updated_at = now()

@@ -1116,7 +1116,6 @@ function ursIndentSection(u: R): DocSection {
       ['Purchase Type', ursPurchaseType(u)],
       ['Supplier 1', quotationText(u.supplier1_name, u.supplier1_code, u.supplier1_rate, u.supplier1_uom_code, u.supplier1_quotation)],
       ['Supplier 2', quotationText(u.supplier2_name, u.supplier2_code, u.supplier2_rate, u.supplier2_uom_code, u.supplier2_quotation)],
-      ['Final / Negotiated', quotationText(u.final_supplier_name, u.final_supplier_code, u.final_rate, null, null)],
       ['Purpose / Priority', ticked.join(', ') || null],
       ['Remarks', longText(u.remarks)],
       ['Prepared By', s(u.created_by_name) ? `${String(u.created_by_name)}, ${fmtDate(u.created_at)}` : null],
@@ -1235,8 +1234,6 @@ async function ursModel(id: number): Promise<DocModel> {
               quote: 'Supplier 2', supplier: person(u.supplier2_name, u.supplier2_code), rate: rate(u.supplier2_rate),
               uom: s(u.supplier2_uom_code), details: longText(u.supplier2_quotation),
             },
-            // The final choice records a supplier and a rate only (no unit or quotation of its own).
-            { quote: 'Final / Negotiated', supplier: person(u.final_supplier_name, u.final_supplier_code), rate: rate(u.final_rate), uom: null, details: null },
           ],
         },
       },

@@ -1,6 +1,6 @@
 /**
  * The URS form (owner directive 5-Dec-2026 "URS SYSTEM IMPLEMENTATION"):
- *   A. two supplier quotations, and the final supplier with the negotiated rate (the quotations stay as quoted);
+ *   A. two supplier quotations (Supplier 1 & Supplier 2);
  *   B. the technical specification (required) and the other specification texts;
  *   C. the purpose ticks (several may apply);
  *   D. the purchase type, the machine and remarks.
@@ -183,42 +183,6 @@ function UrsDialogBody({
               </Field>
             </div>
           ))}
-
-          <div style={CARD}>
-            <div style={CARD_TITLE}>Final choice</div>
-            <Field label="Final supplier" error={issue('finalSupplierId')}>
-              <UrsSupplierSelect
-                value={form.finalSupplierId}
-                selectedName={names.finalSupplierName}
-                disabled={readOnly}
-                invalid={Boolean(issue('finalSupplierId'))}
-                onChange={(id, supplierName) => { set('finalSupplierId', id); name('finalSupplierName', supplierName); }}
-              />
-            </Field>
-            {!readOnly && SUPPLIERS.some((s) => form[s.id] != null && form[s.id] !== form.finalSupplierId) && (
-              <div className="row" style={{ gap: 'var(--space-3)', flexWrap: 'wrap', marginTop: -6 }}>
-                {SUPPLIERS.filter((s) => form[s.id] != null && form[s.id] !== form.finalSupplierId).map((s) => (
-                  <Button
-                    key={s.n}
-                    variant="link"
-                    size="xs"
-                    onClick={() => { set('finalSupplierId', form[s.id]); name('finalSupplierName', names[s.name]); }}
-                  >
-                    Same as Supplier {s.n}
-                  </Button>
-                ))}
-              </div>
-            )}
-            <Field label="Final negotiated rate" error={issue('finalRate')} hint="Supplier 1 and Supplier 2 keep their quoted rates.">
-              <QtyInput
-                value={form.finalRate ?? ''}
-                placeholder="0.00"
-                readOnly={readOnly}
-                invalid={Boolean(issue('finalRate'))}
-                onChange={(e) => set('finalRate', e.target.value)}
-              />
-            </Field>
-          </div>
         </div>
       </div>
 

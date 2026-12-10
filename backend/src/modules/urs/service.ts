@@ -305,9 +305,6 @@ function checkValues(v: UrsValues, prefix: string): FieldIssue[] {
   if (v.supplier2Rate != null && v.supplier2Id == null) {
     issues.push({ field: `${prefix}supplier2Id`, message: 'Choose Supplier 2 for the rate entered.' });
   }
-  if (v.finalRate != null && v.finalSupplierId == null) {
-    issues.push({ field: `${prefix}finalSupplierId`, message: 'Choose the final supplier for the negotiated rate.' });
-  }
   if (v.supplier1Id != null && v.supplier2Id != null && v.supplier1Id === v.supplier2Id) {
     issues.push({ field: `${prefix}supplier2Id`, message: 'Supplier 2 must be a different supplier from Supplier 1.' });
   }
@@ -323,7 +320,6 @@ async function checkMasters(q: Queryable, v: UrsValues, saved: UrsValues | null,
   const supplierFields = [
     ['supplier1Id', v.supplier1Id, saved?.supplier1Id],
     ['supplier2Id', v.supplier2Id, saved?.supplier2Id],
-    ['finalSupplierId', v.finalSupplierId, saved?.finalSupplierId],
   ] as const;
   const newSuppliers = supplierFields.filter(([, id, old]) => id != null && id !== old).map(([, id]) => id as number);
   if (newSuppliers.length > 0) {

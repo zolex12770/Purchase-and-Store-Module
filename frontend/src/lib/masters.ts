@@ -223,6 +223,7 @@ export interface ItemOption {
   max_stock?: number | string | null;
   indent_type_id?: number | null;
   indent_type_name?: string | null;
+  urs_require?: boolean;
   item_type_id?: number | null;
   item_type_name?: string | null;
   main_group_id?: number | null;

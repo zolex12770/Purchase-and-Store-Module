@@ -162,7 +162,7 @@ export default function UrsRegister() {
                       <thead>
                         <tr>
                           <th>URS</th><th>Status</th><th>Indent / PO</th><th>Item</th><th>Machine</th>
-                          <th>Supplier 1</th><th>Supplier 2</th><th>Final</th><th>Purpose</th><th>Type</th>
+                          <th>Supplier 1</th><th>Supplier 2</th><th>Purpose</th><th>Type</th>
                           <th>HOD approval</th><th>Sheet L/M</th><th>Prints</th><th />
                         </tr>
                       </thead>
@@ -180,7 +180,6 @@ export default function UrsRegister() {
                             <td>{r.machineNo ? <><div>{r.machineNo}</div><div className="text-muted" style={{ fontSize: 12 }}>{text(r.machineDepartmentName)}</div></> : <span className="text-muted">-</span>}</td>
                             <td><SupplierCell name={r.supplier1Name} rate={r.supplier1Rate} uom={r.supplier1UomCode} /></td>
                             <td><SupplierCell name={r.supplier2Name} rate={r.supplier2Rate} uom={r.supplier2UomCode} /></td>
-                            <td><SupplierCell name={r.finalSupplierName} rate={r.finalRate} /></td>
                             <td style={{ maxWidth: 160 }}>
                               {URS_PRIORITIES.filter((p) => r.priorities[p.key]).map((p) => <Badge key={p.key} tone="info" dot={false}>{p.label}</Badge>)}
                               {!URS_PRIORITIES.some((p) => r.priorities[p.key]) && <span className="text-muted">-</span>}
@@ -205,10 +204,10 @@ export default function UrsRegister() {
 
           {(filter === 'ALL' || filter === 'PENDING') && (
             <Card>
-              <CardHeader title={`Pending: new-item lines without a URS (${pending.length})`} subtitle="Draft / pending indents and draft Direct POs whose item has never been indented, ordered or received. Open the document and fill the line's URS." />
+              <CardHeader title={`Pending: URS-required lines without a URS (${pending.length})`} subtitle="Draft / pending indents and draft Direct POs whose item has URS Require = YES in Item Master. Open the document and fill the line's URS." />
               <CardBody>
                 {pending.length === 0 ? (
-                  <EmptyState title="Nothing pending" message="Every new-item line on open indents and draft Direct POs has its URS." />
+                  <EmptyState title="Nothing pending" message="Every URS-required item line on open indents and draft Direct POs has its URS." />
                 ) : (
                   <div className="table-wrap" style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)' }}>
                     <table className="table table-compact">

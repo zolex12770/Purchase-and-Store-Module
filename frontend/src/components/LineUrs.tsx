@@ -97,7 +97,7 @@ export function useLineUrs<L extends UrsLine>({
     if (answer.departmentIds) setDepartmentIds(answer.departmentIds);
     const itemOf = new Map(targets.map((t) => [t.uid, t.itemId]));
     // Only onto a line that still has the item asked about (it may have been changed meanwhile).
-    const asked = (l: L) => itemOf.has(l.uid) && l.itemId === itemOf.get(l.uid);
+    const asked = (l: L) => itemOf.has(l.uid) && l.itemId === itemOf.get(l.uid) && String(l.itemId) in (answer.items ?? {});
     const isNew = (l: L) => isNewItemIn(answer, itemOf.get(l.uid)!) && !(latest.current.exempt?.(l) ?? false);
     setLines((ls) => ls.map((l) => (asked(l) && l.isNewItem !== isNew(l) ? { ...l, isNewItem: isNew(l) } : l)));
     if (open) {

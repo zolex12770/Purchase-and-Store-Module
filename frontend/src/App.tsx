@@ -235,6 +235,8 @@ export default function App() {
 
                 <Route path="/purchase-orders" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/new" element={guard('po.create', <PoForm />)} />
+                <Route path="/purchase-orders/to-receive" element={guard('po.view', <PoList />)} />
+                <Route path="/purchase-orders/partial" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/pending" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/awaiting" element={guard('po.create', <PoAwaitingIndent />)} />
                 <Route path="/purchase-orders/complete" element={guard('po.view', <PoList />)} />

@@ -823,8 +823,7 @@ export default function PoForm() {
                 ...(l.gstSource === 'MANUAL' ? {} : lineGstFor(p.gstRate, defaultGstPct)),
                 liveQty: p.live.liveStockQty,
                 pendingGrnQty: p.live.pendingGrnQty,
-                // Asked below for this item.
-                isNewItem: false,
+                isNewItem: Boolean(p.ursRequire),
               }
             : l,
         ),

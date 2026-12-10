@@ -40,8 +40,9 @@ describe('sidebar active entry', () => {
   });
 
   it('prefers the exact sub-list over its parent list', () => {
-    expect(at('/purchase-orders/pending').to).toBe('/purchase-orders/pending');
-    expect(at('/purchase-orders/analysis').to).toBe('/purchase-orders/analysis');
+    expect(at('/purchase-orders/to-receive').to).toBe('/purchase-orders/to-receive');
+    expect(at('/purchase-orders/partial').to).toBe('/purchase-orders/partial');
+    expect(at('/purchase-orders/complete').to).toBe('/purchase-orders/complete');
     expect(at('/requisitions/hod-queue').to).toBe('/requisitions/hod-queue');
     expect(at('/grn/pending').to).toBe('/grn/pending');
   });

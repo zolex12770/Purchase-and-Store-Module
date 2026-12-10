@@ -246,11 +246,12 @@ describe('PO Print & Download Format (F-C-04-03)', () => {
     expect(html).not.toContain('printed ');
   });
 
-  it('fits 1-item and 2-item POs on a single A4 page with full-page border filler and unbroken footer', async () => {
-    for (const count of [1, 2]) {
+  it('fits 1-item, 2-item, and 5-item POs on a single A4 page with full-page border filler and unbroken footer', async () => {
+    for (const count of [1, 2, 5]) {
       const model = makePoModel({ itemCount: count });
       const plan = paginatePurchaseOrder(model);
       expect(plan).toHaveLength(1);
+      expect(plan[0]!.items).toHaveLength(count);
       expect(plan[0]!.includeTotalsBar).toBe(true);
       expect(plan[0]!.includeBandAndWords).toBe(true);
       expect(plan[0]!.includeSignatures).toBe(true);
@@ -265,10 +266,29 @@ describe('PO Print & Download Format (F-C-04-03)', () => {
     }
   }, 120_000);
 
+  it('paginates at exactly 5 items per page where possible (6 -> 5+1, 10 -> 5+5) without moving 5th item needlessly', async () => {
+    const m6 = makePoModel({ itemCount: 6 });
+    const p6 = paginatePurchaseOrder(m6);
+    expect(p6).toHaveLength(2);
+    expect(p6[0]!.items).toHaveLength(5);
+    expect(p6[1]!.items).toHaveLength(1);
+    expect(p6[1]!.includeSignatures).toBe(true);
+    expect(pdfPageCount(await renderDocumentPdf(m6))).toBe(2);
+
+    const m10 = makePoModel({ itemCount: 10 });
+    const p10 = paginatePurchaseOrder(m10);
+    expect(p10).toHaveLength(2);
+    expect(p10[0]!.items).toHaveLength(5);
+    expect(p10[1]!.items).toHaveLength(5);
+    expect(p10[1]!.includeSignatures).toBe(true);
+    expect(pdfPageCount(await renderDocumentPdf(m10))).toBe(2);
+  }, 120_000);
+
   it('handles 10+ items and long descriptions/specs cleanly across multiple A4 pages with repeated table headers and zero spillover', async () => {
     const model = makePoModel({ itemCount: 16, longDesc: true, manyTerms: 12 });
     const plan = paginatePurchaseOrder(model);
     expect(plan.length).toBeGreaterThanOrEqual(2);
+    for (const p of plan) expect(p.items.length).toBeLessThanOrEqual(5);
 
     // Every item appears once in order
     const flattened = plan.flatMap((p) => p.items.map((r) => r.sr));
@@ -309,15 +329,13 @@ describe('PO Print & Download Format (F-C-04-03)', () => {
     });
   }, 120_000);
 
-  it('moves complete footer together when items fit Page 1 but combined footer exceeds Page 1, and never splits a T&C row when T&Cs alone overflow', async () => {
-    // p17: When 7 items fill Page 1 with continuation bar and combined footer exceeds Page 1,
-    // the last item moves with the combined footer onto Page 2 (6 + 1), never an orphan footer alone.
+  it('keeps 5 items on Page 1 even when heavy T&Cs move the footer onto Page 2, and never splits a T&C row when T&Cs alone overflow', async () => {
     const mMove = makePoModel({ itemCount: 7, manyTerms: 12 });
     const planMove = paginatePurchaseOrder(mMove);
     expect(planMove).toHaveLength(2);
-    expect(planMove[0]!.items).toHaveLength(6);
+    expect(planMove[0]!.items).toHaveLength(5);
     expect(planMove[0]!.includeSignatures).toBe(false);
-    expect(planMove[1]!.items).toHaveLength(1);
+    expect(planMove[1]!.items).toHaveLength(2);
     expect(planMove[1]!.includeBandAndWords).toBe(true);
     expect(planMove[1]!.termsSlice).toHaveLength(13);
     expect(planMove[1]!.includeSignatures).toBe(true);

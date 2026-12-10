@@ -21,12 +21,11 @@ import { Button, Tabs, StatusBadge, Badge, Card, CardBody, Segmented } from '../
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
 import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { PoSubRow } from '../../components/DocumentSubRows';
-import { StatTile, LineScopeNote } from '../../components/KpiCard';
+import { StatTile, StatGrid, LineScopeNote } from '../../components/KpiCard';
 import { ReceiptEvidenceBadges, ReceiptEvidenceTiles } from '../../components/ReceiptEvidence';
 import { money, qty, formatDate, count, text, ageLabel } from '../../lib/format';
 import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
 import { isReceiptEvidence, type ReceiptEvidenceSummary } from '../../lib/receiptEvidence';
-import { statusMeta } from '../../lib/status';
 import { sourceModeLabel } from '../../lib/poFromIndent';
 import { useFinancialYears, fyLabel } from '../../lib/financialYear';
 
@@ -64,12 +63,12 @@ interface PoRow {
   uom_totals?: UomTotalRow[];
 }
 
-// The tabs name each status in the same words as its badge (lib/status.ts): "Partly
-// Received", not "Partially Received".
-const STATUS_TABS = [
-  { key: '', label: 'All' },
-  ...['DRAFT', 'OPEN', 'PARTIALLY_RECEIVED', 'COMPLETED', 'SHORT_CLOSED', 'CANCELLED'].map((key) => ({ key, label: statusMeta(key).label })),
-];
+const CATEGORY_TABS = [
+  { key: 'all', path: '/purchase-orders', label: 'All PO' },
+  { key: 'unreceived', path: '/purchase-orders/to-receive', label: 'Pending to be Received' },
+  { key: 'partial', path: '/purchase-orders/partial', label: 'Partially Received' },
+  { key: 'complete', path: '/purchase-orders/complete', label: 'Fully Received' },
+] as const;
 
 /** Where an order came from: every one, from an indent, or a Direct PO (the list's sourceMode filter). */
 const SOURCE_OPTIONS = [
@@ -100,17 +99,18 @@ export default function PoList() {
   });
   const exceptionCount = indentExceptions.data?.meta.total ?? 0;
 
-  const view = location.pathname.endsWith('/pending')
-    ? 'pending'
-    : location.pathname.endsWith('/complete')
-      ? 'complete'
-      : 'all';
+  const view = location.pathname.endsWith('/to-receive')
+    ? 'unreceived'
+    : location.pathname.endsWith('/partial')
+      ? 'partial'
+      : location.pathname.endsWith('/pending')
+        ? 'pending'
+        : location.pathname.endsWith('/complete')
+          ? 'complete'
+          : 'all';
 
-  const activeStatus = (filters.status as string[] | undefined)?.[0] ?? '';
-  // What the store has recorded against the order: a store receipt awaiting link, a
-  // receipt on the store sheet only, or none (backend receipt-evidence.ts). Applied on
-  // the pending view, where its tiles show it, so no other view filters out of sight.
-  const receiptEvidence = view === 'pending' && isReceiptEvidence(filters.receiptEvidence) ? filters.receiptEvidence : null;
+  // What the store has recorded against the order: shown on unreceived / pending views.
+  const receiptEvidence = (view === 'pending' || view === 'unreceived') && isReceiptEvidence(filters.receiptEvidence) ? filters.receiptEvidence : null;
 
   // The list's filters without paging and sort: the receipt evidence summary counts by them too.
   const listFilters = {
@@ -140,13 +140,14 @@ export default function PoList() {
   const evidence = useQuery({
     queryKey: ['purchase-orders', 'receipt-evidence', 'summary', summaryQuery],
     queryFn: () => api.get<ReceiptEvidenceSummary>(`/purchase-orders/receipt-evidence/summary${summaryQuery}`),
-    enabled: view === 'pending',
+    enabled: view === 'pending' || view === 'unreceived',
   });
 
   const list = useQuery({
     queryKey: ['purchase-orders', query],
     queryFn: () => api.getWithMeta<PoRow[], PageMeta & {
       statusCounts: Record<string, number>;
+      categoryCounts?: { all: number; unreceived: number; partial: number; complete: number };
       totals: {
         poCount?: number | string;
         lineCount?: number | string;
@@ -165,7 +166,8 @@ export default function PoList() {
   });
 
   const counts = list.data?.meta.statusCounts ?? {};
-  const totalAll = Object.values(counts).reduce((a, b) => a + b, 0);
+  const categoryCounts = list.data?.meta.categoryCounts;
+  const totalAll = categoryCounts?.all ?? Object.values(counts).reduce((a, b) => a + b, 0);
   const totals = list.data?.meta.totals;
 
   const columns: Column<PoRow>[] = [
@@ -259,9 +261,11 @@ export default function PoList() {
   ];
 
   const titles: Record<string, { title: string; subtitle: string; crumb: string }> = {
-    all: { title: 'Purchase Order', subtitle: 'Orders raised on suppliers, direct or from approved indents', crumb: 'Data' },
-    pending: { title: 'Pending Purchase Orders', subtitle: 'Open commitments with quantity still to be received', crumb: 'Pending PO' },
-    complete: { title: 'Complete Purchase Orders', subtitle: 'Fully received or short-closed orders', crumb: 'Complete PO' },
+    all: { title: 'All Purchase Orders', subtitle: 'Orders raised on suppliers, direct or from approved indents', crumb: 'All PO' },
+    unreceived: { title: 'Pending to be Received', subtitle: 'Open purchase orders with zero GRN quantity received yet', crumb: 'Pending to be Received' },
+    partial: { title: 'Partially Received', subtitle: 'Open purchase orders with partial GRN receipt and balance pending', crumb: 'Partially Received' },
+    pending: { title: 'Open POs Pending Receipt', subtitle: 'Open commitments with quantity still to be received', crumb: 'Pending Receipt' },
+    complete: { title: 'Fully Received', subtitle: 'Purchase orders whose full required quantity has been received or closed', crumb: 'Fully Received' },
   };
   const page = titles[view]!;
 
@@ -296,19 +300,19 @@ export default function PoList() {
       />
 
       {totals && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 'var(--sp-3)', marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
+        <StatGrid min={180} style={{ marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Purchase Orders" value={count(totals.poCount ?? list.data?.meta.total ?? 0)} />
           <StatTile label="Line Items" value={count(totals.lineCount ?? 0)} />
-          <StatTile label="Ordered Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'poQty') : qty(totals.totalPoQty ?? 0)} sub={formatUomTooltip(totals.byUom, 'poQty')} />
-          <StatTile label="Received Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'receivedQty') : qty(totals.totalReceivedQty ?? 0)} sub={formatUomTooltip(totals.byUom, 'receivedQty')} tone="success" />
-          <StatTile label="Pending Qty" value={totals.byUom?.length && Number(totals.totalPendingQty ?? 0) > 0 ? formatUomTotals(totals.byUom, 'pendingQty') : qty(totals.totalPendingQty ?? 0)} sub={formatUomTooltip(totals.byUom, 'pendingQty')} tone={Number(totals.totalPendingQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Ordered Qty" value={qty(totals.totalPoQty ?? 0)} uomRows={totals.byUom} uomMeasure="poQty" />
+          <StatTile label="Received Qty" value={qty(totals.totalReceivedQty ?? 0)} uomRows={totals.byUom} uomMeasure="receivedQty" tone="success" />
+          <StatTile label="Pending Qty" value={qty(totals.totalPendingQty ?? 0)} uomRows={Number(totals.totalPendingQty ?? 0) > 0 ? totals.byUom : undefined} uomMeasure="pendingQty" tone={Number(totals.totalPendingQty) > 0 ? 'warning' : 'default'} />
           <StatTile label="Total PO Value" value={money(totals.value)} sub="Excludes cancelled" />
           <StatTile label="Received Value" value={money(totals.received)} tone="success" />
           <StatTile label="Pending Value" value={money(totals.pending)} tone={Number(totals.pending) > 0 ? 'warning' : 'default'} sub="Committed pending receipt" />
           {Number(totals.cancelledValue) > 0 && (
             <StatTile label="Cancelled Value" value={money(totals.cancelledValue)} tone="danger" sub="Excluded from totals" />
           )}
-        </div>
+        </StatGrid>
       )}
       {totals?.lineScoped && <LineScopeNote document="order" />}
 
@@ -327,7 +331,7 @@ export default function PoList() {
         </Card>
       )}
 
-      {view === 'pending' && (
+      {(view === 'pending' || view === 'unreceived') && (
         <ReceiptEvidenceTiles
           summary={evidence.data}
           loading={evidence.isLoading}
@@ -337,15 +341,20 @@ export default function PoList() {
         />
       )}
 
-      {view === 'all' && (
-        <div style={{ marginBottom: 'var(--sp-4)' }}>
-          <Tabs
-            tabs={STATUS_TABS.map((t) => ({ key: t.key, label: t.label, count: t.key === '' ? totalAll : (counts[t.key] ?? 0) }))}
-            active={activeStatus}
-            onChange={(k) => setFilters({ status: k ? [k] : undefined })}
-          />
-        </div>
-      )}
+      <div style={{ marginBottom: 'var(--sp-4)' }}>
+        <Tabs
+          tabs={CATEGORY_TABS.map((t) => ({
+            key: t.key,
+            label: t.label,
+            count: t.key === 'all' ? totalAll : (categoryCounts?.[t.key] ?? 0),
+          }))}
+          active={view === 'pending' ? 'unreceived' : view}
+          onChange={(k) => {
+            const target = CATEGORY_TABS.find((t) => t.key === k);
+            if (target) navigate(target.path);
+          }}
+        />
+      </div>
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
@@ -360,7 +369,7 @@ export default function PoList() {
               value={listFilters.sourceMode ?? ''}
               onChange={(v) => setFilters({ sourceMode: v || undefined })}
             />
-            {view === 'pending' && (
+            {view === 'unreceived' || view === 'partial' || view === 'pending' ? (
               <Button
                 variant={filters.overdue === 'true' ? 'danger' : 'secondary'}
                 size="sm" icon={<AlertTriangle size={13} />}
@@ -368,7 +377,7 @@ export default function PoList() {
               >
                 Overdue only
               </Button>
-            )}
+            ) : null}
           </>
         }
       />
@@ -398,12 +407,16 @@ export default function PoList() {
         onExport={can('po.export') ? (format, ids) => void download(listExportPath('purchase-orders', format, query, ids), `purchase-orders.${format}`) : undefined}
         onPrint={() => window.print()}
         emptyTitle={receiptEvidence ? 'No purchase orders in this group'
-          : view === 'pending' ? 'Nothing pending' : view === 'complete' ? 'No completed orders yet' : 'No purchase orders found'}
+          : view === 'unreceived' ? 'No POs pending initial receipt'
+          : view === 'partial' ? 'No partially received POs'
+          : view === 'pending' ? 'Nothing pending' : view === 'complete' ? 'No fully received POs yet' : 'No purchase orders found'}
         emptyMessage={
           receiptEvidence
             ? 'No purchase order matches this receipt evidence under the current filters.'
-            : view === 'pending'
-            ? 'Every issued purchase order has been fully received.'
+            : view === 'unreceived' || view === 'pending'
+            ? 'Every issued purchase order has at least a partial or full GRN receipt.'
+            : view === 'partial'
+            ? 'No open purchase orders currently have partial GRN receipts.'
             : activeCount > 0
               ? 'No purchase orders match the current filters.'
               : 'Raise a direct purchase order, or convert an approved indent.'

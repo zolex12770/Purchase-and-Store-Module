@@ -258,12 +258,11 @@ export function ursLabelsFromView(v: UrsView): UrsLabels {
 
 /* ── Validation and what is sent ─────────────────────────────────────────────────────── */
 
-type RateKey = 'supplier1Rate' | 'supplier2Rate' | 'finalRate';
-type SupplierKey = 'supplier1Id' | 'supplier2Id' | 'finalSupplierId';
+type RateKey = 'supplier1Rate' | 'supplier2Rate';
+type SupplierKey = 'supplier1Id' | 'supplier2Id';
 const RATES: ReadonlyArray<{ rate: RateKey; supplier: SupplierKey; label: string; needsSupplier: string }> = [
   { rate: 'supplier1Rate', supplier: 'supplier1Id', label: 'Supplier 1 rate', needsSupplier: 'Choose Supplier 1 for this rate, or clear the rate.' },
   { rate: 'supplier2Rate', supplier: 'supplier2Id', label: 'Supplier 2 rate', needsSupplier: 'Choose Supplier 2 for this rate, or clear the rate.' },
-  { rate: 'finalRate', supplier: 'finalSupplierId', label: 'The final rate', needsSupplier: 'Choose the final supplier for the negotiated rate, or clear the rate.' },
 ];
 /** Each long text, named with its verb for the message ("The technical remarks are too long"). */
 const TEXTS: ReadonlyArray<{ key: 'technicalSpecification' | 'requiredSpecification' | 'technicalRemarks' | 'additionalDetails'; subject: string }> = [
@@ -322,7 +321,7 @@ export function ursPayload(v: UrsInput): UrsInput {
     supplier1Quotation: v.supplier1Quotation.trim(),
     supplier2Id: v.supplier2Id, supplier2Rate: rateToSend(v.supplier2Rate), supplier2UomId: v.supplier2UomId,
     supplier2Quotation: v.supplier2Quotation.trim(),
-    finalSupplierId: v.finalSupplierId, finalRate: rateToSend(v.finalRate),
+    finalSupplierId: null, finalRate: null,
     technicalSpecification: v.technicalSpecification.trim(),
     requiredSpecification: v.requiredSpecification.trim(),
     technicalRemarks: v.technicalRemarks.trim(),

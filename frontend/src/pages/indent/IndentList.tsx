@@ -22,7 +22,7 @@ import { Button, Tabs, StatusBadge, ConfirmDialog } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
 import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { IndentSubRow } from '../../components/DocumentSubRows';
-import { StatTile, LineScopeNote } from '../../components/KpiCard';
+import { StatTile, StatGrid, LineScopeNote } from '../../components/KpiCard';
 import { qty, formatDate, count, text, money } from '../../lib/format';
 import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
 import { useFinancialYears, fyLabel } from '../../lib/financialYear';
@@ -259,13 +259,13 @@ export default function IndentList() {
       />
 
       {totals && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
+        <StatGrid min={185} style={{ marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Total Indents" value={count(totals.indentCount)} sub={`${count(totals.lineCount)} line item(s)`} />
-          <StatTile label="Total Indent Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'indentQty') : qty(totals.totalIndentQty)} sub={formatUomTooltip(totals.byUom, 'indentQty')} />
-          <StatTile label="Ordered Qty" value={totals.byUom?.length ? formatUomTotals(totals.byUom, 'orderedQty') : qty(totals.totalOrderedQty)} sub={formatUomTooltip(totals.byUom, 'orderedQty')} tone="success" />
-          <StatTile label="Pending Qty" value={totals.byUom?.length && totals.totalPendingQty > 0 ? formatUomTotals(totals.byUom, 'pendingQty') : qty(totals.totalPendingQty)} sub={formatUomTooltip(totals.byUom, 'pendingQty')} tone={totals.totalPendingQty > 0 ? 'warning' : 'default'} />
+          <StatTile label="Total Indent Qty" value={qty(totals.totalIndentQty)} uomRows={totals.byUom} uomMeasure="indentQty" />
+          <StatTile label="Ordered Qty" value={qty(totals.totalOrderedQty)} uomRows={totals.byUom} uomMeasure="orderedQty" tone="success" />
+          <StatTile label="Pending Qty" value={qty(totals.totalPendingQty)} uomRows={totals.totalPendingQty > 0 ? totals.byUom : undefined} uomMeasure="pendingQty" tone={totals.totalPendingQty > 0 ? 'warning' : 'default'} />
           <StatTile label="Estimated Value" value={money(totals.totalEstimatedValue)} />
-        </div>
+        </StatGrid>
       )}
       {totals?.lineScoped && <LineScopeNote document="indent" />}
 

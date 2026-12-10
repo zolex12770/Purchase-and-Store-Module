@@ -221,7 +221,7 @@ const SECONDARY: PrefetchEntry[] = [
     id: 'po-pending-evidence', label: 'Open POs: receipt evidence', allowed: anyOf('po.view'),
     queryKey: ['purchase-orders', 'receipt-evidence', 'summary', qs({ view: 'pending' })],
     queryFn: get(`/purchase-orders/receipt-evidence/summary${qs({ view: 'pending' })}`),
-    mirrors: { file: 'pages/po/PoList.tsx', contains: ["queryKey: ['purchase-orders', 'receipt-evidence', 'summary', summaryQuery],", 'const summaryQuery = qs(listFilters);', "enabled: view === 'pending',"] },
+    mirrors: { file: 'pages/po/PoList.tsx', contains: ["queryKey: ['purchase-orders', 'receipt-evidence', 'summary', summaryQuery],", 'const summaryQuery = qs(listFilters);', "enabled: view === 'pending' || view === 'unreceived',"] },
   }),
   list({
     id: 'po-complete', label: 'Completed POs', allowed: anyOf('po.view'),

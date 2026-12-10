@@ -121,8 +121,8 @@ export const listSchema = listQuerySchema.extend({
   sourceMode: z.enum(['DIRECT', 'INDENT']).optional(),
   dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  /** `pending` and `complete` back the dedicated SRS §11.4 sub-tabs. */
-  view: z.enum(['all', 'pending', 'complete']).default('all'),
+  /** `unreceived` (0 GRN received), `partial` (partial GRN), `complete` (fully received), `pending` (any open pending balance). */
+  view: z.enum(['all', 'unreceived', 'partial', 'pending', 'complete']).default('all'),
   overdue: z.enum(['true', 'false']).optional(),
   /** The orders the PO KPIs count (Total PO Value, Purchase Orders, …): every one but cancelled. */
   excludeCancelled: z.enum(['true', 'false']).optional(),
@@ -203,13 +203,23 @@ export function buildPoFilter(q: PoListFilter): SqlBuilder {
   const inScope = scope ? ` AND ${scope}` : '';
   if (scope) b.addRaw(`EXISTS (SELECT 1 FROM purchase_order_lines pl WHERE pl.po_id = h.id${inScope})`);
 
-  // "Pending" and "Complete" are defined by the authoritative balance, not by a
-  // status string a user could have set by hand (ADR-003). Pending is a line still to
-  // be received (pendingLineSql), the rule the pending KPIs count by.
+  // Category views derived from actual valid GRN receipts & balance (Cancelled POs never appear as pending/partial/complete):
+  // - pending: any open PO with line still to be received (KPI drilldown & receipt evidence).
+  // - unreceived ("Pending to be Received"): open PO with NO GRN received yet.
+  // - partial ("Partially Received"): open PO with partial GRN receipt and balance remaining.
+  // - complete ("Fully Received"): full required qty received (or Completed / Short Closed).
   if (q.view === 'pending') {
     b.addRaw(`EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${inScope})`);
   }
-  if (q.view === 'complete') b.addRaw("h.status IN ('COMPLETED','SHORT_CLOSED')");
+  if (q.view === 'unreceived') {
+    b.addRaw(`COALESCE(b.total_received_qty, 0) <= 0 AND EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${inScope})`);
+  }
+  if (q.view === 'partial') {
+    b.addRaw(`h.status <> 'CANCELLED' AND COALESCE(b.total_received_qty, 0) > 0 AND EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${inScope})`);
+  }
+  if (q.view === 'complete') {
+    b.addRaw(`h.status NOT IN ('CANCELLED', 'DRAFT') AND (h.status IN ('COMPLETED','SHORT_CLOSED') OR (COALESCE(b.total_received_qty, 0) > 0 AND NOT EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${inScope})))`);
+  }
   if (q.grnPending === 'true' && q.view !== 'pending') {
     b.addRaw(`EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${inScope})`);
   }
@@ -431,10 +441,40 @@ router.get(
       `SELECT h.status, COUNT(*) AS n ${PO_FROM} ${cb.where()} GROUP BY h.status`,
       cb.params,
     );
+    const catBuilder = buildPoFilter({ ...q, status: undefined, view: 'all' });
+    const catScope = poLineScope(q, catBuilder, 'pl');
+    const catInScope = catScope ? ` AND ${catScope}` : '';
+    const catRow = await queryOne<{ all_n: string; unreceived_n: string; partial_n: string; complete_n: string }>(
+      `SELECT COUNT(*)::int AS all_n,
+              COUNT(*) FILTER (
+                WHERE COALESCE(b.total_received_qty, 0) <= 0
+                  AND EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${catInScope})
+              )::int AS unreceived_n,
+              COUNT(*) FILTER (
+                WHERE h.status <> 'CANCELLED'
+                  AND COALESCE(b.total_received_qty, 0) > 0
+                  AND EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${catInScope})
+              )::int AS partial_n,
+              COUNT(*) FILTER (
+                WHERE h.status NOT IN ('CANCELLED', 'DRAFT')
+                  AND (h.status IN ('COMPLETED','SHORT_CLOSED')
+                       OR (COALESCE(b.total_received_qty, 0) > 0
+                           AND NOT EXISTS (SELECT 1 FROM v_po_line_balance pl WHERE pl.po_id = h.id AND ${pendingLineSql('pl')}${catInScope})))
+              )::int AS complete_n
+         ${PO_FROM}
+         ${catBuilder.where()}`,
+      catBuilder.params,
+    );
     const totals = await poListTotals(q);
 
     sendPage(res, rows, total, q.page, q.pageSize, {
       statusCounts: Object.fromEntries(counts.map((c) => [c.status, Number(c.n)])),
+      categoryCounts: {
+        all: Number(catRow?.all_n ?? 0),
+        unreceived: Number(catRow?.unreceived_n ?? 0),
+        partial: Number(catRow?.partial_n ?? 0),
+        complete: Number(catRow?.complete_n ?? 0),
+      },
       totals,
     });
   }),
