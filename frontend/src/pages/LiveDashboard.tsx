@@ -41,8 +41,8 @@ import {
 import { LIVE_REFRESH_MS, countText, useListMeta, useSourceCount, type SourceCount } from '../lib/liveCounts';
 import { customRangeError, dashboardDepartmentLock, financialYearStart } from '../lib/workScope';
 import { periodRange } from '../lib/analysis';
-import { daysAgo, formatDateTime, money, moneyCompact, qty, startOfMonth, today } from '../lib/format';
-import { formatUomTotals, isUsableUom, type UomTotalRow } from '../lib/uomFormat';
+import { daysAgo, formatDateTime, money, moneyCompact, startOfMonth, today } from '../lib/format';
+import { formatSingleOrCompactTotal, isUsableUom, type UomTotalRow } from '../lib/uomFormat';
 
 /* ── Period ───────────────────────────────────────────────────────────────── */
 
@@ -366,12 +366,12 @@ export default function LiveDashboard() {
       tiles: [
         {
           key: 'in', label: "Today's inward", fig: invFig('todayInwardQty'),
-          text: inv ? (inv.todayInwardByUom?.length ? formatUomTotals(inv.todayInwardByUom, 'qty') : qty(inv.todayInwardQty ?? 0)) : null,
+          text: inv ? formatSingleOrCompactTotal(inv.todayInwardQty ?? 0, inv.todayInwardByUom, 'qty') : null,
           source: src.inwardToday, icon: <ArrowDownToLine size={16} />, tone: 'ok', sub: 'Quantity received today · press for the movements', show: canInv,
         },
         {
           key: 'out', label: "Today's outward", fig: invFig('todayOutwardQty'),
-          text: inv ? (inv.todayOutwardByUom?.length ? formatUomTotals(inv.todayOutwardByUom, 'qty') : qty(inv.todayOutwardQty ?? 0)) : null,
+          text: inv ? formatSingleOrCompactTotal(inv.todayOutwardQty ?? 0, inv.todayOutwardByUom, 'qty') : null,
           source: src.outwardToday, icon: <ArrowUpFromLine size={16} />, tone: 'rose', sub: 'Quantity issued today · press for the movements', show: canInv,
         },
         { key: 'value', label: 'Current inventory value', fig: invFig('totalValuation'), text: inv ? moneyCompact(inv.totalValuation ?? 0) : null, source: src.inStock, icon: <IndianRupee size={16} />, tone: 'gold', sub: inv ? `${Number(inv.positiveStockCount ?? 0).toLocaleString('en-IN')} items in stock` : undefined, show: canInv },
@@ -412,11 +412,11 @@ export default function LiveDashboard() {
     f.reqToIssue.value != null && { key: 'ri', icon: <ArrowUpFromLine size={13} />, label: 'Material to issue', value: figText(f.reqToIssue)! },
     inv && {
       key: 'in', icon: <ArrowDownToLine size={13} />, label: "Today's inward",
-      value: inv.todayInwardByUom?.length ? formatUomTotals(inv.todayInwardByUom, 'qty') : qty(inv.todayInwardQty ?? 0),
+      value: formatSingleOrCompactTotal(inv.todayInwardQty ?? 0, inv.todayInwardByUom, 'qty'),
     },
     inv && {
       key: 'out', icon: <ArrowUpFromLine size={13} />, label: "Today's outward",
-      value: inv.todayOutwardByUom?.length ? formatUomTotals(inv.todayOutwardByUom, 'qty') : qty(inv.todayOutwardQty ?? 0),
+      value: formatSingleOrCompactTotal(inv.todayOutwardQty ?? 0, inv.todayOutwardByUom, 'qty'),
     },
     inv && { key: 'val', icon: <Warehouse size={13} />, label: 'Inventory value', value: moneyCompact(inv.totalValuation ?? 0) },
     f.lowStock.value != null && { key: 'low', icon: <TriangleAlert size={13} />, label: 'Low stock items', value: figText(f.lowStock)! },
@@ -459,7 +459,7 @@ export default function LiveDashboard() {
       case 'currency': return moneyCompact(m.value);
       case 'percent': return `${Number(m.value).toFixed(1)}%`;
       case 'days': return `${Number(m.value).toFixed(1)} days`;
-      case 'quantity': return m.byUom?.length ? formatUomTotals(m.byUom, 'qty') : qty(m.value);
+      case 'quantity': return formatSingleOrCompactTotal(m.value, m.byUom, 'qty');
       default: return Number(m.value).toLocaleString('en-IN');
     }
   };

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { api, qs } from '../lib/api';
 import { useAuth } from '../lib/auth';
+import { useLookups } from '../lib/masters';
 import { useFilters, drilldownLink } from '../lib/useFilters';
 import { periodRange, isDrillable, kpiPanelState } from '../lib/analysis';
 import { PageHeader, PrintHeader } from '../layout/AppShell';
@@ -72,6 +73,8 @@ export default function Dashboard() {
   const canTrends = canAny('dashboard.analyze', 'po.analyze', 'indent.analyze', 'grn.analyze', 'requisition.analyze');
   const canBreakdown = canAny('dashboard.analyze', 'po.analyze', 'indent.analyze', 'grn.analyze');
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
+  const { data: lookups } = useLookups();
+  const uomScope = { filters, lookups };
   const [dimension, setDimension] = useState<Dimension>('supplier');
   const [ageBasis, setAgeBasis] = useState<'po' | 'indent'>('po');
   const [granularity, setGranularity] = useState<'day' | 'week' | 'month'>('month');
@@ -203,7 +206,7 @@ export default function Dashboard() {
       ) : (
         <KpiGrid min={198}>
           {headline.map((m) => (
-            <KpiCard key={m.key} metric={m} onClick={m.drilldown ? () => navigate(drilldownLink(m.drilldown, {}, filters)) : undefined} />
+            <KpiCard key={m.key} metric={m} uomScope={uomScope} onClick={m.drilldown ? () => navigate(drilldownLink(m.drilldown, {}, filters)) : undefined} />
           ))}
         </KpiGrid>
       )}
@@ -496,7 +499,7 @@ export default function Dashboard() {
           </div>
           <KpiGrid min={200}>
             {secondary.map((m) => (
-              <KpiCard key={m.key} metric={m} compact onClick={m.drilldown ? () => navigate(drilldownLink(m.drilldown, {}, filters)) : undefined} />
+              <KpiCard key={m.key} metric={m} compact uomScope={uomScope} onClick={m.drilldown ? () => navigate(drilldownLink(m.drilldown, {}, filters)) : undefined} />
             ))}
           </KpiGrid>
         </div>

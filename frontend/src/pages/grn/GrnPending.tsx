@@ -26,6 +26,7 @@ import { HelpStrip, ReceiptBadge } from '../../components/simple';
 import { groupRows } from '../../lib/pickSelection';
 import { qty, money, formatDate, text, count } from '../../lib/format';
 import { type UomTotalRow } from '../../lib/uomFormat';
+import { useLookups } from '../../lib/masters';
 
 /** GET /grn/po-items/totals: the list's figures over every matching line. */
 interface PendingTotals {
@@ -71,6 +72,8 @@ export default function GrnPending() {
   const navigate = useNavigate();
   const { can } = useAuth();
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
+  const { data: lookups } = useLookups();
+  const uomScope = { filters, lookups };
 
   const query = qs({
     search: filters.search,
@@ -153,8 +156,9 @@ export default function GrnPending() {
         <StatTile
           label="Pending quantity"
           value={t ? qty(Number(t.pending_qty)) : tile(undefined)}
-          uomRows={t && Number(t.pending_qty) > 0 ? t.by_uom : undefined}
+          uomRows={t?.by_uom}
           uomMeasure="pendingQty"
+          uomScope={uomScope}
           tone={t && Number(t.pending_qty) > 0 ? 'warning' : 'default'}
           loading={!t}
         />

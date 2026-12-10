@@ -18,6 +18,7 @@ import { Modal, Input, ErrorState, LoadingBlock } from '../../components/ui';
 import { ChartFrame, TrendChart, DonutChart, RankBarChart, type BreakdownRow } from '../../components/charts';
 import { useDebounced } from '../../components/simple';
 import { qty, count, formatDate } from '../../lib/format';
+import { formatSingleOrCompactTotal } from '../../lib/uomFormat';
 import { JwStatusBadge, SourceBadge } from './jobWorkShared';
 
 type JwModule = 'conversion' | 'fms' | 'rgp' | 'annexure';
@@ -177,7 +178,9 @@ export function KpiDrillModal({ card, overdueDays, onClose }: { card: KpiCardDat
 
 function uomLine(card: KpiCardData): string | undefined {
   if (!card.measureLabel || card.byUom.length === 0) return undefined;
-  return `${card.measureLabel}: ${card.byUom.map((u) => `${qty(u.value)} ${u.uom}`).join(' · ')}`;
+  const total = card.byUom.reduce((s, u) => s + Number(u.value || 0), 0);
+  const summary = formatSingleOrCompactTotal(total, card.byUom.map((u) => ({ uom: u.uom, qty: u.value })), 'qty');
+  return `${card.measureLabel}: ${summary}`;
 }
 
 export function JobWorkDashboard() {

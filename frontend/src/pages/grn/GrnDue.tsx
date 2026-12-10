@@ -16,7 +16,7 @@ import { api, qs, type PageMeta } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
 import { useFilters } from '../../lib/useFilters';
 import { useDownload } from '../../lib/useDownload';
-import { useLookupOptions } from '../../lib/masters';
+import { useLookupOptions, useLookups } from '../../lib/masters';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
@@ -92,6 +92,8 @@ export default function GrnDue() {
   const toast = useToast();
   const queryClient = useQueryClient();
   const { filters, setFilters, clearFilters, activeCount } = useFilters({ pageSize: 50 });
+  const { data: lookups } = useLookups();
+  const uomScope = { filters, lookups };
   // Close the rest of a PO line for receipt / reopen it (po.approve + reason, audited on the
   // server; docs/CLOSE_LOGIC_GRN.md). Here too, so a line with no GRN yet can be closed.
   const [receiptAction, setReceiptAction] = useState<{ kind: 'close' | 'reopen'; line: DueLine } | null>(null);
@@ -300,8 +302,9 @@ export default function GrnDue() {
         <StatTile
           label="Pending quantity"
           value={meta ? qty(meta.totals.pendingQty) : null}
-          uomRows={meta && Number(meta.totals.pendingQty) > 0 ? meta.totals.byUom : undefined}
+          uomRows={meta?.totals.byUom}
           uomMeasure="pendingQty"
+          uomScope={uomScope}
           loading={list.isLoading}
         />
         <StatTile label="Pending value" value={meta ? money(meta.totals.pendingAmount) : null} loading={list.isLoading} />

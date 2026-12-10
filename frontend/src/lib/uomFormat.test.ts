@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { formatUomTotals, formatUomTooltip, isUsableUom, resolvePoCardQtyDisplay, resolvePoCardQtyFromFilters, uomBreakdown } from './uomFormat';
+import {
+  formatSingleOrCompactTotal, formatUomTotals, formatUomTooltip, isUsableUom,
+  resolveCardQtyMetric, resolvePoCardQtyDisplay, resolvePoCardQtyFromFilters, uomBreakdown,
+} from './uomFormat';
 
 describe('uomFormat', () => {
   it('formats single and multiple UOM buckets without blending them', () => {
@@ -111,5 +114,44 @@ describe('uomFormat', () => {
     expect(res.ordered.exact).toBe('500 Ltr');
     expect(res.received.exact).toBe('500 Ltr');
     expect(res.pending.exact).toBe('0 Ltr');
+  });
+
+  it('applies consistent category UOM and compact default totals across Indents, GRN and Requisitions', () => {
+    const indentRows = [
+      { uomId: 4, uom: 'Kilogram', indentQty: '8000', orderedQty: '5000', pendingQty: '3000' },
+      { uomId: 1, uom: 'Numbers', indentQty: '2000', orderedQty: '2000', pendingQty: '0' },
+      { uomId: 9, uom: 'Litre', indentQty: '1200', orderedQty: '400', pendingQty: '800' },
+    ];
+    const lookups = {
+      ITEM_TYPE: [
+        { id: 10, name: 'Raw Material' },
+        { id: 11, name: 'Chemical Material' },
+        { id: 12, name: 'Electrical Material' },
+      ],
+    };
+
+    // Default (no filter): clean single compact figure without UOM chip list
+    const defIndent = resolveCardQtyMetric('11,200', indentRows, 'indentQty');
+    expect(defIndent).toMatchObject({ unit: null, text: '11.2 K' });
+
+    // Raw Material filter -> Kg across Indent, Ordered, Pending
+    const rmScope = { filters: { itemTypeId: ['10'] }, lookups };
+    expect(resolveCardQtyMetric('11,200', indentRows, 'indentQty', rmScope)).toMatchObject({ unit: 'Kg', text: '8,000' });
+    expect(resolveCardQtyMetric('7,400', indentRows, 'orderedQty', rmScope)).toMatchObject({ unit: 'Kg', text: '5,000' });
+    expect(resolveCardQtyMetric('3,800', indentRows, 'pendingQty', rmScope)).toMatchObject({ unit: 'Kg', text: '3,000' });
+
+    // Chemical filter -> Ltr across Indent, Ordered, Pending
+    const chemScope = { filters: { itemTypeId: ['11'] }, lookups };
+    expect(resolveCardQtyMetric('11,200', indentRows, 'indentQty', chemScope)).toMatchObject({ unit: 'Ltr', text: '1,200' });
+    expect(resolveCardQtyMetric('3,800', indentRows, 'pendingQty', chemScope)).toMatchObject({ unit: 'Ltr', text: '800' });
+
+    // Other category with 0 Pending retains exact selected UOM (Nos) instead of switching UOM
+    const otherScope = { filters: { itemTypeId: ['12'] }, lookups };
+    expect(resolveCardQtyMetric('11,200', indentRows, 'indentQty', otherScope)).toMatchObject({ unit: 'Nos', text: '2,000' });
+    expect(resolveCardQtyMetric('3,800', indentRows, 'pendingQty', otherScope)).toMatchObject({ unit: 'Nos', text: '0' });
+
+    // Inline summary: compact total for multi-UOM, single unit when only 1 UOM
+    expect(formatSingleOrCompactTotal('11200', indentRows, 'indentQty')).toBe('11.2 K');
+    expect(formatSingleOrCompactTotal('500', [{ uomId: 9, uom: 'LTR', qty: '500' }], 'qty')).toBe('500 Ltr');
   });
 });

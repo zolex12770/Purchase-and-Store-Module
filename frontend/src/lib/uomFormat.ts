@@ -161,60 +161,203 @@ function preferredUnitsForCategories(labels: ReadonlyArray<string>): string[] {
   return [];
 }
 
-interface NormalizedUomBucket {
+export interface LookupLabelOption {
+  id: number | string;
+  name?: string | null;
+  code?: string | null;
+}
+
+export type CategoryLookupCatalogue = Partial<
+  Record<'ITEM_TYPE' | 'MAIN_GROUP' | 'SUB_MAIN_GROUP' | 'INDENT_TYPE', ReadonlyArray<LookupLabelOption>>
+>;
+
+export interface CardUomScope {
+  filters?: Record<string, unknown>;
+  lookups?: CategoryLookupCatalogue;
+}
+
+interface NormalizedGenericBucket {
   uomIds: number[];
   unit: string;
   unitKey: string;
-  poQty: number;
-  receivedQty: number;
-  pendingQty: number;
-  hasExplicitPending: boolean;
+  measures: Record<string, number>;
+  rawKeysPresent: Set<string>;
 }
 
-function normalizePoUomBuckets(rows: ReadonlyArray<UomTotalRow> | null | undefined): NormalizedUomBucket[] {
+const DEFAULT_MEASURE_PRIORITY = [
+  'poQty', 'indentQty', 'orderedQty', 'requestedQty', 'approvedQty',
+  'receivedQty', 'issuedQty', 'pendingQty', 'pendingPoQty', 'awaitingApprovalQty',
+  'excessQty', 'qty', 'value',
+];
+
+function normalizeGenericUomBuckets(rows: ReadonlyArray<UomTotalRow> | null | undefined): NormalizedGenericBucket[] {
   if (!rows || rows.length === 0) return [];
-  const byKey = new Map<string, NormalizedUomBucket>();
+  const byKey = new Map<string, NormalizedGenericBucket>();
   for (const r of rows) {
     const rawName = r.uom?.trim();
     const short = toShortUom(rawName);
     if (!isUsableUom(rawName) || short === '—' || !isUsableUom(short)) continue;
-    const poQty = Number(r.poQty ?? 0);
-    const receivedQty = Number(r.receivedQty ?? 0);
-    const hasPending = r.pendingQty !== undefined && r.pendingQty !== null && r.pendingQty !== '';
-    const pendingQty = hasPending ? Number(r.pendingQty) : Math.max(0, poQty - receivedQty);
-    if (!Number.isFinite(poQty) || !Number.isFinite(receivedQty) || !Number.isFinite(pendingQty)) continue;
-    if (Math.abs(poQty) < 1e-9 && Math.abs(receivedQty) < 1e-9 && Math.abs(pendingQty) < 1e-9) continue;
+
+    let hasNonZero = false;
+    const rowMeasures: Record<string, number> = {};
+    for (const [k, val] of Object.entries(r)) {
+      if (k === 'uomId' || k === 'uom' || val === null || val === undefined || val === '') continue;
+      const num = Number(val);
+      if (!Number.isFinite(num)) continue;
+      rowMeasures[k] = num;
+      if (Math.abs(num) >= 1e-9) hasNonZero = true;
+    }
+    if (!hasNonZero) continue;
 
     const unitKey = short.toUpperCase();
-    const cur = byKey.get(unitKey);
-    if (cur) {
-      if (r.uomId != null) cur.uomIds.push(Number(r.uomId));
-      cur.poQty += poQty;
-      cur.receivedQty += receivedQty;
-      cur.pendingQty += pendingQty;
-      cur.hasExplicitPending = cur.hasExplicitPending && hasPending;
-    } else {
-      byKey.set(unitKey, {
-        uomIds: r.uomId != null ? [Number(r.uomId)] : [],
-        unit: short,
-        unitKey,
-        poQty,
-        receivedQty,
-        pendingQty,
-        hasExplicitPending: hasPending,
-      });
+    let bucket = byKey.get(unitKey);
+    if (!bucket) {
+      bucket = { uomIds: [], unit: short, unitKey, measures: {}, rawKeysPresent: new Set() };
+      byKey.set(unitKey, bucket);
+    }
+    if (r.uomId != null) bucket.uomIds.push(Number(r.uomId));
+    for (const [k, num] of Object.entries(rowMeasures)) {
+      bucket.measures[k] = (bucket.measures[k] ?? 0) + num;
+      bucket.rawKeysPresent.add(k);
     }
   }
   return Array.from(byKey.values());
 }
 
+function toIdArray(v: unknown): string[] {
+  if (Array.isArray(v)) return v.map(String).filter(Boolean);
+  if (typeof v === 'string') return v.split(',').map((s) => s.trim()).filter(Boolean);
+  if (typeof v === 'number') return [String(v)];
+  return [];
+}
+
+function extractCategoryContext(
+  filters: Record<string, unknown>,
+  lookups?: CategoryLookupCatalogue,
+): PoCardQtyContext {
+  const uomIds = toIdArray(filters.uomId);
+  const itemIds = toIdArray(filters.itemId);
+  const pairs: Array<['ITEM_TYPE' | 'MAIN_GROUP' | 'SUB_MAIN_GROUP' | 'INDENT_TYPE', string[]]> = [
+    ['ITEM_TYPE', toIdArray(filters.itemTypeId)],
+    ['MAIN_GROUP', toIdArray(filters.mainGroupId)],
+    ['SUB_MAIN_GROUP', toIdArray(filters.subMainGroupId)],
+    ['INDENT_TYPE', [...toIdArray(filters.poTypeId), ...toIdArray(filters.indentTypeId)]],
+  ];
+  const categoryLabels: string[] = [];
+  let hasCategory = false;
+  for (const [cat, ids] of pairs) {
+    if (ids.length === 0) continue;
+    hasCategory = true;
+    const opts = lookups?.[cat] ?? [];
+    const byId = new Map(opts.map((o) => [String(o.id), o]));
+    for (const id of ids) {
+      const hit = byId.get(id);
+      if (hit?.name) categoryLabels.push(hit.name);
+      if (hit?.code) categoryLabels.push(hit.code);
+    }
+  }
+  const hasItemText = typeof filters.itemText === 'string' && filters.itemText.trim().length > 0;
+  return {
+    uomIds,
+    categoryLabels,
+    hasCategoryOrItemFilter: hasCategory || itemIds.length > 0 || hasItemText,
+  };
+}
+
+function bucketWeight(b: NormalizedGenericBucket, measurePriority: ReadonlyArray<string>): number {
+  for (const m of measurePriority) {
+    const v = b.measures[m];
+    if (v !== undefined && Math.abs(v) >= 1e-9) return v;
+  }
+  return Object.values(b.measures).reduce((max, v) => Math.max(max, Math.abs(v)), 0);
+}
+
+function selectSingleUomBucket(
+  buckets: NormalizedGenericBucket[],
+  ctx: PoCardQtyContext,
+  measurePriority: ReadonlyArray<string> = DEFAULT_MEASURE_PRIORITY,
+): NormalizedGenericBucket | null {
+  const uomIds = (ctx.uomIds ?? []).map(String).filter(Boolean);
+  const categoryLabels = (ctx.categoryLabels ?? []).filter(Boolean);
+  const categoryFiltered = Boolean(ctx.hasCategoryOrItemFilter || categoryLabels.length > 0);
+
+  if (uomIds.length === 1) {
+    const targetId = Number(uomIds[0]);
+    return buckets.find((b) => b.uomIds.includes(targetId)) ?? null;
+  }
+  if (categoryFiltered) {
+    const preferred = preferredUnitsForCategories(categoryLabels);
+    for (const unitKey of preferred) {
+      const match = buckets.find((b) => b.unitKey === unitKey);
+      if (match) return match;
+    }
+    if (buckets.length > 0) {
+      return [...buckets].sort((a, b) => bucketWeight(b, measurePriority) - bucketWeight(a, measurePriority))[0]!;
+    }
+    return null;
+  }
+  if (buckets.length === 1) return buckets[0]!;
+  return null;
+}
+
+/**
+ * Resolves ONE card quantity metric using the category/UOM context:
+ *   - Default (unfiltered multi-UOM): returns a compact total with `unit: null` (no chip cloud).
+ *   - Single UOM or Category/Item Type/Material Group filter: returns the selected UOM's exact
+ *     measure value and unit (`Kg`, `Ltr`, `Nos`, etc.), even when that value is `0`.
+ */
+export function resolveCardQtyMetric(
+  fallbackTotal: string | number | null | undefined,
+  uomRows: ReadonlyArray<UomTotalRow> | null | undefined,
+  measure = 'qty',
+  scope?: CardUomScope,
+): PoCardQtyMetric {
+  const buckets = normalizeGenericUomBuckets(uomRows);
+  const ctx = scope?.filters ? extractCategoryContext(scope.filters, scope.lookups) : {};
+  const chosen = selectSingleUomBucket(buckets, ctx, [...DEFAULT_MEASURE_PRIORITY, measure]);
+
+  if (chosen) {
+    const rawVal = chosen.rawKeysPresent.has(measure)
+      ? (chosen.measures[measure] ?? 0)
+      : measure === 'pendingQty' && chosen.rawKeysPresent.has('poQty')
+        ? Math.max(0, (chosen.measures.poQty ?? 0) - (chosen.measures.receivedQty ?? 0))
+        : 0;
+    const cleanVal = measure.toLowerCase().includes('pending') ? Math.max(0, rawVal) : rawVal;
+    return {
+      raw: cleanVal,
+      text: formatCardNumber(cleanVal, 100_000),
+      exact: `${qty(cleanVal)} ${chosen.unit}`,
+      unit: chosen.unit,
+    };
+  }
+
+  const rawNum =
+    typeof fallbackTotal === 'string'
+      ? Number(fallbackTotal.replace(/,/g, '').trim() || 0)
+      : Number(fallbackTotal ?? 0);
+  const clean = Number.isFinite(rawNum) ? rawNum : 0;
+  const breakdownTip = formatUomTooltip(uomRows, measure);
+  return {
+    raw: clean,
+    text: formatCardNumber(clean, 1_000),
+    exact: breakdownTip ? `${qty(clean)} (${breakdownTip})` : qty(clean),
+    unit: null,
+  };
+}
+
+/** Compact single-figure string for ribbon/inline summaries: single unit if 1 UOM, else compact total. */
+export function formatSingleOrCompactTotal(
+  totalValue: string | number | null | undefined,
+  rows: ReadonlyArray<UomTotalRow> | null | undefined,
+  measure = 'qty',
+): string {
+  const m = resolveCardQtyMetric(totalValue, rows, measure);
+  return m.unit ? `${m.text} ${m.unit}` : m.text;
+}
+
 /**
  * Resolves the display figures for the three PO dashboard quantity cards
- * (Ordered Qty, Received Qty, Pending Qty):
- *   - Default (unfiltered / multi-UOM): returns a single compact total without a multi-UOM list.
- *   - Single UOM or Category/Item Type/Material Group filter: selects ONE relevant UOM
- *     (Raw Material -> Kg, Chemical -> Ltr, others -> applicable UOM) and uses that exact
- *     same UOM across all three cards without combining different units.
+ * (Ordered Qty, Received Qty, Pending Qty) consistently using the same selected UOM.
  */
 export function resolvePoCardQtyDisplay(
   totals: PoCardQtyTotals | null | undefined,
@@ -227,38 +370,15 @@ export function resolvePoCardQtyDisplay(
       ? Number(totals.totalPendingQty)
       : Math.max(0, rawTotalPo - rawTotalRecv);
 
-  const buckets = normalizePoUomBuckets(totals?.byUom);
-  const uomIds = (ctx.uomIds ?? []).map(String).filter(Boolean);
-  const categoryLabels = (ctx.categoryLabels ?? []).filter(Boolean);
-  const categoryFiltered = Boolean(ctx.hasCategoryOrItemFilter || categoryLabels.length > 0);
-
-  let chosen: NormalizedUomBucket | null = null;
-
-  if (uomIds.length === 1) {
-    const targetId = Number(uomIds[0]);
-    chosen = buckets.find((b) => b.uomIds.includes(targetId)) ?? null;
-  } else if (categoryFiltered) {
-    const preferred = preferredUnitsForCategories(categoryLabels);
-    for (const unitKey of preferred) {
-      const match = buckets.find((b) => b.unitKey === unitKey);
-      if (match) {
-        chosen = match;
-        break;
-      }
-    }
-    if (!chosen && buckets.length > 0) {
-      chosen = [...buckets].sort(
-        (a, b) => b.poQty - a.poQty || b.receivedQty - a.receivedQty || b.pendingQty - a.pendingQty,
-      )[0]!;
-    }
-  } else if (buckets.length === 1) {
-    chosen = buckets[0]!;
-  }
+  const buckets = normalizeGenericUomBuckets(totals?.byUom);
+  const chosen = selectSingleUomBucket(buckets, ctx, ['poQty', 'receivedQty', 'pendingQty']);
 
   if (chosen) {
-    const poVal = chosen.poQty;
-    const recvVal = chosen.receivedQty;
-    const pendVal = chosen.hasExplicitPending ? Math.max(0, chosen.pendingQty) : Math.max(0, poVal - recvVal);
+    const poVal = chosen.measures.poQty ?? 0;
+    const recvVal = chosen.measures.receivedQty ?? 0;
+    const pendVal = chosen.rawKeysPresent.has('pendingQty')
+      ? Math.max(0, chosen.measures.pendingQty ?? 0)
+      : Math.max(0, poVal - recvVal);
     const unit = chosen.unit;
     return {
       selectedUnit: unit,
@@ -280,50 +400,11 @@ export function resolvePoCardQtyDisplay(
   };
 }
 
-export interface LookupLabelOption {
-  id: number | string;
-  name?: string | null;
-  code?: string | null;
-}
-
-function toIdArray(v: unknown): string[] {
-  if (Array.isArray(v)) return v.map(String).filter(Boolean);
-  if (typeof v === 'string') return v.split(',').map((s) => s.trim()).filter(Boolean);
-  if (typeof v === 'number') return [String(v)];
-  return [];
-}
-
 /** Convenience wrapper used by PO List to resolve card totals directly from URL filters & cached lookups. */
 export function resolvePoCardQtyFromFilters(
   totals: PoCardQtyTotals | null | undefined,
   filters: Record<string, unknown>,
-  lookups?: Partial<Record<'ITEM_TYPE' | 'MAIN_GROUP' | 'SUB_MAIN_GROUP' | 'INDENT_TYPE', ReadonlyArray<LookupLabelOption>>>,
+  lookups?: CategoryLookupCatalogue,
 ): PoCardQtyDisplay {
-  const uomIds = toIdArray(filters.uomId);
-  const itemIds = toIdArray(filters.itemId);
-  const pairs: Array<['ITEM_TYPE' | 'MAIN_GROUP' | 'SUB_MAIN_GROUP' | 'INDENT_TYPE', string[]]> = [
-    ['ITEM_TYPE', toIdArray(filters.itemTypeId)],
-    ['MAIN_GROUP', toIdArray(filters.mainGroupId)],
-    ['SUB_MAIN_GROUP', toIdArray(filters.subMainGroupId)],
-    ['INDENT_TYPE', toIdArray(filters.poTypeId)],
-  ];
-  const categoryLabels: string[] = [];
-  let hasCategory = false;
-  for (const [cat, ids] of pairs) {
-    if (ids.length === 0) continue;
-    hasCategory = true;
-    const opts = lookups?.[cat] ?? [];
-    const byId = new Map(opts.map((o) => [String(o.id), o]));
-    for (const id of ids) {
-      const hit = byId.get(id);
-      if (hit?.name) categoryLabels.push(hit.name);
-      if (hit?.code) categoryLabels.push(hit.code);
-    }
-  }
-  const hasItemText = typeof filters.itemText === 'string' && filters.itemText.trim().length > 0;
-  return resolvePoCardQtyDisplay(totals, {
-    uomIds,
-    categoryLabels,
-    hasCategoryOrItemFilter: hasCategory || itemIds.length > 0 || hasItemText,
-  });
+  return resolvePoCardQtyDisplay(totals, extractCategoryContext(filters, lookups));
 }

@@ -32,6 +32,7 @@ import {
   Card, CardBody, Banner, Badge, ErrorState, EmptyState, Skeleton,
 } from '../../components/ui';
 import { RequesterSelect } from '../../components/MasterSelect';
+import { useLookups } from '../../lib/masters';
 import { StatTile, StatGrid } from '../../components/KpiCard';
 import { SelectionBar, TriCheck, useDebounced } from '../../components/simple';
 import { groupRows, groupState, countWords } from '../../lib/pickSelection';
@@ -79,6 +80,8 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
   const download = useDownload();
   const qc = useQueryClient();
   const { filters, setFilters, clearFilters, activeCount } = useFilters({ pageSize: 50 });
+  const { data: lookups } = useLookups();
+  const uomScope = { filters, lookups };
   const financialYears = useFinancialYears('indent');
 
   // p7-del: which controls this screen offers, by where it is shown and the viewer's rights. The PO
@@ -492,11 +495,11 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
       {totals && (
         <StatGrid min={180} style={{ marginBottom: 'var(--sp-4)' }}>
           <StatTile label="Lines" value={count(totals.lineCount)} sub={`${count(totals.indentCount)} indent(s)`} />
-          <StatTile label="Indent Qty" value={qty(totals.totalIndentQty)} uomRows={totals.byUom} uomMeasure="indentQty" />
-          <StatTile label="Approved Qty" value={qty(totals.totalApprovedQty)} uomRows={totals.byUom} uomMeasure="approvedQty" tone="success" />
-          <StatTile label="Ordered Qty" value={qty(totals.totalOrderedQty)} uomRows={totals.byUom} uomMeasure="orderedQty" tone="info" />
-          <StatTile label="Pending PO Qty" value={qty(totals.totalPendingPoQty)} uomRows={Number(totals.totalPendingPoQty) > 0 ? totals.byUom : undefined} uomMeasure="pendingPoQty" tone={Number(totals.totalPendingPoQty) > 0 ? 'warning' : 'default'} />
-          <StatTile label="Awaiting HOD Approval" value={qty(totals.totalAwaitingApprovalQty)} uomRows={Number(totals.totalAwaitingApprovalQty) > 0 ? totals.byUom : undefined} uomMeasure="awaitingApprovalQty" tone={Number(totals.totalAwaitingApprovalQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Indent Qty" value={qty(totals.totalIndentQty)} uomRows={totals.byUom} uomMeasure="indentQty" uomScope={uomScope} />
+          <StatTile label="Approved Qty" value={qty(totals.totalApprovedQty)} uomRows={totals.byUom} uomMeasure="approvedQty" uomScope={uomScope} tone="success" />
+          <StatTile label="Ordered Qty" value={qty(totals.totalOrderedQty)} uomRows={totals.byUom} uomMeasure="orderedQty" uomScope={uomScope} tone="info" />
+          <StatTile label="Pending PO Qty" value={qty(totals.totalPendingPoQty)} uomRows={totals.byUom} uomMeasure="pendingPoQty" uomScope={uomScope} tone={Number(totals.totalPendingPoQty) > 0 ? 'warning' : 'default'} />
+          <StatTile label="Awaiting HOD Approval" value={qty(totals.totalAwaitingApprovalQty)} uomRows={totals.byUom} uomMeasure="awaitingApprovalQty" uomScope={uomScope} tone={Number(totals.totalAwaitingApprovalQty) > 0 ? 'warning' : 'default'} />
         </StatGrid>
       )}
 

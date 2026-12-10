@@ -21,6 +21,7 @@ import { GrnSubRow } from '../../components/DocumentSubRows';
 import { StatTile, StatGrid, LineScopeNote } from '../../components/KpiCard';
 import { money, qty, formatDate, count, text } from '../../lib/format';
 import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
+import { useLookups } from '../../lib/masters';
 import { useFinancialYears, fyLabel } from '../../lib/financialYear';
 
 interface GrnRow {
@@ -68,6 +69,8 @@ export default function GrnList() {
   // p7-del: Admin / Super Admin see the permanent delete (lib/permanentDelete.ts).
   const isAdmin = canPermanentlyDelete(can);
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
+  const { data: lookups } = useLookups();
+  const uomScope = { filters, lookups };
   const financialYears = useFinancialYears('grn');
   const [quickViewId, setQuickViewId] = useState<number | null>(null);
   const [softCopy, setSoftCopy] = useState<{ id: number; docNo: string } | null>(null);
@@ -219,7 +222,7 @@ export default function GrnList() {
       {totals && (
         <StatGrid min={180} style={{ marginBottom: totals.lineScoped ? 'var(--sp-2)' : 'var(--sp-4)' }}>
           <StatTile label="Total GRNs" value={count(totals.grnCount)} sub={`${count(totals.lineCount)} line item(s)`} />
-          <StatTile label="Total Received Qty" value={qty(totals.totalQty)} uomRows={totals.byUom} uomMeasure="qty" />
+          <StatTile label="Total Received Qty" value={qty(totals.totalQty)} uomRows={totals.byUom} uomMeasure="qty" uomScope={uomScope} />
           <StatTile label="Total Value" value={money(totals.totalAmount)} />
           {/* Each QC tile opens the list filtered by exactly the codes it counts. */}
           <StatTile label="Pending QC" value={count(totals.pendingQcCount)} sub={pendingQcDetail}

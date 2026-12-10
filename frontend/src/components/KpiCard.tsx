@@ -15,11 +15,11 @@
  */
 import {
   ArrowUpRight, ArrowDownRight, Minus, ChevronRight, AlertTriangle,
-  IndianRupee, Package, Hash, Clock, Percent,
+  IndianRupee, Package, PackageCheck, Building2, Layers, Hash, Clock, Percent,
 } from 'lucide-react';
 import { Children, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { moneyCompact, numberCompact, percent, count, qty } from '../lib/format';
-import { formatUomTotals, formatUomTooltip, uomBreakdown, type UomTotalRow } from '../lib/uomFormat';
+import { formatUomTooltip, resolveCardQtyMetric, uomBreakdown, type CardUomScope, type UomTotalRow } from '../lib/uomFormat';
 import { useCountUp } from '../lib/useCountUp';
 import { chooseDisplay, compactOf, FIT_RANGES, MISSING_VALUE } from '../lib/kpiFit';
 import { Skeleton, Tooltip } from './ui';
@@ -176,7 +176,7 @@ export function UomChips({
 }
 
 export function KpiCard({
-  metric, onClick, accent, compact, loading, error,
+  metric, onClick, accent, compact, loading, error, uomScope,
 }: {
   metric: MetricValue;
   onClick?: () => void;
@@ -187,6 +187,7 @@ export function KpiCard({
   loading?: boolean;
   /** The value could not be computed: show "—" and why. */
   error?: unknown;
+  uomScope?: CardUomScope;
 }) {
   const change = metric.changePct;
   const hasTrend = !loading && !error && change !== null && change !== undefined && Number.isFinite(change);
@@ -204,15 +205,17 @@ export function KpiCard({
   const animated = useCountUp(numeric, Number.isFinite(numeric) && !loading && !error && metric.value !== null && metric.value !== undefined && metric.value !== '');
   // A figure the server did not send is "—", never a formatted 0.
   const missing = metric.value === null || metric.value === undefined || metric.value === '';
-  const hasUomBreakdown = metric.unit === 'quantity' && (metric.byUom?.length ?? 0) > 0;
-  const uomExact = hasUomBreakdown ? formatUomTooltip(metric.byUom, 'qty') : undefined;
+  const qtyResolved = metric.unit === 'quantity' && !missing
+    ? resolveCardQtyMetric(metric.value, metric.byUom, 'qty', uomScope)
+    : null;
   const shown = missing
     ? MISSING_VALUE
-    : hasUomBreakdown
-      ? formatUomTotals(metric.byUom, 'qty', { compact: true })
+    : qtyResolved
+      ? qtyResolved.text
       : Number.isFinite(numeric)
         ? formatValue(animated, metric.unit)
         : formatValue(metric.value, metric.unit);
+  const exactTip = qtyResolved ? qtyResolved.exact : undefined;
 
   const card = (
     <div
@@ -238,9 +241,14 @@ export function KpiCard({
             —<AlertTriangle size={16} style={{ color: 'var(--tone-danger-fg)' }} aria-label="Could not be computed" />
           </span>
         ) : missing ? <span title="Not available" style={{ color: 'var(--text-4)' }}>{MISSING_VALUE}</span>
-          : hasUomBreakdown
-            ? <UomChips rows={metric.byUom} measure="qty" compact={compact} tone={metric.inverse ? 'warning' : 'default'} />
-            : <FitText text={shown} exact={uomExact} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />}
+          : qtyResolved?.unit ? (
+            <span className="uom-single" title={qtyResolved.exact}>
+              <span>{qtyResolved.text}</span>
+              <span className="uom-single-unit">{qtyResolved.unit}</span>
+            </span>
+          ) : (
+            <FitText text={shown} exact={exactTip} range={compact ? FIT_RANGES.kpiCompact : FIT_RANGES.kpi} />
+          )}
       </div>
 
       <div className="kpi-foot">
@@ -302,12 +310,35 @@ export const KpiGrid = ({ children, min = 210, gap = 12 }: { children: ReactNode
 type StatTone = 'default' | 'success' | 'warning' | 'danger' | 'info';
 
 const RAIL: Record<StatTone, string> = {
-  default: 'transparent',
+  default: 'linear-gradient(90deg, #334155 0%, #64748b 100%)',
   success: 'var(--tone-success-solid)',
   warning: 'var(--tone-pending-solid)',
   danger: 'var(--tone-danger-solid)',
   info: 'var(--tone-info-solid)',
 };
+
+function inferStatVisual(label: string, tone: StatTone): { icon: ReactNode; visualTone: StatTone } {
+  const l = label.toLowerCase();
+  if (/overdue|failed|cancel|reject|critical|zero stock|not counted|over-issued/.test(l)) {
+    return { icon: <AlertTriangle size={14} />, visualTone: tone === 'default' ? 'danger' : tone };
+  }
+  if (/pending|await|due|reorder|unverified|returned/.test(l)) {
+    return { icon: <Clock size={14} />, visualTone: tone === 'default' ? 'warning' : tone };
+  }
+  if (/received|inward|passed|approved|issued|completed|positive|healthy|matches/.test(l)) {
+    return { icon: <PackageCheck size={14} />, visualTone: tone === 'default' ? 'success' : tone };
+  }
+  if (/ordered|indent qty|requested|quantity|qty|stock/.test(l)) {
+    return { icon: <Package size={14} />, visualTone: tone === 'default' ? 'info' : tone };
+  }
+  if (/value|valuation|amount/.test(l)) {
+    return { icon: <IndianRupee size={14} />, visualTone: tone };
+  }
+  if (/supplier|vendor/.test(l)) {
+    return { icon: <Building2 size={14} />, visualTone: tone };
+  }
+  return { icon: <Layers size={14} />, visualTone: tone };
+}
 
 /**
  * The value, or a skeleton while loading, or "—" with the reason on error. A missing
@@ -345,7 +376,7 @@ function StatValue({
  * filters the view shows when it is the active filter (`selected`).
  */
 export function StatTile({
-  label, value, tone = 'default', sub, onClick, loading, error, selected, exact, uomRows, uomMeasure,
+  label, value, tone = 'default', sub, onClick, loading, error, selected, exact, uomRows, uomMeasure, uomScope, icon,
 }: {
   label: string;
   /** The figure; null when there is none (shows "—", never 0). */
@@ -359,29 +390,49 @@ export function StatTile({
   error?: unknown;
   /** This tile is the filter currently applied. */
   selected?: boolean;
-  /** Per-UOM rows to render clean unit breakdown pills without blending units. */
+  /** Per-UOM rows resolved cleanly by active category/UOM context without multi-chip clouds. */
   uomRows?: ReadonlyArray<UomTotalRow> | null;
   uomMeasure?: string;
+  uomScope?: CardUomScope;
+  icon?: ReactNode;
 }) {
-  const showUom = uomRows !== undefined && !loading && !error;
-  const hasUomEntries = showUom && uomBreakdown(uomRows, uomMeasure ?? 'qty').length > 0;
+  const { icon: autoIcon, visualTone } = inferStatVisual(label, tone);
+  const missing = value === null || value === undefined || value === '';
+  const hasScalarFallback = typeof value === 'string' || typeof value === 'number';
+  const resolvedQty = (uomRows !== undefined || uomScope !== undefined) && !loading && !error && !missing && hasScalarFallback
+    ? resolveCardQtyMetric(value, uomRows, uomMeasure ?? 'qty', uomScope)
+    : null;
+
+  const displayValue: ReactNode | null = resolvedQty
+    ? resolvedQty.unit
+      ? (
+        <span className="uom-single" title={resolvedQty.exact}>
+          <span>{resolvedQty.text}</span>
+          <span className="uom-single-unit">{resolvedQty.unit}</span>
+        </span>
+      )
+      : <span title={resolvedQty.exact}>{resolvedQty.text}</span>
+    : value;
+
+  const cardTone = tone !== 'default' ? tone : visualTone;
   const body = (
     <>
-      <div className="stat-label">{label}</div>
+      <div className="stat-head">
+        <div className="stat-label">{label}</div>
+        <span className={`stat-icon tone-${cardTone}`} aria-hidden>{icon ?? autoIcon}</span>
+      </div>
       <div className="stat-tile-body">
-        {showUom && hasUomEntries
-          ? <UomChips rows={uomRows} measure={uomMeasure ?? 'qty'} tone={tone} />
-          : <StatValue value={value} tone={tone} loading={loading} error={error} exact={exact} />}
+        <StatValue value={displayValue} tone={cardTone} loading={loading} error={error} exact={resolvedQty?.exact ?? exact} />
       </div>
       {sub && <div className="stat-sub">{sub}</div>}
     </>
   );
-  const style = { ['--tile-rail' as string]: RAIL[tone] } as CSSProperties;
-  if (!onClick) return <div className={`stat-tile tone-${tone}`} style={style}>{body}</div>;
+  const style = { ['--tile-rail' as string]: RAIL[cardTone] } as CSSProperties;
+  if (!onClick) return <div className={`stat-tile tone-${cardTone}`} style={style}>{body}</div>;
   return (
     <button
       type="button"
-      className={`stat-tile tone-${tone} is-clickable ${selected ? 'is-selected' : ''}`}
+      className={`stat-tile tone-${cardTone} is-clickable ${selected ? 'is-selected' : ''}`}
       style={style}
       onClick={onClick}
       aria-pressed={selected === undefined ? undefined : selected}
