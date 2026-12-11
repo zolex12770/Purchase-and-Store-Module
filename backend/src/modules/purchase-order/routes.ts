@@ -350,15 +350,49 @@ export async function poListTotals(q: PoListFilter, db?: Queryable): Promise<PoL
  * pendingQty) and its lines still to be received past their GRN due date (overdue_line_count).
  * Under a unit filter (`uomIds`) only the lines in those units count, as in the list's tiles.
  */
-export async function poRowExtras(ids: number[], uomIds?: number[]): Promise<Map<number, { uomTotals: UomTotal[]; overdueLineCount: number }>> {
-  const out = new Map<number, { uomTotals: UomTotal[]; overdueLineCount: number }>();
+export async function poRowExtras(
+  ids: number[],
+  uomIds?: number[],
+): Promise<Map<number, { uomTotals: UomTotal[]; overdueLineCount: number; liveStockQty: string; liveStockSummary: string }>> {
+  const out = new Map<number, { uomTotals: UomTotal[]; overdueLineCount: number; liveStockQty: string; liveStockSummary: string }>();
   if (ids.length === 0) return out;
   const unit = uomIds?.length ? ' AND v.uom_id = ANY($2)' : '';
   const byDoc = await docTotalsByUom('v.po_id', 'v.uom_id', {
     poQty: 'v.po_qty', receivedQty: 'v.received_qty', pendingQty: 'v.open_pending_qty',
     overdueLines: `CASE WHEN ${poLineOverdueSql('v')} THEN 1 ELSE 0 END`,
   }, `FROM v_po_line_balance v WHERE v.po_id = ANY($1)${unit}`, unit ? [ids, uomIds] : [ids]);
-  for (const [id, units] of byDoc) {
+
+  // Distinct item-level live stock from single authoritative items.live_stock_qty source.
+  const stockRows = await query<{
+    po_id: number;
+    item_code: string;
+    uom_code: string | null;
+    live_stock_qty: string;
+  }>(
+    `SELECT DISTINCT ON (pol.po_id, itm.id)
+            pol.po_id, pol.item_code, u.code AS uom_code,
+            COALESCE(itm.live_stock_qty, 0)::numeric(18,4) AS live_stock_qty
+       FROM purchase_order_lines pol
+       JOIN items itm ON itm.id = pol.item_id
+       LEFT JOIN lookups u ON u.id = COALESCE(pol.uom_id, itm.uom_id)
+      WHERE pol.po_id = ANY($1)
+      ORDER BY pol.po_id, itm.id, pol.line_no`,
+    [ids],
+  );
+  const stockByPo = new Map<number, { itemCount: number; byUom: Map<string, number>; items: string[] }>();
+  for (const r of stockRows) {
+    const pid = Number(r.po_id);
+    const entry = stockByPo.get(pid) ?? { itemCount: 0, byUom: new Map<string, number>(), items: [] };
+    const qtyVal = Number(r.live_stock_qty ?? 0);
+    const uom = r.uom_code ?? '';
+    entry.itemCount += 1;
+    entry.byUom.set(uom, (entry.byUom.get(uom) ?? 0) + qtyVal);
+    entry.items.push(`${r.item_code}: ${qtyVal}${uom ? ` ${uom}` : ''}`);
+    stockByPo.set(pid, entry);
+  }
+
+  for (const id of ids) {
+    const units = byDoc.get(id) ?? [];
     let overdueLineCount = 0;
     const uomTotals = units.map((u) => {
       overdueLineCount += Number(u.overdueLines ?? 0);
@@ -366,7 +400,20 @@ export async function poRowExtras(ids: number[], uomIds?: number[]): Promise<Map
       delete copy.overdueLines;
       return copy;
     });
-    out.set(id, { uomTotals, overdueLineCount });
+    const st = stockByPo.get(id);
+    let liveStockQty = '0';
+    let liveStockSummary = '0';
+    if (st && st.byUom.size === 1) {
+      const [[uom, total]] = [...st.byUom.entries()];
+      liveStockQty = String(total);
+      liveStockSummary = `${total.toLocaleString('en-IN', { maximumFractionDigits: 3 })}${uom ? ` ${uom}` : ''}`;
+    } else if (st && st.byUom.size > 1) {
+      const parts = [...st.byUom.entries()].map(([uom, total]) => `${total.toLocaleString('en-IN', { maximumFractionDigits: 3 })}${uom ? ` ${uom}` : ''}`);
+      const firstTotal = [...st.byUom.values()].reduce((a, b) => a + b, 0);
+      liveStockQty = String(firstTotal);
+      liveStockSummary = parts.slice(0, 2).join(' · ') + (parts.length > 2 ? ` (+${parts.length - 2})` : '');
+    }
+    out.set(id, { uomTotals, overdueLineCount, liveStockQty, liveStockSummary });
   }
   return out;
 }
@@ -434,6 +481,8 @@ router.get(
       const x = extras.get(Number(r.id));
       r.uom_totals = x?.uomTotals ?? [];
       r.overdue_line_count = x?.overdueLineCount ?? 0;
+      r.live_stock_qty = x?.liveStockQty ?? '0';
+      r.live_stock_summary = x?.liveStockSummary ?? '0';
     }
 
     const cb = buildPoFilter({ ...q, status: undefined, view: 'all' });
@@ -571,7 +620,7 @@ async function loadPoForDocument(id: number): Promise<{
   if (!header) throw NotFoundError('Purchase order');
 
   const lines = await query<Record<string, unknown>>(
-    `SELECT v.*, i.item_name, l.hsn_code, l.hsn_source, l.gst_source, u.code AS uom_code, u.name AS uom_name, l.remarks, l.closed_reason,
+    `SELECT v.*, i.item_name, COALESCE(i.live_stock_qty, 0) AS live_stock_qty, l.hsn_code, l.hsn_source, l.gst_source, u.code AS uom_code, u.name AS uom_name, l.remarks, l.closed_reason,
             -- Migration 148: the line's machine, and the machines of the indent lines it draws on.
             l.machine_id, l.machine_no, l.machine_department_id, md.name AS machine_department_name,
             (SELECT string_agg(DISTINCT il.machine_no, ', ' ORDER BY il.machine_no)

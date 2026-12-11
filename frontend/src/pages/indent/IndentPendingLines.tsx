@@ -28,6 +28,7 @@ import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
+import { SpecCell } from '../../components/SpecModal';
 import {
   Button, Tabs, StatusBadge, ConfirmDialog, Modal, Field, Input, Select, Checkbox,
   Card, CardBody, Banner, Badge, ErrorState, EmptyState, Skeleton,
@@ -304,9 +305,7 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
         <div style={{ minWidth: 180, maxWidth: 320 }}>
           <div className="cell-code">{r.item_code}</div>
           <div className="cell-wrap" style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_description}</div>
-          {r.item_specification && (
-            <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>{r.item_specification}</div>
-          )}
+          <SpecCell spec={r.item_specification} itemCode={r.item_code} itemName={r.item_description} />
         </div>
       ),
     },
@@ -879,9 +878,7 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
                               <td>
                                 <div className="cell-code">{r.item_code}</div>
                                 <div style={{ fontWeight: 500 }}>{r.item_description}</div>
-                                {r.item_specification && (
-                                  <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
-                                )}
+                                <SpecCell spec={r.item_specification} itemCode={r.item_code} itemName={r.item_description} />
                                 {r.linked_po_nos && (
                                   <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
                                     PO: <span className="cell-code">{r.linked_po_nos}</span>

@@ -49,6 +49,8 @@ interface PoRow {
   total_po_qty: string;
   total_received_qty: string;
   total_pending_qty: string;
+  live_stock_qty?: string;
+  live_stock_summary?: string;
   total_amount: string;
   received_amount: string;
   pending_amount: string;
@@ -226,6 +228,14 @@ export default function PoList() {
       render: (r) => (
         <span className="num" title={formatUomTooltip(r.uom_totals, 'pendingQty')} style={{ color: Number(r.total_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
           {r.uom_totals?.length && Number(r.total_pending_qty) > 0 ? formatUomTotals(r.uom_totals, 'pendingQty') : qty(r.total_pending_qty)}
+        </span>
+      ),
+    },
+    {
+      key: 'liveStock', header: 'Live Stock', align: 'right',
+      render: (r) => (
+        <span className="num" style={{ color: 'var(--text-muted)' }} title="Current available item stock in store">
+          {r.live_stock_summary ?? (r.live_stock_qty != null ? qty(r.live_stock_qty) : '—')}
         </span>
       ),
     },
@@ -431,6 +441,7 @@ export default function PoList() {
               <td colSpan={7}>Page totals</td>
               <td className="right num">{qty((list.data?.data ?? []).reduce((s, r) => s + Number(r.total_po_qty), 0))}</td>
               <td className="right num">{qty((list.data?.data ?? []).reduce((s, r) => s + Number(r.total_pending_qty), 0))}</td>
+              <td />
               <td className="right num">{money((list.data?.data ?? []).reduce((s, r) => s + Number(r.total_amount), 0))}</td>
               <td className="right num">{money((list.data?.data ?? []).reduce((s, r) => s + Number(r.pending_amount), 0))}</td>
               <td />

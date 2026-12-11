@@ -36,6 +36,7 @@ import {
   Button, Card, CardBody, CardHeader, Field, Input, QtyInput, Select, EmptyState, LoadingBlock, ErrorState, Checkbox, ConfirmDialog,
 } from '../../components/ui';
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
+import { SpecCell } from '../../components/SpecModal';
 import { EditConflictNotice } from '../../components/EditConflictNotice';
 import { qty, todayIst, text, isIntegerUom, toShortUom } from '../../lib/format';
 import { newLineUid } from '../../lib/lineUid';
@@ -927,7 +928,9 @@ export default function IndentForm() {
                         />
                       </td>
                       <td className="cell-wrap cell-muted" style={{ minWidth: 140, maxWidth: 240 }}>
-                        {text(l.itemSpecification)}
+                        {l.itemSpecification
+                          ? <SpecCell spec={l.itemSpecification} itemCode={l.itemCode} itemName={l.itemDescription} />
+                          : '—'}
                       </td>
                       <td>
                         <Input

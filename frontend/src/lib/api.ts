@@ -316,9 +316,8 @@ function noAnswer(err: unknown, limit?: TimeLimit, tooLong = TOOK_TOO_LONG, keye
     0,
     'NETWORK_ERROR',
     keyed
-      ? 'Cannot reach the server. Check the network connection, then press the button again: it will not be saved twice. '
-        + 'If it persists, ask the administrator to check that the ERP is running.'
-      : 'Cannot reach the server. Check the network connection; if it persists, ask the administrator to check that the ERP is running.',
+      ? 'Cannot reach the server. Check the network connection, then press the button again: it will not be saved twice.'
+      : 'Cannot reach the server. Check your network or VPN connection and try again in a few seconds.',
   );
 }
 
@@ -480,17 +479,57 @@ async function fetchAuthenticated(path: string, retried = false): Promise<{ res:
   }
 }
 
+const inFlightDownloads = new Map<string, Promise<void>>();
+
+/** Extracts a safe single-segment filename from Content-Disposition (supports filename* and legacy filename=). */
+export function filenameFromDisposition(disposition: string, fallbackName: string): string {
+  const star = /filename\*=(?:UTF-8''|utf-8'')([^;\r\n]+)/i.exec(disposition);
+  let raw = star?.[1] ? decodeURIComponent(star[1].trim().replace(/^"|"$/g, '')) : '';
+  if (!raw) {
+    const plain = /filename="([^"]+)"|filename=([^;\r\n]+)/i.exec(disposition);
+    raw = (plain?.[1] ?? plain?.[2] ?? '').trim();
+  }
+  const clean = (raw || fallbackName)
+    .replace(/[\\/:*?"<>|\r\n]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return clean || fallbackName;
+}
+
 /**
  * Triggers a file download through an authenticated request.
  * A plain <a href> cannot carry the bearer token, so the file is fetched as a
- * blob and handed to the browser. Rejects with an ApiError the screen can show;
- * a click handler uses lib/useDownload, which shows it.
+ * blob and handed to the browser. Deduplicates simultaneous clicks on the same export
+ * so repeated rapid clicks do not overload the server or cause aborted files.
  */
 export async function downloadFile(path: string, fallbackName: string): Promise<void> {
-  const { res, body } = await fetchAuthenticated(path);
-  const disposition = res.headers.get('content-disposition') ?? '';
-  const match = /filename="?([^"]+)"?/.exec(disposition);
-  saveBlob(body, match?.[1] ?? fallbackName);
+  const active = inFlightDownloads.get(path);
+  if (active) return active;
+
+  const task = (async () => {
+    const { res, body } = await fetchAuthenticated(path);
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
+    const wantsBinary = /\.(xlsx|pdf|zip)$/i.test(fallbackName);
+    if (wantsBinary && (contentType.includes('application/json') || contentType.includes('text/html'))) {
+      let msg = 'The server returned an unexpected response instead of the file. Please try again.';
+      try {
+        const parsed = JSON.parse(await body.text()) as { error?: { message?: string } };
+        if (parsed.error?.message) msg = parsed.error.message;
+      } catch { /* ignore parse failure */ }
+      throw new ApiError(res.status || 500, 'INVALID_FILE_RESPONSE', msg);
+    }
+    if (body.size === 0 && wantsBinary) {
+      throw new ApiError(500, 'EMPTY_FILE', 'The downloaded file was empty. Please try again.');
+    }
+    const disposition = res.headers.get('content-disposition') ?? '';
+    saveBlob(body, filenameFromDisposition(disposition, fallbackName));
+  })();
+
+  inFlightDownloads.set(path, task);
+  try {
+    return await task;
+  } finally {
+    inFlightDownloads.delete(path);
+  }
 }
 
 /** Hands a file built in the browser (or fetched) to the browser's download. */
@@ -499,11 +538,12 @@ export function saveBlob(blob: Blob, filename: string): void {
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  if (a.style) a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
   a.remove();
-  // Give the browser a beat to start the download before revoking.
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  // 30s gives Windows Defender / browser Save-As prompt ample time to finish reading large blobs.
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
 /**

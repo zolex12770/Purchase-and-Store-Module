@@ -24,6 +24,7 @@ import {
 } from '../../components/ui';
 import { ORDER_STATUS_LABEL, APPROVAL_EVIDENCE_LABEL, approvedQtyError } from '../../lib/indentLines';
 import { StatTile } from '../../components/KpiCard';
+import { SpecCell } from '../../components/SpecModal';
 import { money, qty, formatDate, formatDateTime, count, text, statusLabel } from '../../lib/format';
 import { withFy, indentPendingLinesHref } from '../../lib/financialYear';
 import { FyBadge } from '../../components/FyBadge';
@@ -590,9 +591,7 @@ export default function IndentDetail() {
                         <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 500 }}>{l.item_name}</div>
                       )}
                       <div className="cell-strong cell-wrap">{l.item_description}</div>
-                      {l.item_specification && (
-                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>{l.item_specification}</div>
-                      )}
+                      <SpecCell spec={l.item_specification} itemCode={l.item_code} itemName={l.item_name ?? l.item_description} />
                       {l.remarks && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--ink-700)', fontStyle: 'italic', marginTop: 2 }}>
                           Remark: {l.remarks}

@@ -22,6 +22,7 @@ import {
   Button, Card, CardBody, Drawer, Modal, Field, Input, Select, SearchSelect, Textarea, Checkbox, Badge, StatusBadge, ConfirmDialog, DetailItem, DetailGrid, SectionTitle, LoadingBlock, Tabs,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
+import { SpecCell } from '../../components/SpecModal';
 import { ItemSheetCheck } from './ItemSheetCheck';
 import { TrendChart } from '../../components/charts';
 import { money, qty, count, formatDate, text, percent } from '../../lib/format';
@@ -383,9 +384,7 @@ export default function Items() {
       render: (i) => (
         <div style={{ minWidth: 200, maxWidth: 380 }}>
           <div className="cell-strong cell-wrap">{i.item_description}</div>
-          {i.item_specification && (
-            <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>{i.item_specification}</div>
-          )}
+          <SpecCell spec={i.item_specification} itemCode={i.item_code} itemName={i.item_name ?? i.item_description} />
         </div>
       ),
     },
@@ -690,7 +689,11 @@ export default function Items() {
                 <DetailItem label="Max stock">{detail.data.max_stock != null ? qty(detail.data.max_stock) : '—'}</DetailItem>
                 <DetailItem label="Reorder level">{detail.data.reorder_level != null ? qty(detail.data.reorder_level) : '—'}</DetailItem>
                 <div style={{ gridColumn: '1 / -1' }}>
-                  <DetailItem label="Item specification">{text(detail.data.item_specification)}</DetailItem>
+                  <DetailItem label="Item specification">
+                    {detail.data.item_specification
+                      ? <SpecCell spec={detail.data.item_specification} itemCode={detail.data.item_code} itemName={detail.data.item_name ?? detail.data.item_description} maxPreviewChars={120} />
+                      : '—'}
+                  </DetailItem>
                 </div>
               </DetailGrid>
             </div>
@@ -1178,7 +1181,7 @@ export default function Items() {
             </Field>
             <Field label="Item specification" span="full" hint="Auto-fills onto indent and PO lines">
               <Textarea value={editing.item_specification ?? ''}
-                        onChange={(e) => setEditing({ ...editing, item_specification: e.target.value })} rows={2} />
+                        onChange={(e) => setEditing({ ...editing, item_specification: e.target.value })} rows={4} style={{ fontSize: '14px', lineHeight: 1.5 }} />
             </Field>
             <Field label="Lead time (days)" error={errors.leadTimeDays} hint="Whole days from PO date to receipt; blank = none recorded">
               <Input

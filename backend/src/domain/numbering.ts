@@ -10,7 +10,7 @@ import { txQuery, txQueryOne, type Queryable } from '../db/index.js';
 import { ConflictError } from '../core/errors.js';
 import { currentFinancialYear, financialYearOf, isFinancialYearLabel } from './financial-year.js';
 
-export type DocType = 'INDENT' | 'PO' | 'GRN' | 'REQUISITION' | 'ISSUE_SLIP' | 'DIRECT_ISSUE' | 'STOCK_ADJUSTMENT' | 'INVENTORY_TXN';
+export type DocType = 'INDENT' | 'PO' | 'GRN' | 'REQUISITION' | 'ISSUE_SLIP' | 'DIRECT_ISSUE' | 'STOCK_ADJUSTMENT' | 'INVENTORY_TXN' | 'NRGP' | 'LOSS_DESTRUCTION';
 
 interface SequenceRow {
   prefix: string;
@@ -27,6 +27,8 @@ const DEFAULTS: Record<DocType, { prefix: string; padding: number }> = {
   DIRECT_ISSUE: { prefix: 'DIR', padding: 4 },
   STOCK_ADJUSTMENT: { prefix: 'ADJ', padding: 4 },
   INVENTORY_TXN: { prefix: 'ITXN', padding: 4 },
+  NRGP: { prefix: 'NRGP', padding: 4 },
+  LOSS_DESTRUCTION: { prefix: 'LOSS', padding: 4 },
 };
 
 /** `YYYYMMDD` in local time — the period the counter resets on. */
@@ -626,6 +628,8 @@ const DAILY_TABLES: Record<Exclude<DocType, 'INDENT' | 'PO' | 'GRN'>, { table: s
   DIRECT_ISSUE: { table: 'direct_issue_headers', column: 'issue_no' },
   STOCK_ADJUSTMENT: { table: 'stock_adjustments', column: 'adjustment_no' },
   INVENTORY_TXN: { table: 'inventory_transactions', column: 'txn_no' },
+  NRGP: { table: 'nrgp_headers', column: 'nrgp_no' },
+  LOSS_DESTRUCTION: { table: 'loss_destruction_headers', column: 'loss_no' },
 };
 
 /**

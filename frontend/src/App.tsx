@@ -55,6 +55,9 @@ const RequisitionDetail   = lazy(() => import('./pages/requisition/RequisitionDe
 const RequisitionAnalysis = lazy(() => import('./pages/requisition/RequisitionAnalysis'));
 const InventoryStockPage  = lazy(() => import('./pages/inventory/InventoryStockPage'));
 const DirectIssuePage     = lazy(() => import('./pages/inventory/DirectIssuePage'));
+const NrgpPage            = lazy(() => import('./pages/nrgp/NrgpPage'));
+const RackManagementPage  = lazy(() => import('./pages/rack/RackManagementPage'));
+const LossDestructionPage = lazy(() => import('./pages/loss-destruction/LossDestructionPage'));
 // p2-fmsrecon
 const FmsReconciliationPage = lazy(() => import('./pages/inventory/FmsReconciliationPage'));
 const QcPage              = lazy(() => import('./pages/qc/QcPage'));
@@ -273,6 +276,12 @@ export default function App() {
                     they now redirect to the view they name (audit UI-017). */}
                 <Route path="/inventory/stock" element={<Navigate to="/inventory?tab=stock" replace />} />
                 <Route path="/inventory/direct-issue" element={guardScreen('/inventory/direct-issue', <DirectIssuePage />)} />
+                <Route path="/inventory/nrgp" element={guard('nrgp.view', <NrgpPage />)} />
+                <Route path="/nrgp" element={guard('nrgp.view', <NrgpPage />)} />
+                <Route path="/inventory/racks" element={guard('rack.view', <RackManagementPage />)} />
+                <Route path="/racks" element={guard('rack.view', <RackManagementPage />)} />
+                <Route path="/inventory/loss-destruction" element={guard('loss_destruction.view', <LossDestructionPage />)} />
+                <Route path="/loss-destruction" element={guard('loss_destruction.view', <LossDestructionPage />)} />
                 {/* p2-fmsrecon */}
                 <Route path="/inventory/fms-reconciliation" element={guardScreen('/inventory/fms-reconciliation', <FmsReconciliationPage />)} />
                 <Route path="/inventory/auto-indent" element={<Navigate to="/inventory?tab=auto-indent" replace />} />

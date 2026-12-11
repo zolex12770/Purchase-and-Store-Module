@@ -14,7 +14,7 @@ import ExcelJS from 'exceljs';
 import { query, queryOne, withTransaction, txQuery, txQueryOne } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendCreated, validateBody, validateQuery, parsedQuery, idParam,
-  EXPORT_ROW_CAP, refuseTruncatedExport,
+  EXPORT_ROW_CAP, refuseTruncatedExport, attachmentDisposition,
 } from '../../core/http.js';
 import { NotFoundError, ValidationError, BusinessRuleError, AuthorizationError } from '../../core/errors.js';
 import { requirePermission } from '../../auth/middleware.js';
@@ -229,8 +229,12 @@ router.get(
         now: stamp,
       });
       res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename="zolex-${key}-${fileStamp}.pdf"`);
-      res.send(pdf);
+      res.setHeader('Content-Disposition', attachmentDisposition(`zolex-${key}-${fileStamp}`, 'pdf'));
+      res.setHeader('Content-Length', String(pdf.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.end(pdf);
       return;
     }
 
@@ -246,10 +250,15 @@ router.get(
       for (const row of rows) {
         lines.push(columns.map((c) => csvEscape(formatCell(row[c.key], c))).join(','));
       }
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', `attachment; filename="zolex-${key}-${fileStamp}.csv"`);
       // BOM so Excel opens UTF-8 correctly.
-      res.send(`﻿${lines.join('\r\n')}`);
+      const csvBuf = Buffer.from(`﻿${lines.join('\r\n')}`, 'utf8');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', attachmentDisposition(`zolex-${key}-${fileStamp}`, 'csv'));
+      res.setHeader('Content-Length', String(csvBuf.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
+      res.end(csvBuf);
       return;
     }
 

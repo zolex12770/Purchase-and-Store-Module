@@ -50,6 +50,7 @@ import {
   Button, Card, CardBody, CardHeader, Field, Input, QtyInput, Select, EmptyState, ErrorState, LoadingBlock, Modal, Textarea,
 } from '../../components/ui';
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
+import { SpecCell, SpecEditField } from '../../components/SpecModal';
 import { EditConflictNotice } from '../../components/EditConflictNotice';
 import { StatTile } from '../../components/KpiCard';
 import {
@@ -1568,9 +1569,7 @@ export default function PoForm() {
                               <td>
                                 <div className="cell-code" style={{ fontSize: 'var(--text-md)', fontWeight: 700 }}>{head.item_code}</div>
                                 <div style={{ fontWeight: 600 }}>{head.item_description}</div>
-                                {head.item_specification && (
-                                  <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{head.item_specification}</div>
-                                )}
+                                <SpecCell spec={head.item_specification} itemCode={head.item_code} itemName={head.item_description} />
                               </td>
                               <td style={{ color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
                                 {[head.indent_type_name, head.uom_code].filter(Boolean).join(' · ') || '—'}
@@ -1731,9 +1730,7 @@ export default function PoForm() {
                                   <td>
                                     <div className="cell-code">{r.item_code}</div>
                                     <div style={{ fontWeight: 600 }}>{r.item_description}</div>
-                                    {r.item_specification && (
-                                      <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_specification}</div>
-                                    )}
+                                    <SpecCell spec={r.item_specification} itemCode={r.item_code} itemName={r.item_description} />
                                   </td>
                                   <td style={{ color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
                                     {[r.department_name, r.cost_centre_name].filter(Boolean).join(' · ') || '—'}
@@ -2090,9 +2087,10 @@ export default function PoForm() {
                           )}
                         </td>
                         <td>
-                          <Input
+                          <SpecEditField
                             value={l.itemSpecification}
-                            onChange={(e) => updateLine(l.uid, { itemSpecification: e.target.value })}
+                            onChange={(v) => updateLine(l.uid, { itemSpecification: v })}
+                            itemLabel={[l.itemCode, l.itemDescription].filter(Boolean).join(' — ')}
                             placeholder="Specification for this PO"
                             title="Specific to this purchase order — does not change the Item Master"
                           />

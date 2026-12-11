@@ -6,7 +6,7 @@
  * S1-D6, S1-D7, S3-D2, S4-D7). The function this hook returns reports a failure as a
  * toast and never rejects, so `onClick={() => void download(...)}` is safe.
  */
-import { useCallback } from 'react';
+import { useCallback, useRef } from 'react';
 import { downloadFile } from './api';
 import { useToast } from '../components/Toast';
 
@@ -41,13 +41,24 @@ export function listExportPath(dataset: string, format: string, query: string, i
 /**
  * `download(path, name)` saves the file the authenticated GET returns, or shows why it
  * could not (a refusal as a warning, anything else as an error), and resolves to whether
- * the file was saved.
+ * the file was saved. Guards against accidental rapid multi-clicks while a download runs.
  */
 export function useDownload(): Download {
   const toast = useToast();
+  const pendingRef = useRef<Set<string>>(new Set());
   return useCallback<Download>(
-    (path, fallbackName, failureTitle = 'Could not download the file') =>
-      runDownload(() => downloadFile(path, fallbackName), (err) => toast.fromError(err, failureTitle)),
+    async (path, fallbackName, failureTitle = 'Could not download the file') => {
+      if (pendingRef.current.has(path)) {
+        toast.info('Preparing download', 'Your file is still being generated — please wait a moment.');
+        return false;
+      }
+      pendingRef.current.add(path);
+      try {
+        return await runDownload(() => downloadFile(path, fallbackName), (err) => toast.fromError(err, failureTitle));
+      } finally {
+        pendingRef.current.delete(path);
+      }
+    },
     [toast],
   );
 }

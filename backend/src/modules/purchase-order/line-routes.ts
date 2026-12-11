@@ -162,7 +162,11 @@ router.get(
       const p = b.push(`%${q.search.toLowerCase()}%`);
       b.addRaw(`(lower(x.po_no) LIKE ${p} OR lower(x.indent_no) LIKE ${p} OR lower(x.item_code) LIKE ${p} OR lower(x.item_description) LIKE ${p} OR lower(s.supplier_name) LIKE ${p})`);
     }
-    const from = 'FROM v_po_unapproved_indent_sources x JOIN suppliers s ON s.id = x.supplier_id';
+    const from = `FROM v_po_unapproved_indent_sources x
+      JOIN suppliers s ON s.id = x.supplier_id
+      LEFT JOIN purchase_indent_lines il ON il.id = x.indent_line_id
+      LEFT JOIN items itm ON itm.id = il.item_id
+      LEFT JOIN lookups u ON u.id = il.uom_id`;
     const total = await queryOne<{ n: number; qty: string }>(`SELECT COUNT(*)::int AS n, COALESCE(SUM(x.consumed_qty), 0) AS qty ${from} ${b.where()}`, b.params);
     const limit = b.push(q.pageSize);
     const offset = b.push((q.page - 1) * q.pageSize);
@@ -180,6 +184,7 @@ router.get(
               x.po_date, x.po_status, s.supplier_name, x.from_sheet, x.po_line_no,
               x.indent_id, x.indent_no, (SELECT ih.financial_year FROM purchase_indent_headers ih WHERE ih.id = x.indent_id) AS indent_financial_year,
               x.indent_line_id, x.line_no, x.item_code, x.item_description,
+              COALESCE(itm.live_stock_qty, 0) AS live_stock_qty, u.code AS uom_code,
               x.consumed_qty, x.indent_qty, x.approved_qty, x.ordered_qty, x.approval_state, x.approval_evidence, x.exception_code
          ${from} ${b.where()}
         ORDER BY ${excOrder}, x.po_no, x.po_line_no

@@ -182,7 +182,7 @@ export const DATASETS: Record<string, DatasetDef> = {
   /* ── Transactions ─────────────────────────────────────────────────────────── */
   indents: dataset({
     key: 'indents',
-    title: 'Purchase Indents',
+    title: 'Purchase Indents (Item-Wise)',
     permission: 'indent.export',
     columns: [
       { key: 'indent_no', header: 'Indent No', width: 20 },
@@ -195,33 +195,52 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'status', header: 'Status', width: 18 },
       { key: 'requested_by_name', header: 'Requested By', width: 22 },
       { key: 'approved_by_name', header: 'Approved By', width: 22 },
-      { key: 'line_count', header: 'Lines', type: 'number', width: 8 },
-      { key: 'total_indent_qty', header: 'Indent Qty', type: 'number', width: 14 },
-      { key: 'total_ordered_qty', header: 'Ordered Qty', type: 'number', width: 14 },
-      { key: 'total_pending_qty', header: 'Pending Qty', type: 'number', width: 14 },
-      { key: 'total_estimated_value', header: 'Estimated Value', type: 'money', width: 16 },
-      { key: 'rejection_reason', header: 'Rejection Reason', width: 34 },
-      { key: 'remarks', header: 'Remarks', width: 30 },
+      { key: 'line_no', header: 'Line', type: 'number', width: 7 },
+      { key: 'item_code', header: 'Item Code', width: 20 },
+      { key: 'item_name', header: 'Item Name', width: 32 },
+      { key: 'item_description', header: 'Item Description', width: 40 },
+      { key: 'indent_qty', header: 'Indent Qty', type: 'number', width: 13 },
+      { key: 'uom_code', header: 'UOM', width: 8 },
+      { key: 'ordered_qty', header: 'Ordered Qty', type: 'number', width: 13 },
+      { key: 'pending_qty', header: 'Pending Qty', type: 'number', width: 13 },
+      { key: 'live_stock_qty', header: 'Live Stock', type: 'number', width: 13 },
+      { key: 'pending_grn_qty', header: 'Pending GRN', type: 'number', width: 13 },
+      { key: 'item_specification', header: 'Item Specification', width: 40 },
+      { key: 'line_remarks', header: 'Line Remarks', width: 25 },
+      { key: 'line_status', header: 'Line Status', width: 18 },
+      { key: 'rejection_reason', header: 'Rejection Reason', width: 30 },
+      { key: 'remarks', header: 'Remarks', width: 28 },
     ],
     schema: indentListSchema.extend({ ids: csvIdArray }),
     build: (q) => {
       const b = buildIndentFilter(q);
       b.addIn('h.id', q.ids);
+      const scope = indentLineScope(q, b, 'v');
       return {
-        sql: `SELECT h.indent_no, h.financial_year, h.indent_date, h.indent_time, it.name AS indent_type_name,
-                     d.name AS department_name, cc.name AS cost_centre_name, h.status,
+        sql: `SELECT v.indent_no, h.financial_year, v.indent_date, h.indent_time, it.name AS indent_type_name,
+                     d.name AS department_name, cc.name AS cost_centre_name, v.indent_status AS status,
                      u.employee_name AS requested_by_name, ap.employee_name AS approved_by_name,
-                     b.line_count, b.total_indent_qty, b.total_ordered_qty, b.total_pending_qty,
-                     b.total_estimated_value, h.rejection_reason, h.remarks
-                FROM purchase_indent_headers h
-                JOIN v_indent_header_balance b ON b.indent_id = h.id
+                     v.line_no, v.item_code,
+                     COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name,
+                     v.item_description, v.indent_qty, uom.code AS uom_code,
+                     v.ordered_qty, v.pending_qty,
+                     COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
+                     COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
+                     v.item_specification, COALESCE(pil.remarks, '') AS line_remarks, v.line_status,
+                     h.rejection_reason, h.remarks
+                FROM v_indent_line_balance v
+                JOIN purchase_indent_headers h ON h.id = v.indent_id
+                LEFT JOIN purchase_indent_lines pil ON pil.id = v.indent_line_id
+                LEFT JOIN items itm ON itm.id = v.item_id
+                ${itemPendingGrnJoin('v.item_id')}
                 LEFT JOIN lookups it ON it.id = h.indent_type_id
-                LEFT JOIN lookups d  ON d.id  = h.department_id
-                LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
+                LEFT JOIN lookups d  ON d.id  = v.department_id
+                LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
+                LEFT JOIN lookups uom ON uom.id = v.uom_id
                 LEFT JOIN users u  ON u.id  = h.requested_by_user_id
                 LEFT JOIN users ap ON ap.id = h.approved_by
-               WHERE ${inList('h.id', 'h.id', INDENT_FROM, b)}
-               ORDER BY h.indent_date DESC, h.indent_no DESC`,
+               WHERE ${inList('v.indent_id', 'h.id', INDENT_FROM, b)}${scope ? ` AND ${scope}` : ''}
+               ORDER BY v.indent_date DESC, v.indent_no DESC, v.line_no`,
         params: b.params,
       };
     },
@@ -240,6 +259,7 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'indent_status', header: 'Status', width: 18 },
       { key: 'line_no', header: 'Line', type: 'number', width: 7 },
       { key: 'item_code', header: 'Item Code', width: 20 },
+      { key: 'item_name', header: 'Item Name', width: 32 },
       { key: 'item_description', header: 'Item Description', width: 42 },
       { key: 'indent_qty', header: 'Indent Qty', type: 'number', width: 13 },
       { key: 'uom_code', header: 'UOM', width: 8 },
@@ -260,6 +280,7 @@ export const DATASETS: Record<string, DatasetDef> = {
       const scope = indentLineScope(q, b, 'v');
       return {
         sql: `SELECT v.indent_no, ih.financial_year, v.indent_date, v.indent_status, v.line_no, v.item_code,
+                     COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name,
                      v.item_description, v.indent_qty, u.code AS uom_code, v.ordered_qty,
                      v.pending_qty, COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
                      COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
@@ -282,7 +303,7 @@ export const DATASETS: Record<string, DatasetDef> = {
 
   'purchase-orders': dataset({
     key: 'purchase-orders',
-    title: 'Purchase Orders',
+    title: 'Purchase Orders (Item-Wise)',
     permission: 'po.export',
     columns: [
       { key: 'po_no', header: 'PO No', width: 20 },
@@ -290,52 +311,69 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'po_date', header: 'Date', type: 'date', width: 12 },
       { key: 'po_time', header: 'Time', width: 10 },
       { key: 'po_type_name', header: 'Indent Type', width: 18 },
-      { key: 'supplier_name', header: 'Supplier', width: 32 },
-      { key: 'status', header: 'Status', width: 20 },
-      { key: 'source_mode', header: 'Source', width: 10 },
-      { key: 'source_indents', header: 'Source Indents', width: 30 },
-      { key: 'line_count', header: 'Lines', type: 'number', width: 8 },
-      { key: 'total_po_qty', header: 'PO Qty', type: 'number', width: 13 },
-      { key: 'total_received_qty', header: 'Received Qty', type: 'number', width: 14 },
-      { key: 'total_pending_qty', header: 'Pending GRN Qty', type: 'number', width: 16 },
-      { key: 'total_amount', header: 'Amount', type: 'money', width: 16 },
-      { key: 'received_amount', header: 'Received Value', type: 'money', width: 16 },
-      { key: 'pending_amount', header: 'Pending Value', type: 'money', width: 16 },
+      { key: 'supplier_name', header: 'Supplier', width: 30 },
+      { key: 'status', header: 'PO Status', width: 18 },
+      { key: 'source_mode', header: 'Source', width: 12 },
+      { key: 'source_indents', header: 'Source Indents', width: 26 },
+      { key: 'line_no', header: 'Line', type: 'number', width: 7 },
+      { key: 'item_code', header: 'Item Code', width: 20 },
+      { key: 'item_name', header: 'Item Name', width: 32 },
+      { key: 'item_description', header: 'Item Description', width: 40 },
+      { key: 'item_specification', header: 'Item Specification', width: 40 },
+      { key: 'po_qty', header: 'PO Qty', type: 'number', width: 12 },
+      { key: 'uom_code', header: 'UOM', width: 8 },
+      { key: 'rate', header: 'Rate/pc', type: 'money', width: 13 },
+      { key: 'discount_pct', header: 'Discount %', type: 'number', width: 12 },
+      { key: 'final_rate', header: 'Final Rate/pc', type: 'money', width: 14 },
+      { key: 'amount', header: 'Amount', type: 'money', width: 15 },
+      { key: 'received_qty', header: 'Received Qty', type: 'number', width: 13 },
+      { key: 'pending_grn_qty', header: 'Pending GRN Qty', type: 'number', width: 16 },
+      { key: 'pending_value', header: 'Pending Value', type: 'money', width: 16 },
+      { key: 'gst_pct', header: 'GST %', type: 'number', width: 9 },
+      { key: 'pending_gst_amount', header: 'Pending GST', type: 'money', width: 15 },
+      { key: 'pending_total_amount', header: 'Pending Incl. GST', type: 'money', width: 17 },
+      { key: 'live_stock_qty', header: 'Live Stock', type: 'number', width: 13 },
+      { key: 'line_remarks', header: 'Line Remarks', width: 25 },
+      { key: 'line_status', header: 'Line Status', width: 18 },
       { key: 'payment_terms', header: 'Payment Terms', width: 16 },
       { key: 'delivery_date', header: 'Delivery Date', type: 'date', width: 13 },
-      { key: 'remarks', header: 'Remarks', width: 30 },
-      { key: 'store_receipts_awaiting_link', header: 'Store Receipts Awaiting Link', type: 'number', width: 16 },
-      { key: 'store_sheet_receipts', header: 'Receipts on Store Sheet Only', type: 'number', width: 16 },
+      { key: 'remarks', header: 'Remarks', width: 28 },
     ],
-    // The Pending / Complete views, "overdue only" and the receipt evidence included: the
-    // file once held every PO.
     schema: poListSchema.extend({ ids: csvIdArray }),
     build: (q) => {
       const b = buildPoFilter(q);
       b.addIn('h.id', q.ids);
+      const scope = poLineScope(q, b, 'v');
       return {
-        // The receipt evidence counts are each built once and looked up, as on the list.
-        sql: `WITH ${EVIDENCE_COUNTS_WITH}
-              SELECT h.po_no, h.financial_year, h.po_date, h.po_time, COALESCE(it.name, pt.name) AS po_type_name, s.supplier_name,
-                     h.status,
-                     -- The words the PO screens use: the file said DIRECT / INDENT.
-                     CASE h.source_mode WHEN 'DIRECT' THEN 'Direct PO' ELSE 'From Indent' END AS source_mode,
-                     -- An indent of another financial year than the PO's names it: ZI/RM/0168 (FY 2025-26).
-                     (SELECT string_agg(DISTINCT ${indentRefSql('src', 'h.financial_year')}, ', ')
+        sql: `SELECT v.po_no, ph.financial_year, v.po_date, ph.po_time, COALESCE(it.name, pt.name) AS po_type_name, s.supplier_name,
+                     v.po_status AS status,
+                     CASE ph.source_mode WHEN 'DIRECT' THEN 'Direct PO' ELSE 'From Indent' END AS source_mode,
+                     (SELECT string_agg(DISTINCT ${indentRefSql('src', 'ph.financial_year')}, ', ')
                         FROM v_po_line_sources src
                         JOIN purchase_indent_headers sih ON sih.id = src.indent_id
-                       WHERE src.po_id = h.id) AS source_indents,
-                     b.line_count, b.total_po_qty, b.total_received_qty, b.total_pending_qty,
-                     b.total_amount, b.received_amount, b.pending_amount,
-                     h.payment_terms, h.delivery_date, h.remarks,
-                     ${evidenceCountColumns('h')}
-                FROM purchase_order_headers h
-                JOIN v_po_header_balance b ON b.po_id = h.id
-                JOIN suppliers s ON s.id = h.supplier_id
-                LEFT JOIN lookups pt ON pt.id = h.po_type_id
-                LEFT JOIN lookups it ON it.id = h.indent_type_id
-               WHERE ${inList('h.id', 'h.id', PO_FROM, b)}
-               ORDER BY h.po_date DESC, h.po_no DESC`,
+                       WHERE src.po_line_id = v.po_line_id) AS source_indents,
+                     v.line_no, v.item_code,
+                     COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name,
+                     v.item_description, v.item_specification, v.po_qty, u.code AS uom_code,
+                     v.rate, v.discount_pct, v.final_rate, v.amount, v.received_qty,
+                     v.open_pending_qty AS pending_grn_qty,
+                     v.open_pending_amount AS pending_value,
+                     v.gst_pct,
+                     ${openPendingGstSql('v')} AS pending_gst_amount,
+                     ${openPendingTotalSql('v')} AS pending_total_amount,
+                     COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
+                     COALESCE(pol.remarks, '') AS line_remarks, v.line_status,
+                     ph.payment_terms, ph.delivery_date, ph.remarks
+                FROM v_po_line_balance v
+                JOIN purchase_order_headers ph ON ph.id = v.po_id
+                LEFT JOIN purchase_order_lines pol ON pol.id = v.po_line_id
+                LEFT JOIN items itm ON itm.id = v.item_id
+                JOIN suppliers s ON s.id = v.supplier_id
+                LEFT JOIN lookups pt ON pt.id = v.po_type_id
+                LEFT JOIN lookups it ON it.id = v.indent_type_id
+                LEFT JOIN lookups u  ON u.id  = v.uom_id
+               WHERE ${inList('v.po_id', 'h.id', PO_FROM, b)}${scope ? ` AND ${scope}` : ''}
+               ORDER BY v.po_date DESC, v.po_no DESC, v.line_no`,
         params: b.params,
       };
     },
@@ -356,6 +394,7 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'source_indents', header: 'Indent No', width: 24 },
       { key: 'line_no', header: 'Line', type: 'number', width: 7 },
       { key: 'item_code', header: 'Item Code', width: 20 },
+      { key: 'item_name', header: 'Item Name', width: 32 },
       { key: 'item_description', header: 'Item Description', width: 40 },
       { key: 'po_qty', header: 'PO Qty', type: 'number', width: 12 },
       { key: 'uom_code', header: 'UOM', width: 8 },
@@ -365,6 +404,7 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'amount', header: 'Amount', type: 'money', width: 15 },
       { key: 'received_qty', header: 'Received Qty', type: 'number', width: 13 },
       { key: 'pending_grn_qty', header: 'Pending GRN Qty', type: 'number', width: 16 },
+      { key: 'live_stock_qty', header: 'Live Stock', type: 'number', width: 13 },
       { key: 'pending_value', header: 'Pending Value', type: 'money', width: 16 },
       { key: 'gst_pct', header: 'GST %', type: 'number', width: 9 },
       { key: 'pending_gst_amount', header: 'Pending GST', type: 'money', width: 15 },
@@ -388,9 +428,12 @@ export const DATASETS: Record<string, DatasetDef> = {
                         FROM v_po_line_sources src
                         JOIN purchase_indent_headers sih ON sih.id = src.indent_id
                        WHERE src.po_line_id = v.po_line_id) AS source_indents,
-                     v.line_no, v.item_code, v.item_description, v.po_qty, u.code AS uom_code,
+                     v.line_no, v.item_code,
+                     COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name,
+                     v.item_description, v.po_qty, u.code AS uom_code,
                      v.rate, v.discount_pct, v.final_rate, v.amount, v.received_qty,
                      v.open_pending_qty AS pending_grn_qty,
+                     COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
                      v.open_pending_amount AS pending_value,
                      v.gst_pct,
                      ${openPendingGstSql('v')} AS pending_gst_amount,
@@ -400,6 +443,7 @@ export const DATASETS: Record<string, DatasetDef> = {
                 FROM v_po_line_balance v
                 JOIN purchase_order_headers ph ON ph.id = v.po_id
                 LEFT JOIN purchase_order_lines pol ON pol.id = v.po_line_id
+                LEFT JOIN items itm ON itm.id = v.item_id
                 JOIN suppliers s ON s.id = v.supplier_id
                 LEFT JOIN lookups pt ON pt.id = v.po_type_id
                 LEFT JOIN lookups it ON it.id = v.indent_type_id
@@ -563,7 +607,7 @@ export const DATASETS: Record<string, DatasetDef> = {
   /* ── Requisition (Purchase Module tab 4) ─────────────────────────────────── */
   requisitions: dataset({
     key: 'requisitions',
-    title: 'Requisitions',
+    title: 'Requisitions (Item-Wise)',
     permission: 'requisition.export',
     columns: [
       { key: 'requisition_no', header: 'Requisition No', width: 20 },
@@ -574,12 +618,20 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'hod_name', header: 'HOD', width: 22 },
       { key: 'machine_name', header: 'Machine No', width: 16 },
       { key: 'cost_centre_name', header: 'Cost Centre', width: 20 },
-      { key: 'line_count', header: 'Lines', type: 'number', width: 8 },
-      { key: 'total_requested_qty', header: 'Requested Qty', type: 'number', width: 14 },
-      { key: 'total_issued_qty', header: 'Issued Qty', type: 'number', width: 14 },
-      { key: 'total_pending_qty', header: 'Pending Qty', type: 'number', width: 14 },
+      { key: 'line_no', header: 'Line', type: 'number', width: 7 },
+      { key: 'item_code', header: 'Item Code', width: 20 },
+      { key: 'item_name', header: 'Item Name', width: 32 },
+      { key: 'item_description', header: 'Item Description', width: 36 },
+      { key: 'item_specification', header: 'Item Specification', width: 36 },
+      { key: 'requested_qty', header: 'Requested Qty', type: 'number', width: 14 },
+      { key: 'uom_code', header: 'UOM', width: 8 },
+      { key: 'issued_qty', header: 'Issued Qty', type: 'number', width: 14 },
+      { key: 'pending_qty', header: 'Pending Qty', type: 'number', width: 14 },
+      { key: 'live_stock_qty', header: 'Live Stock', type: 'number', width: 13 },
+      { key: 'pending_grn_qty', header: 'Pending GRN', type: 'number', width: 13 },
       { key: 'hod_status', header: 'HOD Status', width: 14 },
       { key: 'store_status', header: 'Store Status', width: 14 },
+      { key: 'line_status', header: 'Line Status', width: 16 },
       { key: 'remarks', header: 'Remarks', width: 30 },
     ],
     schema: requisitionListSchema.extend({ ids: csvIdArray }),
@@ -589,14 +641,25 @@ export const DATASETS: Record<string, DatasetDef> = {
       return {
         sql: `SELECT h.requisition_no, h.requisition_date, h.employee_name, h.employee_code,
                      h.department_name, h.hod_name, m.name AS machine_name, cc.name AS cost_centre_name,
-                     b.line_count, b.total_requested_qty, b.total_issued_qty, b.total_pending_qty,
-                     b.hod_status, b.store_status, h.remarks
-                FROM requisition_headers h
-                JOIN v_requisition_header_balance b ON b.requisition_id = h.id
+                     l.line_no, l.item_code,
+                     COALESCE(NULLIF(btrim(itm.item_name), ''), l.item_description) AS item_name,
+                     l.item_description, l.item_specification,
+                     v.requested_qty, u.code AS uom_code, v.issued_qty, v.pending_qty,
+                     COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
+                     COALESCE(pgrn.pending_grn_qty, 0) AS pending_grn_qty,
+                     bal.hod_status, bal.store_status, v.line_status,
+                     COALESCE(NULLIF(l.remarks, ''), h.remarks) AS remarks
+                FROM requisition_lines l
+                JOIN requisition_headers h ON h.id = l.requisition_id
+                JOIN v_requisition_line_balance v ON v.requisition_line_id = l.id
+                JOIN v_requisition_header_balance bal ON bal.requisition_id = h.id
+                LEFT JOIN items itm ON itm.id = l.item_id
+                ${itemPendingGrnJoin('l.item_id')}
+                LEFT JOIN lookups u  ON u.id  = l.uom_id
                 LEFT JOIN lookups m  ON m.id  = h.machine_id
                 LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
                WHERE ${inList('h.id', 'h.id', REQUISITION_FROM, b)}
-               ORDER BY h.requisition_date DESC, h.requisition_no DESC`,
+               ORDER BY h.requisition_date DESC, h.requisition_no DESC, l.line_no`,
         params: b.params,
       };
     },

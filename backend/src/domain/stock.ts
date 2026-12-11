@@ -18,6 +18,7 @@ import { isIntegerUom } from './uom.js';
 import { BusinessRuleError } from '../core/errors.js';
 // Owner, 2-Dec-2026: every ERP stock movement also reaches the inventory workbooks (migration 080).
 import { enqueueSheetMovement } from './inventory-sheet-outbox.js';
+import { syncItemRackStock } from '../modules/rack/sync.js';
 
 export interface MlnAllocationInput {
   mlnNo: string;
@@ -326,6 +327,15 @@ export async function inwardGrnLine(
     docNo: ctx.grnNo, lineRef: line.id, docDate: ctx.grnDate, userId: ctx.userId,
     details: { lineNo: ctx.srNo, issueType: 'ERP GRN Receipt' },
   });
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: toQty(usable),
+    referenceType: 'GRN',
+    referenceId: ctx.grnId,
+    referenceNo: ctx.grnNo,
+    userId: ctx.userId,
+    notes: `GRN inward ${ctx.grnNo}`,
+  });
 
   return { mlnNo, newBalance };
 }
@@ -447,6 +457,15 @@ export async function reverseGrnLine(
     type: 'GRN_REVERSAL', itemId: line.item_id, signedQty: `-${usable}`, docType: 'GRN', docId: ctx.grnId,
     docNo: ctx.grnNo, lineRef: line.id, docDate: ctx.grnDate, userId: ctx.userId,
     details: { findings: `ERP GRN cancelled ${ctx.grnNo}` },
+  });
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: `-${toQty(usable)}`,
+    referenceType: 'GRN_REVERSAL',
+    referenceId: ctx.grnId,
+    referenceNo: ctx.grnNo,
+    userId: ctx.userId,
+    notes: `GRN cancelled ${ctx.grnNo}`,
   });
 
   return { newBalance };
@@ -599,6 +618,15 @@ export async function issueRequisitionLine(
     docId: ctx.requisitionId, docNo: ctx.issueSlipNo, lineRef: ctx.requisitionLineId, docDate: ctx.issueDate,
     userId: ctx.userId, details: { issueType: 'Consumption - Issue with Requisition', reference: ctx.requisitionNo },
   });
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: `-${toQty(issueD)}`,
+    referenceType: 'REQUISITION_ISSUE',
+    referenceId: ctx.requisitionId,
+    referenceNo: ctx.issueSlipNo,
+    userId: ctx.userId,
+    notes: `Requisition issue ${ctx.issueSlipNo}`,
+  });
 
   return { newBalance, resolvedAllocations };
 }
@@ -668,6 +696,15 @@ export async function reverseRequisitionIssueLine(
     type: 'REQ_ISSUE_REVERSAL', itemId: line.item_id, signedQty: toQty(issueQty), docType: 'REQUISITION',
     docId: ctx.requisitionId, docNo: ctx.issueSlipNo, lineRef: ctx.requisitionLineId ?? null, docDate: ctx.issueDate,
     userId: ctx.userId, details: { findings: `ERP issue reversed ${ctx.issueSlipNo}`, reason: ctx.reason },
+  });
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: toQty(issueQty),
+    referenceType: 'REQUISITION_REVERSAL',
+    referenceId: ctx.requisitionId,
+    referenceNo: ctx.issueSlipNo,
+    userId: ctx.userId,
+    notes: `Requisition reversal ${ctx.issueSlipNo}`,
   });
 
   return { newBalance };
@@ -806,6 +843,15 @@ export async function issueDirectStoreLine(
     docId: ctx.directIssueId, docNo: ctx.issueNo, lineRef: ctx.lineNo ?? null, docDate: ctx.issueDate,
     userId: ctx.userId, details: { issueType: 'Consumption - Issue', lineNo: ctx.lineNo },
   });
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: `-${toQty(issueD)}`,
+    referenceType: 'DIRECT_ISSUE',
+    referenceId: ctx.directIssueId,
+    referenceNo: ctx.issueNo,
+    userId: ctx.userId,
+    notes: `Direct issue ${ctx.issueNo}`,
+  });
 
   return { newBalance, resolvedAllocations };
 }
@@ -872,6 +918,15 @@ export async function reverseDirectStoreLine(
     type: 'DIRECT_ISSUE_REVERSAL', itemId: line.item_id, signedQty: toQty(issueQty), docType: 'DIRECT_ISSUE',
     docId: ctx.directIssueId, docNo: ctx.issueNo, lineRef: ctx.lineNo ?? null, docDate: ctx.date, userId: ctx.userId,
     details: { findings: `ERP direct issue cancelled ${ctx.issueNo}`, reason: ctx.reason },
+  });
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: toQty(issueQty),
+    referenceType: 'DIRECT_ISSUE_REVERSAL',
+    referenceId: ctx.directIssueId,
+    referenceNo: ctx.issueNo,
+    userId: ctx.userId,
+    notes: `Direct issue cancelled ${ctx.issueNo}`,
   });
 
   return { newBalance };
@@ -1039,3 +1094,221 @@ export async function adjustStockPhysicalCount(
     deltaQty: toQty(delta),
   };
 }
+
+/**
+ * Shared atomic stock outward + reversal engine for Store operational modules
+ * (NRGP Outward and Approved Loss & Destruction). Reuses the single `items.live_stock_qty`
+ * row lock, `stock_ledger`, sheet outbox, and rack quantity sync.
+ */
+async function postControlledOutward(
+  tx: Queryable,
+  line: { item_id: number; uom_id: number | null; rack_id?: number | null },
+  outQty: string | number,
+  ctx: {
+    txnType: 'NRGP_OUTWARD' | 'LOSS_DESTRUCTION';
+    referenceType: 'NRGP' | 'LOSS_DESTRUCTION';
+    referenceId: number;
+    referenceNo: string;
+    docDate: string;
+    userId: number | null;
+    lineNo?: number;
+    reason?: string;
+    sheetType: 'DIRECT_ISSUE' | 'STOCK_ADJUSTMENT';
+    issueLabel: string;
+  },
+): Promise<{ newBalance: string }> {
+  const item = await txQueryOne<{ id: number; item_code: string; live_stock_qty: string; uom_code: string | null }>(
+    tx,
+    `SELECT i.id, i.item_code, i.live_stock_qty, u.code AS uom_code
+       FROM items i LEFT JOIN lookups u ON u.id = i.uom_id
+      WHERE i.id = $1 FOR UPDATE OF i`,
+    [line.item_id],
+  );
+  if (!item) throw new Error(`Item ${line.item_id} not found.`);
+  const qD = dec(outQty);
+  if (qD.lessThanOrEqualTo(0)) throw BusinessRuleError('Quantity must be greater than zero.');
+  const available = dec(item.live_stock_qty);
+  if (qD.greaterThan(available)) {
+    throw BusinessRuleError(
+      `Insufficient stock for ${item.item_code}. Available: ${toQty(available)}, requested: ${toQty(qD)}.`,
+      { itemCode: item.item_code, availableQty: toQty(available), requestedQty: toQty(qD) },
+    );
+  }
+  if (isIntegerUom(item.uom_code) && !qD.isInteger()) {
+    throw BusinessRuleError(`${item.item_code} is counted in ${item.uom_code ?? 'units'} — whole numbers only.`);
+  }
+  const newBalance = toQty(available.minus(qD));
+  await tx.query('UPDATE items SET live_stock_qty = $2, updated_at = now() WHERE id = $1', [line.item_id, newBalance]);
+
+  await tx.query(
+    `INSERT INTO stock_ledger
+       (item_id, txn_type, reference_type, reference_id, reference_no,
+        inward_qty, outward_qty, balance_qty, uom_id, txn_date, created_by)
+     VALUES ($1,$2,$3,$4,$5,0,$6,$7,$8,$9,$10)`,
+    [
+      line.item_id, ctx.txnType, ctx.referenceType, ctx.referenceId, ctx.referenceNo,
+      toQty(qD), newBalance, line.uom_id, ctx.docDate, ctx.userId,
+    ],
+  );
+
+  await enqueueSheetMovement(tx, {
+    type: ctx.sheetType,
+    itemId: line.item_id,
+    signedQty: `-${toQty(qD)}`,
+    docType: ctx.referenceType === 'NRGP' ? 'DIRECT_ISSUE' : 'STOCK_ADJUSTMENT',
+    docId: ctx.referenceId,
+    docNo: ctx.referenceNo,
+    lineRef: ctx.lineNo ?? null,
+    docDate: ctx.docDate,
+    userId: ctx.userId,
+    details: { issueType: ctx.issueLabel, findings: `${ctx.issueLabel}: ${ctx.referenceNo}`, reason: ctx.reason },
+  });
+
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: `-${toQty(qD)}`,
+    rackId: line.rack_id ?? null,
+    referenceType: ctx.txnType,
+    referenceId: ctx.referenceId,
+    referenceNo: ctx.referenceNo,
+    userId: ctx.userId,
+    notes: `${ctx.issueLabel} (${ctx.referenceNo})`,
+  });
+
+  return { newBalance };
+}
+
+async function reverseControlledOutward(
+  tx: Queryable,
+  line: { item_id: number; uom_id: number | null; rack_id?: number | null },
+  outQty: string | number,
+  ctx: {
+    txnType: 'NRGP_REVERSAL' | 'LOSS_DESTRUCTION_REVERSAL';
+    referenceType: 'NRGP' | 'LOSS_DESTRUCTION';
+    referenceId: number;
+    referenceNo: string;
+    docDate: string;
+    userId: number | null;
+    lineNo?: number;
+    reason?: string;
+    sheetType: 'DIRECT_ISSUE_REVERSAL' | 'STOCK_ADJUSTMENT';
+    label: string;
+  },
+): Promise<{ newBalance: string }> {
+  const item = await txQueryOne<{ id: number; live_stock_qty: string }>(
+    tx, 'SELECT id, live_stock_qty FROM items WHERE id = $1 FOR UPDATE', [line.item_id],
+  );
+  if (!item) throw new Error(`Item ${line.item_id} not found during reversal.`);
+  const qD = dec(outQty);
+  const newBalance = toQty(dec(item.live_stock_qty).plus(qD));
+  await tx.query('UPDATE items SET live_stock_qty = $2, updated_at = now() WHERE id = $1', [line.item_id, newBalance]);
+
+  await tx.query(
+    `INSERT INTO stock_ledger
+       (item_id, txn_type, reference_type, reference_id, reference_no,
+        inward_qty, outward_qty, balance_qty, uom_id, txn_date, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10)`,
+    [
+      line.item_id, ctx.txnType, ctx.referenceType, ctx.referenceId, ctx.referenceNo,
+      toQty(qD), newBalance, line.uom_id, ctx.docDate, ctx.userId,
+    ],
+  );
+
+  await enqueueSheetMovement(tx, {
+    type: ctx.sheetType,
+    itemId: line.item_id,
+    signedQty: toQty(qD),
+    docType: ctx.referenceType === 'NRGP' ? 'DIRECT_ISSUE' : 'STOCK_ADJUSTMENT',
+    docId: ctx.referenceId,
+    docNo: ctx.referenceNo,
+    lineRef: ctx.lineNo ?? null,
+    docDate: ctx.docDate,
+    userId: ctx.userId,
+    details: { findings: `${ctx.label}: ${ctx.referenceNo}`, reason: ctx.reason },
+  });
+
+  await syncItemRackStock(tx, {
+    itemId: line.item_id,
+    deltaQty: toQty(qD),
+    rackId: line.rack_id ?? null,
+    referenceType: ctx.txnType,
+    referenceId: ctx.referenceId,
+    referenceNo: ctx.referenceNo,
+    userId: ctx.userId,
+    notes: `${ctx.label} (${ctx.referenceNo})`,
+  });
+
+  return { newBalance };
+}
+
+export const outwardNrgpLine = (
+  tx: Queryable,
+  line: { item_id: number; uom_id: number | null; rack_id?: number | null },
+  qty: string | number,
+  ctx: { nrgpId: number; nrgpNo: string; nrgpDate: string; userId: number | null; lineNo?: number; reason?: string },
+) => postControlledOutward(tx, line, qty, {
+  txnType: 'NRGP_OUTWARD',
+  referenceType: 'NRGP',
+  referenceId: ctx.nrgpId,
+  referenceNo: ctx.nrgpNo,
+  docDate: ctx.nrgpDate,
+  userId: ctx.userId,
+  lineNo: ctx.lineNo,
+  reason: ctx.reason,
+  sheetType: 'DIRECT_ISSUE',
+  issueLabel: 'Non-Returnable Gate Pass (NRGP)',
+});
+
+export const reverseNrgpLine = (
+  tx: Queryable,
+  line: { item_id: number; uom_id: number | null; rack_id?: number | null },
+  qty: string | number,
+  ctx: { nrgpId: number; nrgpNo: string; date: string; userId: number | null; lineNo?: number; reason?: string },
+) => reverseControlledOutward(tx, line, qty, {
+  txnType: 'NRGP_REVERSAL',
+  referenceType: 'NRGP',
+  referenceId: ctx.nrgpId,
+  referenceNo: ctx.nrgpNo,
+  docDate: ctx.date,
+  userId: ctx.userId,
+  lineNo: ctx.lineNo,
+  reason: ctx.reason,
+  sheetType: 'DIRECT_ISSUE_REVERSAL',
+  label: 'NRGP Cancelled',
+});
+
+export const deductLossDestructionLine = (
+  tx: Queryable,
+  line: { item_id: number; uom_id: number | null; rack_id?: number | null },
+  qty: string | number,
+  ctx: { lossId: number; lossNo: string; entryDate: string; userId: number | null; lineNo?: number; reason?: string },
+) => postControlledOutward(tx, line, qty, {
+  txnType: 'LOSS_DESTRUCTION',
+  referenceType: 'LOSS_DESTRUCTION',
+  referenceId: ctx.lossId,
+  referenceNo: ctx.lossNo,
+  docDate: ctx.entryDate,
+  userId: ctx.userId,
+  lineNo: ctx.lineNo,
+  reason: ctx.reason,
+  sheetType: 'STOCK_ADJUSTMENT',
+  issueLabel: 'Approved Loss & Destruction',
+});
+
+export const reverseLossDestructionLine = (
+  tx: Queryable,
+  line: { item_id: number; uom_id: number | null; rack_id?: number | null },
+  qty: string | number,
+  ctx: { lossId: number; lossNo: string; date: string; userId: number | null; lineNo?: number; reason?: string },
+) => reverseControlledOutward(tx, line, qty, {
+  txnType: 'LOSS_DESTRUCTION_REVERSAL',
+  referenceType: 'LOSS_DESTRUCTION',
+  referenceId: ctx.lossId,
+  referenceNo: ctx.lossNo,
+  docDate: ctx.date,
+  userId: ctx.userId,
+  lineNo: ctx.lineNo,
+  reason: ctx.reason,
+  sheetType: 'STOCK_ADJUSTMENT',
+  label: 'Loss & Destruction Reversed',
+});

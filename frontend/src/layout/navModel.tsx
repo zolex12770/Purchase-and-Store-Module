@@ -8,7 +8,7 @@ import {
   Users as UsersIcon, ScrollText, HardDriveDownload, ArrowLeftRight, Settings, CircleAlert, Zap, Tag,
   PackageSearch, PackageCheck, ListChecks, Home, ShieldCheck, Boxes, PackageMinus, History,
   ClipboardCheck, Layers, BarChart3, Factory, Warehouse, Wrench, Activity,
-  Bell, KeyRound, Barcode, Gauge,
+  Bell, KeyRound, Barcode, Gauge, AlertTriangle,
 } from 'lucide-react';
 import { Scale } from 'lucide-react'; // p2-fmsrecon
 import { FolderOpen, FileCheck2, Receipt, ClipboardPen } from 'lucide-react'; // p2-docs
@@ -194,6 +194,9 @@ export const NAV: NavEntry[] = [
       { to: '/inventory/fms-reconciliation', label: 'FMS reconciliation', icon: <Scale size={14} />, ...SCREEN_ACCESS['/inventory/fms-reconciliation'], section: 'Registers' },
       { to: '/inventory?tab=requisition-queue', label: 'Requisition queue', icon: <PackageSearch size={14} />, ...INVENTORY_TAB.view, section: 'Store' },
       { to: '/inventory/direct-issue', label: 'Direct issue', icon: <PackageMinus size={14} />, ...SCREEN_ACCESS['/inventory/direct-issue'], section: 'Store' },
+      { to: '/inventory/nrgp', label: 'Non-returnable gate pass (NRGP)', icon: <Truck size={14} />, permission: 'nrgp.view', section: 'Store' },
+      { to: '/inventory/racks', label: 'Rack management', icon: <Warehouse size={14} />, permission: 'rack.view', section: 'Store' },
+      { to: '/inventory/loss-destruction', label: 'Loss & destruction', icon: <AlertTriangle size={14} />, permission: 'loss_destruction.view', section: 'Store' },
       { to: '/inventory?tab=auto-indent', label: 'Auto-indent', icon: <Zap size={14} />, ...INVENTORY_TAB.autoIndent, section: 'Store' },
     ],
   },

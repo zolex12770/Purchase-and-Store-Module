@@ -27,6 +27,7 @@ import {
   Banner, Button, Card, CardBody, CardHeader, StatusBadge, Badge, ConfirmDialog, DetailItem, DetailGrid, LoadingBlock, ErrorState, ProgressBar, Segmented,
 } from '../../components/ui';
 import { StatTile } from '../../components/KpiCard';
+import { SpecCell } from '../../components/SpecModal';
 import { HelpStrip, StepBar } from '../../components/simple';
 import { useSubmitOnce } from '../../lib/submission';
 import { sourceModeLabel, type SavedPoState } from '../../lib/poFromIndent';
@@ -63,6 +64,7 @@ interface PoLine {
   item_name?: string;
   item_description: string;
   item_specification: string;
+  live_stock_qty?: string | number | null;
   po_qty: string;
   received_qty: string;
   pending_grn_qty: string;
@@ -589,6 +591,7 @@ export default function PoDetail() {
                   <th className="right">GST Amt</th>
                   <th className="right">Received</th>
                   <th className="right">Pending GRN</th>
+                  <th className="right">Live Stock</th>
                   <th className="center">Line Status</th>
                   {can('po.approve') && <th className="right" style={{ width: 60 }} />}
                 </tr>
@@ -610,11 +613,7 @@ export default function PoDetail() {
                         <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)', fontWeight: 500 }}>{l.item_name}</div>
                       )}
                       <div className="cell-wrap cell-strong">{l.item_description}</div>
-                      {l.item_specification && (
-                        <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
-                          {l.item_specification}
-                        </div>
-                      )}
+                      <SpecCell spec={l.item_specification} itemCode={l.item_code} itemName={l.item_name ?? l.item_description} />
                       {l.remarks && (
                         <div className="cell-wrap" style={{ fontSize: 'var(--text-2xs)', color: 'var(--warning-700)', marginTop: 2 }}>
                           <strong>Note:</strong> {l.remarks}
@@ -696,6 +695,9 @@ export default function PoDetail() {
                     <td className="right num" style={{ color: Number(l.open_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
                       {qty(l.open_pending_qty)}
                     </td>
+                    <td className="right num cell-muted">
+                      {l.live_stock_qty != null ? `${qty(l.live_stock_qty)} ${text(l.uom_code)}`.trim() : '—'}
+                    </td>
                     <td className="center">
                       <StatusBadge status={l.line_status} />
                       {l.is_closed && l.closed_reason && (
@@ -739,6 +741,7 @@ export default function PoDetail() {
                   </td>
                   <td className="right num">{qty(data.total_received_qty)}</td>
                   <td className="right num">{qty(data.total_pending_qty)}</td>
+                  <td />
                   <td />
                   {can('po.approve') && <td />}
                 </tr>

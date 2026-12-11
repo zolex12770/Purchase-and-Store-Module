@@ -142,13 +142,12 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
     key: 'po-register',
     group: 'purchase',
     title: 'Purchase Order Register',
-    description: 'Every purchase order (draft, open, received, closed or cancelled): supplier and GSTIN, value, receipt progress and status.',
-    source: 'purchase_order_headers with their lines rolled up (v_po_header_balance) and the Supplier Master.',
+    description: 'Every purchase order item line (draft, open, received, closed or cancelled): supplier, item code, item name, PO qty, item rate, value and receipt progress.',
+    source: 'purchase_order_headers, purchase_order_lines (v_po_line_balance), Item Master, and Supplier Master.',
     ...PO,
     date: { label: 'PO date', column: 'po_date' },
-    search: ['po_no', 'supplier_name', 'supplier_code', 'supplier_gstin', 'po_type'],
-    searchExists: (ph) => `EXISTS (SELECT 1 FROM purchase_order_lines l WHERE l.po_id = r.id AND (lower(l.item_code) LIKE ${ph} OR lower(l.item_description) LIKE ${ph}))`,
-    searchHint: 'PO no, supplier name, code or GSTIN, item code or description',
+    search: ['po_no', 'supplier_name', 'supplier_code', 'supplier_gstin', 'po_type', 'item_code', 'item_name', 'item_description'],
+    searchHint: 'PO no, supplier name, code or GSTIN, item code, item name or description',
     filters: [statusFilter('status', PO_STATUSES, 'PO status')],
     columns: [
       { key: 'po_no', label: 'PO No', type: 'code' },
@@ -158,43 +157,58 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
       { key: 'supplier_code', label: 'Supplier Code', type: 'code' },
       { key: 'supplier_name', label: 'Supplier', type: 'text' },
       { key: 'supplier_gstin', label: 'Supplier GSTIN', type: 'code' },
-      { key: 'line_count', label: 'Lines', type: 'int', total: true },
+      { key: 'line_no', label: 'Line', type: 'int' },
+      { key: 'item_code', label: 'Item Code', type: 'code' },
+      { key: 'item_name', label: 'Item Name', type: 'text' },
+      { key: 'item_description', label: 'Item Description', type: 'text' },
+      { key: 'po_qty', label: 'PO Qty', type: 'qty', unitKey: 'uom' },
+      { key: 'uom', label: 'UOM', type: 'uom' },
+      { key: 'item_rate', label: 'Item Rate', type: 'rate' },
+      { key: 'discount_pct', label: 'Disc %', type: 'rate' },
       { key: 'basic_value', label: 'Basic Value', type: 'money', total: true },
-      { key: 'charges_less_discount', label: 'Charges − Discount', type: 'money', total: true },
       { key: 'gst_amount', label: 'GST', type: 'money', total: true },
       { key: 'order_value', label: 'Order Value', type: 'money', total: true },
+      { key: 'received_qty', label: 'Received Qty', type: 'qty', unitKey: 'uom' },
+      { key: 'pending_qty', label: 'Pending GRN Qty', type: 'qty', unitKey: 'uom' },
       { key: 'received_value', label: 'Received Value', type: 'money', total: true },
       { key: 'pending_value', label: 'Pending Value', type: 'money', total: true },
       { key: 'delivery_date', label: 'Delivery Date', type: 'date' },
-      { key: 'status', label: 'Status', type: 'status' },
+      { key: 'line_status', label: 'Line Status', type: 'status' },
+      { key: 'status', label: 'PO Status', type: 'status' },
     ],
-    orderBy: 'r.po_date DESC, r.po_no DESC, r.id DESC',
+    orderBy: 'r.po_date DESC, r.po_no DESC, r.line_no ASC, r.id DESC',
     facts: {
       gst_missing: 'count(*) FILTER (WHERE r.gst_amount IS NULL)',
       no_gstin: 'count(*) FILTER (WHERE r.supplier_gstin IS NULL)',
     },
     factNotes: (f, total) => [
-      ...(f.gst_missing ? [`GST is not recorded on ${f.gst_missing.toLocaleString('en-IN')} of these ${total.toLocaleString('en-IN')} purchase orders (orders imported from the business sheet carry no GST rate): their GST shows as — and their order value excludes GST.`] : []),
+      ...(f.gst_missing ? [`GST is not recorded on ${f.gst_missing.toLocaleString('en-IN')} of these ${total.toLocaleString('en-IN')} purchase order lines (orders imported from the business sheet carry no GST rate): their GST shows as — and their order value excludes GST.`] : []),
       ...notRecorded(f.no_gstin, total, 'The supplier GSTIN', 'missing in the Supplier Master'),
     ],
     base: () => `
-      SELECT h.id, h.po_no, h.financial_year, h.po_date,
-             -- A PO's type is its indents' Indent Type; an older PO without one shows its legacy PO type.
+      SELECT v.po_line_id AS id, h.po_no, h.financial_year, h.po_date,
              COALESCE(it.name, pt.name) AS po_type, s.supplier_code, s.supplier_name,
-             ${blank('s.gst_no')} AS supplier_gstin, b.line_count,
-             b.total_amount AS basic_value,
-             (b.freight_amount + b.packing_amount + b.insurance_amount - b.discount_amount)::numeric(18,2) AS charges_less_discount,
-             -- GST of the lines and of the charges; NULL (not recorded) when no line carries a GST
-             -- source (migration 049: NULL = history and sheet imports).
-             CASE WHEN EXISTS (SELECT 1 FROM purchase_order_lines gl WHERE gl.po_id = h.id AND gl.gst_source IS NOT NULL)
-                  THEN b.total_tax_amount END::numeric(18,2) AS gst_amount,
-             b.grand_total AS order_value, b.received_amount AS received_value, b.pending_amount AS pending_value,
-             h.delivery_date, h.status
-        FROM purchase_order_headers h
-        JOIN v_po_header_balance b ON b.po_id = h.id
+             ${blank('s.gst_no')} AS supplier_gstin,
+             v.line_no, v.item_code,
+             COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name,
+             v.item_description,
+             v.po_qty, u.code AS uom,
+             COALESCE(v.final_rate, v.rate) AS item_rate,
+             v.discount_pct,
+             v.amount AS basic_value,
+             CASE WHEN pol.gst_source IS NOT NULL THEN ROUND(v.amount * COALESCE(v.gst_pct, 0) / 100.0, 2) END::numeric(18,2) AS gst_amount,
+             CASE WHEN pol.gst_source IS NOT NULL THEN ROUND(v.amount * (1 + COALESCE(v.gst_pct, 0) / 100.0), 2) ELSE v.amount END::numeric(18,2) AS order_value,
+             v.received_qty, v.open_pending_qty AS pending_qty,
+             v.received_amount AS received_value, v.open_pending_amount AS pending_value,
+             h.delivery_date, v.line_status, h.status
+        FROM v_po_line_balance v
+        JOIN purchase_order_lines pol ON pol.id = v.po_line_id
+        JOIN purchase_order_headers h ON h.id = v.po_id
+        LEFT JOIN items itm ON itm.id = v.item_id
         LEFT JOIN suppliers s ON s.id = h.supplier_id
         LEFT JOIN lookups pt ON pt.id = h.po_type_id
-        LEFT JOIN lookups it ON it.id = h.indent_type_id`,
+        LEFT JOIN lookups it ON it.id = h.indent_type_id
+        LEFT JOIN lookups u ON u.id = v.uom_id`,
   },
   {
     key: 'vendor-po',

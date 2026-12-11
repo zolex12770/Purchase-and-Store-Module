@@ -36,6 +36,8 @@ interface ExceptionRow {
   consumed_qty: string;
   indent_qty: string;
   approved_qty: string;
+  live_stock_qty?: string | number | null;
+  uom_code?: string | null;
   approval_state: string;
   exception_code: 'INDENT_LINE_NOT_APPROVED' | 'EXCEEDS_APPROVED_QTY' | string;
 }
@@ -97,6 +99,10 @@ export default function PoIndentExceptions() {
     { key: 'consumed', header: 'Qty on PO', sortKey: 'consumedQty', align: 'right', render: (r) => <span className="num">{qty(r.consumed_qty)}</span> },
     { key: 'iqty', header: 'Indent Qty', align: 'right', render: (r) => <span className="num">{qty(r.indent_qty)}</span> },
     { key: 'aqty', header: 'Approved Qty', align: 'right', render: (r) => <span className="num">{qty(r.approved_qty)}</span> },
+    {
+      key: 'liveStock', header: 'Live Stock', align: 'right',
+      render: (r) => <span className="num cell-muted">{r.live_stock_qty != null ? `${qty(r.live_stock_qty)} ${text(r.uom_code)}`.trim() : '—'}</span>,
+    },
     { key: 'approval', header: 'Line Approval', align: 'center', render: (r) => <StatusBadge status={r.approval_state} /> },
     {
       key: 'exception', header: 'Exception',

@@ -78,6 +78,9 @@ async function bootstrap(): Promise<void> {
     // <data root>/bootstrap-admin-password.txt (seed.ts bootstrapPassword).
   };
   const server = env.HOST ? app.listen(env.PORT, env.HOST, onListening) : app.listen(env.PORT, onListening);
+  // Allow heavy Excel / PDF exports and backup downloads to complete reliably without premature socket closes.
+  server.requestTimeout = 300_000;
+  server.headersTimeout = 65_000;
 
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {

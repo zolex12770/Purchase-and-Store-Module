@@ -197,6 +197,40 @@ const MODULES: ModuleDef[] = [
     },
   },
   {
+    module: 'nrgp',
+    label: 'Non-Returnable Gate Pass (NRGP)',
+    actions: {
+      view: 'View Non-Returnable Gate Passes and history',
+      create: 'Create and submit Non-Returnable Gate Passes',
+      edit: 'Edit draft/pending gate passes',
+      approve: 'Approve, issue, or cancel Non-Returnable Gate Passes',
+      print: 'Print Non-Returnable Gate Pass slips',
+      export: 'Export Non-Returnable Gate Pass register',
+    },
+  },
+  {
+    module: 'rack',
+    label: 'Rack Management',
+    actions: {
+      view: 'View racks, rack locations, and item rack allocations',
+      create: 'Create racks and allocate items to racks',
+      edit: 'Update rack details and item-rack allocations',
+      adjust: 'Transfer or adjust item quantities across racks',
+      export: 'Export rack-wise and item-wise allocation reports',
+    },
+  },
+  {
+    module: 'loss_destruction',
+    label: 'Loss & Destruction Management',
+    actions: {
+      view: 'View loss, damage, and destruction entries',
+      create: 'Record damaged, lost, expired, or unusable stock entries',
+      approve: 'Approve or reject loss & destruction entries before stock deduction',
+      print: 'Print loss & destruction slips and reports',
+      export: 'Export loss & destruction register',
+    },
+  },
+  {
     module: 'inventory',
     label: 'Inventory Management',
     actions: {
@@ -288,6 +322,9 @@ export const ROLES: RoleDef[] = [
       'job_work.view', 'job_work.create', 'job_work.edit', 'job_work.approve', 'job_work.issue', 'job_work.print', 'job_work.export', 'job_work.admin',
       'job_work.config', 'job_work.adjust',
       'terms.view', 'terms.manage', 'po_terms.edit', 'po_terms.adjust',
+      'nrgp.view', 'nrgp.create', 'nrgp.edit', 'nrgp.approve', 'nrgp.print', 'nrgp.export',
+      'rack.view', 'rack.create', 'rack.edit', 'rack.adjust', 'rack.export',
+      'loss_destruction.view', 'loss_destruction.create', 'loss_destruction.approve', 'loss_destruction.print', 'loss_destruction.export',
     ],
   },
   {
@@ -325,6 +362,9 @@ export const ROLES: RoleDef[] = [
       'requisition.view', 'requisition.create', 'requisition.edit', 'requisition.issue',
       'requisition.print', 'requisition.analyze',
       'direct_issue.view', 'direct_issue.create', 'direct_issue.print', 'direct_issue.export',
+      'nrgp.view', 'nrgp.create', 'nrgp.edit', 'nrgp.approve', 'nrgp.print', 'nrgp.export',
+      'rack.view', 'rack.create', 'rack.edit', 'rack.adjust', 'rack.export',
+      'loss_destruction.view', 'loss_destruction.create', 'loss_destruction.print', 'loss_destruction.export',
       'job_work.view', 'job_work.create', 'job_work.issue', 'job_work.print', 'job_work.export',
     ],
   },
@@ -334,10 +374,10 @@ export const ROLES: RoleDef[] = [
     description: 'Read-only analytical access with full drill-down to source transactions.',
     permissions: [
       'dashboard.view', 'dashboard.analyze', 'dashboard.export',
-      ...viewAll(['item', 'supplier', 'lookup', 'indent', 'po', 'grn', 'audit', 'sync', 'requisition', 'qc', 'auto_indent', 'direct_issue', 'inventory', 'job_work', 'terms']),
+      ...viewAll(['item', 'supplier', 'lookup', 'indent', 'po', 'grn', 'audit', 'sync', 'requisition', 'qc', 'auto_indent', 'direct_issue', 'inventory', 'job_work', 'terms', 'nrgp', 'rack', 'loss_destruction']),
       'indent.analyze', 'po.analyze', 'grn.analyze', 'requisition.analyze',
-      'indent.export', 'po.export', 'grn.export', 'requisition.export', 'direct_issue.export', 'inventory.export', 'job_work.export',
-      'indent.print', 'po.print', 'grn.print', 'requisition.print', 'direct_issue.print', 'job_work.print',
+      'indent.export', 'po.export', 'grn.export', 'requisition.export', 'direct_issue.export', 'inventory.export', 'job_work.export', 'nrgp.export', 'rack.export', 'loss_destruction.export',
+      'indent.print', 'po.print', 'grn.print', 'requisition.print', 'direct_issue.print', 'job_work.print', 'nrgp.print', 'loss_destruction.print',
     ],
   },
   {

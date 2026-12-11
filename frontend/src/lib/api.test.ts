@@ -93,7 +93,7 @@ describe('a submission sent with an idempotency key', () => {
     expect(shown(keyed)).toEqual({ isApiError: true, status: 0, code: 'NETWORK_ERROR' });
     expect(keyed.message).toMatch(/^Cannot reach the server\. Check the network connection, then press the button again: it will not be saved twice\./);
     const plain = await api.post('/grn', {}).catch((e: unknown) => e) as ApiError;
-    expect(plain.message).toBe('Cannot reach the server. Check the network connection; if it persists, ask the administrator to check that the ERP is running.');
+    expect(plain.message).toBe('Cannot reach the server. Check your network or VPN connection and try again in a few seconds.');
   });
 });
 

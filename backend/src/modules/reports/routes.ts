@@ -72,20 +72,26 @@ async function exportRegister(req: Request, res: Response, defaultFormat: 'csv' 
   const name = `${def.title} ${stamp}`;
   res.setHeader('X-Report-Rows', String(data.total));
   res.setHeader('Access-Control-Expose-Headers', 'X-Report-Rows, Content-Disposition');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   if (format === 'xlsx') {
     const buf = await registerXlsx(x);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', attachmentDisposition(name, 'xlsx'));
-    res.send(buf);
+    res.setHeader('Content-Length', String(buf.length));
+    res.end(buf);
   } else if (format === 'pdf') {
     const buf = await registerPdf(x);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', attachmentDisposition(name, 'pdf'));
-    res.send(buf);
+    res.setHeader('Content-Length', String(buf.length));
+    res.end(buf);
   } else {
+    const csv = Buffer.from(registerCsv(x), 'utf8');
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', attachmentDisposition(name, 'csv'));
-    res.send(registerCsv(x));
+    res.setHeader('Content-Length', String(csv.length));
+    res.end(csv);
   }
   await audit({
     actor: actorFrom(req),

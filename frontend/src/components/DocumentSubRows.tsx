@@ -10,6 +10,7 @@ import { ExternalLink, Truck, ShoppingCart, FileText } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { Button, StatusBadge, Badge, LoadingBlock, ErrorState, EmptyState } from './ui';
+import { SpecCell } from './SpecModal';
 import { ReceiptBadge } from './simple';
 import { money, qty, text, formatDate } from '../lib/format';
 
@@ -20,6 +21,7 @@ interface PoLineData {
   item_description: string;
   item_specification?: string | null;
   uom_code?: string | null;
+  live_stock_qty?: string | number | null;
   po_qty: string | number;
   received_qty: string | number;
   open_pending_qty: string | number;
@@ -125,6 +127,7 @@ export function PoSubRow({ poId }: { poId: number }) {
                 <th className="right">Ordered</th>
                 <th className="right">Received</th>
                 <th className="right">Pending GRN</th>
+                <th className="right">Live Stock</th>
                 <th className="right">Rate</th>
                 <th className="right">Amount</th>
                 <th>Status</th>
@@ -139,14 +142,15 @@ export function PoSubRow({ poId }: { poId: number }) {
                     <td>
                       <div className="cell-code">{l.item_code}</div>
                       <div style={{ fontWeight: 600 }}>{l.item_description}</div>
-                      {l.item_specification && (
-                        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{l.item_specification}</div>
-                      )}
+                      <SpecCell spec={l.item_specification} itemCode={l.item_code} itemName={l.item_description} />
                     </td>
                     <td className="right num">{qty(l.po_qty)} {text(l.uom_code)}</td>
                     <td className="right num" style={{ color: 'var(--text-muted)' }}>{qty(l.received_qty)}</td>
                     <td className="right num" style={{ fontWeight: 700, color: isPending ? 'var(--warning-700)' : 'var(--text-muted)' }}>
                       {qty(l.open_pending_qty)} {text(l.uom_code)}
+                    </td>
+                    <td className="right num" style={{ color: 'var(--text-muted)' }}>
+                      {l.live_stock_qty != null ? `${qty(l.live_stock_qty)} ${text(l.uom_code)}`.trim() : '—'}
                     </td>
                     <td className="right num">{money(l.rate, 2)}</td>
                     <td className="right num cell-strong">{money(l.amount)}</td>
@@ -439,9 +443,7 @@ export function IndentSubRow({ indentId }: { indentId: number }) {
                     <td>
                       <div className="cell-code">{l.item_code}</div>
                       <div style={{ fontWeight: 600 }}>{l.item_description}</div>
-                      {l.item_specification && (
-                        <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{l.item_specification}</div>
-                      )}
+                      <SpecCell spec={l.item_specification} itemCode={l.item_code} itemName={l.item_description} />
                     </td>
                     <td style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
                       {[l.department_name, l.cost_centre_name].filter(Boolean).join(' · ') || '—'}
