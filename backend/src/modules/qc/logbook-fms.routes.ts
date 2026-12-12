@@ -106,7 +106,15 @@ router.get(
     const offParam = b.push(offset);
 
     const rows = await query<Record<string, unknown>>(
-      `SELECT l.*,
+      `SELECT l.id, l.source_tag, l.source_row_no, l.source_origin, l.material_type,
+              l.po_id, l.po_line_id, l.po_no, l.po_date, l.inspection_date,
+              l.supplier_id, l.supplier_name, l.customer_name, l.item_id, l.item_code, l.item_name,
+              l.po_qty, l.uom_code, l.invoice_no, l.expected_delivery_date, l.total_qty_received_date,
+              l.delivery_delay_days, l.otd_score_pct, l.total_received_qty, l.pending_qty, l.pending_qty_pct,
+              l.qty_score_pct, l.rejected_rework_qty, l.hold_qty, l.acceptable_qty, l.rejected_ppm,
+              l.rejection_pct, l.quality_score_pct, l.overall_score_pct, l.quality_status,
+              l.issue_remarks, l.month_code, l.sheet_overall_score_pct, l.sheet_pending_raw,
+              l.score_reconciled_diff, l.created_at, l.updated_at,
               COALESCE(tr.trips, '[]'::json) AS trips,
               COALESCE(tr.trip_count, 0)::int AS trip_count
          FROM qc_inward_logbook l
@@ -343,7 +351,20 @@ router.get(
     const offParam = b.push(offset);
 
     const rows = await query<Record<string, unknown>>(
-      `SELECT f.*,
+      `SELECT f.id, f.source_sno, f.source_origin, f.month_label, f.week_label, f.material_type,
+              f.grn_id, f.grn_line_id, f.qc_inspection_id, f.po_id, f.po_line_id,
+              f.grn_no, f.grn_date, f.supplier_id, f.supplier_name, f.bill_no, f.bill_date,
+              f.item_id, f.item_code, f.item_name, f.po_no, f.po_date, f.main_group,
+              f.order_qty, f.uom_code, f.base_qty, f.rate, f.received_qty,
+              f.tc_availability, f.sample_submitted_at, f.step2_status,
+              f.tc_verification_status, f.qc_inspected_at, f.qc_result,
+              f.qc_accepted_qty, f.qc_rejected_qty, f.qc_hold_qty,
+              f.abnormality_status, f.deviation_status, f.erp_final_status, f.erp_final_updated_at,
+              f.vehicle_status, f.vehicle_no, f.return_invoice_no, f.invoice_shared_to_store_status,
+              f.return_dispatch_status, f.returned_qty, f.sample_retention_date,
+              f.actual_disposal_date, f.disposal_status,
+              f.current_step, f.pending_with_role, f.overall_status, f.sla_due_at,
+              f.created_at, f.updated_at,
               COALESCE(qi.status, '') AS live_qc_status,
               (f.overall_status <> 'COMPLETED' AND f.sla_due_at IS NOT NULL AND f.sla_due_at < now()) AS is_overdue
          FROM inward_material_fms f

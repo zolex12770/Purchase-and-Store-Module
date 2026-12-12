@@ -669,14 +669,25 @@ export const purchaseIndentPlanner: TabPlanner = {
     }
     const lines = await txQuery<Record<string, unknown>>(
       q,
-      `SELECT l.line_no, COALESCE(i.item_code, l.item_code) AS item_code, l.item_description, COALESCE(l.approved_qty, l.indent_qty) AS qty,
+      `WITH indent_items AS (
+         SELECT DISTINCT item_id FROM purchase_indent_lines
+          WHERE indent_id = $1 AND approval_status IS DISTINCT FROM 'REJECTED' AND item_id IS NOT NULL
+       ),
+       pending_by_item AS MATERIALIZED (
+         SELECT b.item_id, COALESCE(SUM(b.open_pending_qty), 0) AS pending_grn_qty
+           FROM v_po_line_balance b
+          WHERE b.item_id IN (SELECT item_id FROM indent_items)
+          GROUP BY b.item_id
+       )
+       SELECT l.line_no, COALESCE(i.item_code, l.item_code) AS item_code, l.item_description, COALESCE(l.approved_qty, l.indent_qty) AS qty,
               l.item_specification, l.remarks, l.approval_status, l.is_closed, u.code AS uom, g.name AS main_group,
               i.live_stock_qty,
-              COALESCE((SELECT SUM(b.open_pending_qty) FROM v_po_line_balance b WHERE b.item_id = l.item_id), 0) AS pending_grn_qty
+              COALESCE(pbi.pending_grn_qty, 0) AS pending_grn_qty
          FROM purchase_indent_lines l
          LEFT JOIN items i ON i.id = l.item_id
          LEFT JOIN lookups u ON u.id = l.uom_id
          LEFT JOIN lookups g ON g.id = i.main_group_id
+         LEFT JOIN pending_by_item pbi ON pbi.item_id = l.item_id
         WHERE l.indent_id = $1 AND l.approval_status IS DISTINCT FROM 'REJECTED'
         ORDER BY l.line_no, l.id`,
       [Number(e.record_key)],

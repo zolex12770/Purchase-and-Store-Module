@@ -243,14 +243,13 @@ router.get(
               qi.rejection_reason, qi.next_action, qi.created_at, qi.updated_at,
               qi.decision_changed_at, qi.decision_changed_by_name, qi.decision_change_reason, qi.decision_change_count,
               gh.status AS grn_status, gh.financial_year AS grn_financial_year,
-              vpb.po_id, vpb.po_no, vpb.po_qty, vpb.pending_grn_qty AS po_pending_qty,
-              vpb.qc_accepted_qty AS po_qc_accepted_qty, vpb.qc_rejected_qty AS po_qc_rejected_qty,
-              vpb.qc_hold_qty AS po_qc_hold_qty,
+              pol.po_id, poh.po_no, pol.po_qty,
               (SELECT f.id FROM inward_material_fms f WHERE f.grn_line_id = qi.grn_line_id ORDER BY f.id DESC LIMIT 1) AS fms_id
          FROM qc_inspections qi
          JOIN grn_headers gh ON gh.id = qi.grn_id
          LEFT JOIN grn_lines gl ON gl.id = qi.grn_line_id
-         LEFT JOIN v_po_line_balance vpb ON vpb.po_line_id = gl.po_line_id
+         LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+         LEFT JOIN purchase_order_headers poh ON poh.id = pol.po_id
          ${b.where()}
         ORDER BY ${qcOrder}, qi.id DESC
         LIMIT ${limit} OFFSET ${offset}`,
