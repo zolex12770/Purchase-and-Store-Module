@@ -24,8 +24,11 @@ import { inwardGrnLine, adjustGrnLineStock, stockReceivedByGrnLine, type GrnLine
 import { toQty, dec } from '../../domain/money.js';
 import { toDateOnly } from '../../domain/numbering.js';
 import { CLOSED_QC_STATUS, refreshGrnQcStatus } from '../../domain/qc.js';
+import { recomputePoStatus, recomputePoClosure } from '../../domain/quantities.js';
 import { fyFilter } from '../../domain/list-filters.js';
 import { totalsByUom } from '../../domain/pending.js';
+import { syncQcDecisionToLogbookAndFms } from './logbook-fms-sync.js';
+import logbookFmsRoutes from './logbook-fms.routes.js';
 
 const router = Router();
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -230,13 +233,24 @@ router.get(
     const rows = await query(
       `SELECT qi.id, qi.grn_id, qi.grn_line_id, qi.grn_no, qi.item_id, qi.item_code,
               qi.item_name, qi.supplier_id, qi.supplier_name, qi.received_qty,
-              qi.accepted_qty, qi.rejected_qty, qi.uom_id, qi.uom_code, qi.status,
+              qi.accepted_qty, qi.rejected_qty, COALESCE(qi.hold_qty, 0) AS hold_qty,
+              COALESCE(qi.rework_qty, 0) AS rework_qty,
+              COALESCE(qi.inspection_report_url, '') AS inspection_report_url,
+              COALESCE(qi.issue_description, '') AS issue_description,
+              COALESCE(qi.abnormality_notes, '') AS abnormality_notes,
+              qi.uom_id, qi.uom_code, qi.status,
               qi.inspector_id, qi.inspector_name, qi.inspection_date, qi.remarks,
               qi.rejection_reason, qi.next_action, qi.created_at, qi.updated_at,
               qi.decision_changed_at, qi.decision_changed_by_name, qi.decision_change_reason, qi.decision_change_count,
-              gh.status AS grn_status, gh.financial_year AS grn_financial_year
+              gh.status AS grn_status, gh.financial_year AS grn_financial_year,
+              vpb.po_id, vpb.po_no, vpb.po_qty, vpb.pending_grn_qty AS po_pending_qty,
+              vpb.qc_accepted_qty AS po_qc_accepted_qty, vpb.qc_rejected_qty AS po_qc_rejected_qty,
+              vpb.qc_hold_qty AS po_qc_hold_qty,
+              (SELECT f.id FROM inward_material_fms f WHERE f.grn_line_id = qi.grn_line_id ORDER BY f.id DESC LIMIT 1) AS fms_id
          FROM qc_inspections qi
          JOIN grn_headers gh ON gh.id = qi.grn_id
+         LEFT JOIN grn_lines gl ON gl.id = qi.grn_line_id
+         LEFT JOIN v_po_line_balance vpb ON vpb.po_line_id = gl.po_line_id
          ${b.where()}
         ORDER BY ${qcOrder}, qi.id DESC
         LIMIT ${limit} OFFSET ${offset}`,
@@ -280,9 +294,13 @@ const decisionSchema = z.object({
   status: z.enum(['QC_PASSED', 'QC_FAILED', 'ACCEPTED_WITH_DEVIATION', 'ON_HOLD', 'QC_IN_PROGRESS']),
   acceptedQty: z.coerce.number().min(0, 'Accepted quantity cannot be negative.').default(0),
   rejectedQty: z.coerce.number().min(0, 'Rejected quantity cannot be negative.').default(0),
+  reworkQty: z.coerce.number().min(0).default(0),
   remarks: z.string().trim().max(1000).default(''),
   rejectionReason: z.string().trim().max(500).default(''),
   nextAction: z.string().trim().max(100).default(''),
+  inspectionReportUrl: z.string().trim().max(500).default(''),
+  issueDescription: z.string().trim().max(500).default(''),
+  abnormalityNotes: z.string().trim().max(1000).default(''),
 });
 
 router.post(
@@ -391,23 +409,32 @@ router.post(
       }
 
       // Update inspection record
+      const holdQtyVal = body.status === 'ON_HOLD' ? toQty(dec(received).minus(split)) : toQty(0);
+      const reworkQtyVal = toQty(body.reworkQty ?? 0);
       await tx.query(
         `UPDATE qc_inspections
             SET status = $2,
                 accepted_qty = $3,
                 rejected_qty = $4,
+                hold_qty = $10,
+                rework_qty = $11,
                 inspector_id = $5,
                 inspector_name = $6,
                 inspection_date = now(),
                 remarks = $7,
                 rejection_reason = $8,
                 next_action = $9,
+                inspection_report_url = CASE WHEN $12 = '' THEN inspection_report_url ELSE $12 END,
+                issue_description = CASE WHEN $13 = '' THEN issue_description ELSE $13 END,
+                abnormality_notes = CASE WHEN $14 = '' THEN abnormality_notes ELSE $14 END,
                 updated_at = now()
           WHERE id = $1`,
         [
           id, body.status, accepted, rejected,
           req.user!.id, req.user!.employeeName, body.remarks,
           body.rejectionReason, body.nextAction,
+          holdQtyVal, reworkQtyVal,
+          body.inspectionReportUrl ?? '', body.issueDescription ?? '', body.abnormalityNotes ?? '',
         ],
       );
 
@@ -473,6 +500,19 @@ router.post(
       }
 
       const overallQcStatus = await refreshGrnQcStatus(tx, qi.grn_id);
+
+      // Recompute PO status & closure immediately when QC decides (rejection/hold returns pending qty to PO)
+      const poLink = await txQueryOne<{ po_id: number }>(
+        tx,
+        `SELECT pol.po_id FROM grn_lines gl JOIN purchase_order_lines pol ON pol.id = gl.po_line_id WHERE gl.id = $1`,
+        [qi.grn_line_id],
+      );
+      if (poLink) {
+        await recomputePoStatus(tx, poLink.po_id);
+        await recomputePoClosure(tx, poLink.po_id, req.user!.id);
+      }
+
+      await syncQcDecisionToLogbookAndFms(tx, id, { id: req.user!.id, employeeName: req.user!.employeeName });
 
       await auditIn(tx, {
         actor: actorFrom(req),
@@ -641,20 +681,29 @@ router.post(
         stockMoved = true;
       }
 
+      const holdQtyVal2 = body.status === 'ON_HOLD' ? toQty(dec(received).minus(split)) : toQty(0);
       await tx.query(
         `UPDATE qc_inspections
-            SET status = $2, accepted_qty = $3, rejected_qty = $4,
+            SET status = $2, accepted_qty = $3, rejected_qty = $4, hold_qty = $11,
                 remarks = CASE WHEN $5 = '' THEN remarks ELSE $5 END,
                 rejection_reason = $6, next_action = CASE WHEN $7 = '' THEN next_action ELSE $7 END,
                 decision_changed_at = now(), decision_changed_by = $8, decision_changed_by_name = $9,
                 decision_change_reason = $10, decision_change_count = decision_change_count + 1, updated_at = now()
           WHERE id = $1`,
         [id, body.status, accepted, rejected, body.remarks, body.rejectionReason, body.nextAction,
-          req.user!.id, req.user!.employeeName, body.reason],
+          req.user!.id, req.user!.employeeName, body.reason, holdQtyVal2],
       );
       await tx.query('UPDATE grn_lines SET accepted_qty = $2, rejected_qty = $3, updated_at = now() WHERE id = $1',
         [qi.grn_line_id, isFinal ? accepted : null, isFinal ? rejected : null]);
       const overallQcStatus = await refreshGrnQcStatus(tx, qi.grn_id);
+      if (grnLine.po_line_id) {
+        const pol = await txQueryOne<{ po_id: number }>(tx, 'SELECT po_id FROM purchase_order_lines WHERE id = $1', [grnLine.po_line_id]);
+        if (pol) {
+          await recomputePoStatus(tx, pol.po_id);
+          await recomputePoClosure(tx, pol.po_id, req.user!.id);
+        }
+      }
+      await syncQcDecisionToLogbookAndFms(tx, id, { id: req.user!.id, employeeName: req.user!.employeeName });
       const after = (await stockReceivedByGrnLine(tx, qi.grn_id)).get(Number(qi.grn_line_id)) ?? '0';
 
       await auditIn(tx, {
@@ -680,5 +729,7 @@ router.post(
     });
   }),
 );
+
+router.use(logbookFmsRoutes);
 
 export default router;

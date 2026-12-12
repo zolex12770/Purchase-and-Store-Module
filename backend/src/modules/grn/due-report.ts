@@ -188,7 +188,9 @@ function relation(P: Params, today: string, typeMap: TypeMap): string {
            v.item_id, v.item_code, COALESCE(i.item_name, '') AS item_name, v.item_description, v.uom_id, u.code AS uom_code,
            v.po_qty, v.received_qty, v.open_pending_qty AS pending_grn_qty, v.open_pending_amount AS pending_amount, v.final_rate,
            v.gst_pct, ${openPendingGstSql('v')} AS pending_gst, ${openPendingTotalSql('v')} AS pending_total,
-           gr.accepted_qty, gr.rejected_qty, COALESCE(gr.grn_count, 0) AS grn_count,
+           v.gross_received_qty, v.qc_accepted_qty AS accepted_qty, v.qc_rejected_qty AS rejected_qty,
+           v.qc_hold_qty AS hold_qty, v.qc_pending_qty, v.replacement_received_qty,
+           COALESCE(gr.grn_count, 0) AS grn_count,
            gr.last_grn_no, gr.last_grn_id, gr.last_grn_d, gr.first_grn_d,
            v.delivery_date AS line_expected_d, poh.delivery_date AS po_expected_d,
            poh.additional_expected_date AS revised_expected_d,
@@ -291,7 +293,7 @@ const LINE_COLUMNS = `
   q.po_line_id, q.po_id, q.po_no, q.financial_year, to_char(q.po_d, 'YYYY-MM-DD') AS po_date, q.po_status, q.line_no, q.po_type_name,
   q.supplier_id, q.supplier_name, q.supplier_code,
   q.item_id, q.item_code, q.item_name, q.item_description, q.uom_code,
-  q.po_qty, q.received_qty, q.accepted_qty, q.rejected_qty,
+  q.po_qty, q.received_qty, q.gross_received_qty, q.accepted_qty, q.rejected_qty, q.hold_qty, q.qc_pending_qty, q.replacement_received_qty,
   -- Pending receivable: what an open line still awaits. A completed line awaits nothing; the balance
   -- a closed line or a short-closed order will never receive is shown apart (closed_balance_qty).
   CASE WHEN q.is_open THEN q.pending_grn_qty ELSE 0 END AS pending_grn_qty,
@@ -529,7 +531,7 @@ const EXPORT_COLUMNS: Record<DueView, ReportColumn[]> = {
     col('line_no', 'Line', 'int'), col('item_code', 'Item Code', 'code'), col('item_name', 'Item Name', 'text'),
     col('item_description', 'Item Description', 'text'), col('uom_code', 'UOM', 'uom'),
     col('po_qty', 'Ordered Qty', 'qty', true), col('received_qty', 'Received Qty (posted GRNs)', 'qty', true),
-    col('accepted_qty', 'Accepted Qty', 'qty'), col('rejected_qty', 'Rejected Qty', 'qty'),
+    col('accepted_qty', 'QC Accepted Qty', 'qty'), col('rejected_qty', 'QC Rejected Qty', 'qty'), col('hold_qty', 'QC Hold Qty', 'qty'),
     col('pending_grn_qty', 'Pending Receivable Qty', 'qty', true), col('pending_amount', 'Pending Value', 'money', true),
     col('line_status_text', 'Receipt Status', 'text'), col('closed_balance_qty', 'Closed Balance (not coming)', 'qty'),
     col('closed_reason', 'Close Reason', 'text'),
@@ -636,7 +638,7 @@ router.get(
     const notes = [
       'GRN Due Date: the PO line\'s expected date, else the PO\'s expected delivery date, else PO date + the item\'s lead time (Item Master). ' +
         'No supplier-specific lead time exists in the ERP. A line none of these dates is marked "No due date"; no date is assumed.',
-      'Pending Receivable Qty = Ordered − Received on POSTED GRNs (a cancelled GRN counts for nothing). Accepted / Rejected are shown for information; a rejected lot is not added back to the pending quantity.',
+      'Pending Receivable Qty = Ordered − Accepted Qty counted against the PO on POSTED GRNs (QC rejected and hold quantities return to pending; cancelled GRNs count for nothing).',
       'A partial receipt keeps the line pending. A PO is complete only when every line is received, closed or the order is short-closed.',
       `Pending lines by due-date source: PO line expected date ${sc.PO_LINE_EXPECTED_DATE}, PO expected date ${sc.PO_EXPECTED_DATE}, item lead time ${sc.ITEM_LEAD_TIME}, no due date ${sc.NONE}.`,
     ];

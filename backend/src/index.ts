@@ -23,6 +23,7 @@ import { startFmsWritebackScheduler, stopFmsWritebackScheduler } from './modules
 import { startPoDataScheduler, stopPoDataScheduler } from './modules/po-data-writeback/worker.js';
 import { startFmsCloseScheduler, stopFmsCloseScheduler } from './modules/fms-close/scheduler.js';
 import { startJobWorkScheduler, stopJobWorkScheduler } from './modules/job-work/scheduler.js';
+import { ensureHistoricalQcImported } from './modules/qc/logbook-fms-sync.js';
 
 const BANNER = `
   ███████╗ ██████╗ ██╗     ███████╗██╗  ██╗
@@ -108,6 +109,16 @@ async function bootstrap(): Promise<void> {
   startFmsCloseScheduler();
   // Spreadsheets [9, 11, 12, 13]: periodic Job Work 3-sheet ingest + replica spreadsheet mirror while Live Sync is ON.
   startJobWorkScheduler();
+
+  if (env.NODE_ENV !== 'test') {
+    setTimeout(() => {
+      void ensureHistoricalQcImported().then((res) => {
+        if (res && (res.logbookInserted > 0 || res.fmsInserted > 0)) {
+          logger.info(`QC Sheet Init: imported Logbook (+${res.logbookInserted} rows, +${res.logbookTripsInserted} trips), FMS (+${res.fmsInserted} rows)`);
+        }
+      }).catch((err) => logger.warn(`QC Sheet Init skipped/failed: ${err instanceof Error ? err.message : String(err)}`));
+    }, 5000);
+  }
 
   /* ── Graceful shutdown ─────────────────────────────────────────────────── */
   let shuttingDown = false;

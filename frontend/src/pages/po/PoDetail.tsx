@@ -70,6 +70,12 @@ interface PoLine {
   pending_grn_qty: string;
   /** Still to be received: 0 on a short-closed, cancelled or draft order and on a closed line (migration 031). */
   open_pending_qty: string;
+  gross_received_qty?: string;
+  qc_accepted_qty?: string;
+  qc_rejected_qty?: string;
+  qc_hold_qty?: string;
+  qc_pending_qty?: string;
+  replacement_received_qty?: string;
   rate: string;
   discount_pct: string;
   final_rate: string;
@@ -146,6 +152,12 @@ interface PoDoc {
   total_po_qty: string;
   total_received_qty: string;
   total_pending_qty: string;
+  gross_received_qty?: string;
+  qc_accepted_qty?: string;
+  qc_rejected_qty?: string;
+  qc_hold_qty?: string;
+  qc_pending_qty?: string;
+  replacement_received_qty?: string;
   total_amount: string;
   received_amount: string;
   pending_amount: string;
@@ -495,8 +507,22 @@ export default function PoDetail() {
         <>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 'var(--sp-3)', marginBottom: 'var(--sp-4)' }}>
         <StatTile label="PO quantity" value={qty(data.total_po_qty)} />
-        <StatTile label="Received" value={qty(data.total_received_qty)} tone="success" />
-        <StatTile label="Pending GRN" value={qty(data.total_pending_qty)} tone={Number(data.total_pending_qty) > 0 ? 'warning' : 'success'} />
+        <StatTile
+          label="Received (Accepted)"
+          value={qty(data.total_received_qty)}
+          sub={
+            Number(data.qc_rejected_qty ?? 0) > 0 || Number(data.qc_hold_qty ?? 0) > 0
+              ? `Gross ${qty(data.gross_received_qty ?? data.total_received_qty)} · Rej ${qty(data.qc_rejected_qty ?? 0)}${Number(data.qc_hold_qty ?? 0) > 0 ? ` · Hold ${qty(data.qc_hold_qty)}` : ''}`
+              : undefined
+          }
+          tone="success"
+        />
+        <StatTile
+          label="Pending GRN"
+          value={qty(data.total_pending_qty)}
+          sub={Number(data.replacement_received_qty ?? 0) > 0 ? `Replacement rcvd: ${qty(data.replacement_received_qty)}` : undefined}
+          tone={Number(data.total_pending_qty) > 0 ? 'warning' : 'success'}
+        />
         <StatTile label="Order value" value={money(data.total_amount)} sub={fx(data.total_amount) || undefined} />
         <StatTile label="Received value" value={money(data.received_amount)} sub={fx(data.received_amount) || undefined} tone="success" />
         <StatTile label="Pending value" value={money(data.pending_amount)} sub={fx(data.pending_amount) || undefined} tone={Number(data.pending_amount) > 0 ? 'warning' : 'default'} />
@@ -689,7 +715,15 @@ export default function PoDetail() {
                       <div>{money(l.gst_amount)}</div>
                       {hasForeign && <div style={{ fontSize: 'var(--text-2xs)' }}>{fx(l.gst_amount)}</div>}
                     </td>
-                    <td className="right num" style={{ color: 'var(--success-600)' }}>{qty(l.received_qty)}</td>
+                    <td className="right num" style={{ color: 'var(--success-600)' }}>
+                      <div>{qty(l.received_qty)}</div>
+                      {(Number(l.qc_rejected_qty ?? 0) > 0 || Number(l.qc_hold_qty ?? 0) > 0) && (
+                        <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--danger-600)' }}>
+                          {Number(l.qc_rejected_qty ?? 0) > 0 ? `Rej ${qty(l.qc_rejected_qty)}` : ''}
+                          {Number(l.qc_hold_qty ?? 0) > 0 ? ` Hold ${qty(l.qc_hold_qty)}` : ''}
+                        </div>
+                      )}
+                    </td>
                     {/* What the order still expects, as the tiles and the total below count it:
                         a short-closed order's lines said 6 pending under a total of 0. */}
                     <td className="right num" style={{ color: Number(l.open_pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>

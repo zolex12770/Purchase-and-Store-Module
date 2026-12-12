@@ -33,6 +33,7 @@ import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError }
 import { assertDateInFinancialYear } from '../../domain/financial-year.js';
 import { requireAnyPermission, requirePermission, hasPermission } from '../../auth/middleware.js';
 import { audit, auditIn, actorFrom } from '../../core/audit.js';
+import { syncGrnPostToLogbookAndFms } from '../qc/logbook-fms-sync.js';
 import { setHistoryReason } from '../../core/actor-context.js';
 import { amendReasonProblem, diffFields, diffLines } from '../../core/line-diff.js';
 import {
@@ -466,6 +467,8 @@ router.get(
               -- The item's own unit decides whole-number entry (lines F15), not the PO line's copy.
               iu.code AS item_uom_code,
               v.po_qty, v.received_qty, v.pending_grn_qty, v.open_pending_qty, v.open_pending_amount,
+              v.gross_received_qty, v.qc_accepted_qty, v.qc_rejected_qty, v.qc_hold_qty,
+              v.qc_pending_qty, v.replacement_received_qty,
               ${openPendingGstSql('v')} AS open_pending_gst_amount,
               ${openPendingTotalSql('v')} AS open_pending_total_amount,
               v.rate, v.discount_pct, v.final_rate, v.amount,
@@ -1093,6 +1096,8 @@ const grnLineSchema = z.object({
   qcRequired: z.boolean().optional(),
   /** Why a line whose item needs QC (Item Master) is received without it (domain/grn-qc-rule.ts). */
   qcOverrideReason: z.string().trim().max(300).nullable().optional(),
+  replacementForQcId: z.coerce.number().int().positive().nullable().optional(),
+  tcAvailability: z.string().trim().max(40).default(''),
 }).refine(
   (l) => l.acceptedQty == null || l.rejectedQty == null
     || Math.abs(Number(l.acceptedQty) + Number(l.rejectedQty) - Number(l.grnQty)) < 0.0005,
@@ -1540,8 +1545,8 @@ async function insertGrnLines(tx: Queryable, grnId: number, resolved: ResolvedLi
          (grn_id, line_no, po_line_id, item_id, item_code, item_description, item_specification,
           grn_qty, invoice_qty, uom_id, rate, accepted_qty, rejected_qty, receipt_location,
           batch_no, package_count, packing_type, expiry_date, label_count, label_qty, remarks, label_allocations, qc_required,
-          qc_override_reason, qc_override_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+          qc_override_reason, qc_override_by, replacement_for_qc_id, tc_availability)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
        RETURNING id`,
       [
         grnId, firstLineNo + i, r.poLineBalance ? line.poLineId : null, s.id, s.item_code, s.item_description, s.item_specification,
@@ -1562,6 +1567,8 @@ async function insertGrnLines(tx: Queryable, grnId: number, resolved: ResolvedLi
         effectiveQcRequired,
         waived ? r.qc!.waiverReason : null,
         waived ? r.qc!.waivedBy : null,
+        line.replacementForQcId ?? null,
+        line.tcAvailability ?? '',
       ],
     );
     ids.push(row!.id);
@@ -1711,6 +1718,7 @@ async function postGrn(
   const received = await receiveLines(tx, {
     id: grnId, grnNo: header.grn_no, grnDate: toDateOnly(header.grn_date), supplierId: header.supplier_id,
   }, lines, userId);
+  await syncGrnPostToLogbookAndFms(tx, grnId, userId);
   return { grnNo: header.grn_no, poIds: [...poIds], poStatuses, qcStatus, ...received };
 }
 
@@ -2414,6 +2422,7 @@ async function updatePostedGrn(
     );
 
     for (const poId of poIdsTouched) await recomputePoStatus(tx, poId);
+    await syncGrnPostToLogbookAndFms(tx, id, userId);
     // Corrected quantities alone (no new line) are checked here; the whole edit rolls back on a 409.
     await excess.gate.check(tx, overLines);
     const excessLog = grnExcessAudit(excess.gate.record(), req);

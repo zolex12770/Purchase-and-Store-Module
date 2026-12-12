@@ -10,7 +10,9 @@
  */
 import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
+import { InwardLogbookTab } from './InwardLogbookTab';
+import { InwardFmsTab } from './InwardFmsTab';
 import {
   ShieldCheck, CheckCircle2, XCircle, AlertTriangle, Clock, RotateCcw,
 } from 'lucide-react';
@@ -67,6 +69,11 @@ interface InspectionRow {
   decision_changed_by_name?: string | null;
   decision_change_reason?: string | null;
   decision_change_count?: number | null;
+  po_id?: number | null;
+  po_no?: string | null;
+  po_qty?: string | null;
+  po_pending_qty?: string | null;
+  hold_qty?: string | null;
 }
 
 interface QcStats {
@@ -110,6 +117,14 @@ export default function QcPage() {
   const { can } = useAuth();
   const toast = useToast();
   const qc = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const sectionTab = (searchParams.get('tab') === 'logbook' ? 'logbook' : searchParams.get('tab') === 'fms' ? 'fms' : 'queue') as 'queue' | 'logbook' | 'fms';
+  const setSectionTab = (tab: 'queue' | 'logbook' | 'fms') => {
+    const next = new URLSearchParams(searchParams);
+    if (tab === 'queue') next.delete('tab');
+    else next.set('tab', tab);
+    setSearchParams(next, { replace: true });
+  };
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
 
   const [activeTab, setActiveTab] = useState('');
@@ -246,11 +261,6 @@ export default function QcPage() {
       return;
     }
 
-    if ((decisionStatus === 'QC_FAILED' || rej > 0) && !rejectionReason.trim()) {
-      toast.error('Rejection reason is mandatory when items are rejected.');
-      return;
-    }
-
     if (changeMode) {
       const same = decisionStatus === inspectingItem.status
         && acc === Number(inspectingItem.accepted_qty || 0) && rej === Number(inspectingItem.rejected_qty || 0);
@@ -308,6 +318,11 @@ export default function QcPage() {
           <Link to={`/grn/${r.grn_id}`} className="cell-code font-medium" style={{ textDecoration: 'none' }}>
             {r.grn_no}
           </Link>
+          {r.po_no && (
+            <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-muted)' }}>
+              PO: {r.po_no}
+            </div>
+          )}
           {r.grn_financial_year && <div className="cell-muted">{fyLabel(r.grn_financial_year)}</div>}
         </div>
       ),
@@ -354,6 +369,9 @@ export default function QcPage() {
             <div style={{ color: 'var(--success-600)', fontWeight: 600 }}>{qty(r.accepted_qty)} pass</div>
             {Number(r.rejected_qty) > 0 && (
               <div style={{ color: 'var(--danger-600)' }}>{qty(r.rejected_qty)} rejected</div>
+            )}
+            {Number(r.hold_qty ?? 0) > 0 && (
+              <div style={{ color: 'var(--warning-700)' }}>{qty(r.hold_qty)} hold</div>
             )}
           </div>
         );
@@ -453,13 +471,32 @@ export default function QcPage() {
   return (
     <>
       <PageHeader
-        title="Quality Control (QC) Inspections"
-        subtitle="Mandatory material quality inspection prior to store ledger entry"
+        title="Quality Control (QC)"
+        subtitle="Inspection queue, New Inward Material Logbook (QC), and 11-step Inward Material FMS"
         breadcrumbs={[
           { label: 'Quality Control', to: '/qc' },
-          { label: 'Inspection Queue' },
+          { label: sectionTab === 'logbook' ? 'New Inward Material Logbook (QC)' : sectionTab === 'fms' ? 'Inward Material FMS' : 'Inspection Queue' },
         ]}
       />
+
+      <div style={{ marginBottom: 'var(--sp-4)' }}>
+        <Tabs
+          tabs={[
+            { key: 'queue', label: 'Inspection Queue', count: stats?.pending ?? undefined },
+            { key: 'logbook', label: 'New Inward Material Logbook (QC)' },
+            { key: 'fms', label: 'Inward Material FMS' },
+          ]}
+          active={sectionTab}
+          onChange={(k) => setSectionTab(k as 'queue' | 'logbook' | 'fms')}
+        />
+      </div>
+
+      {sectionTab === 'logbook' ? (
+        <InwardLogbookTab />
+      ) : sectionTab === 'fms' ? (
+        <InwardFmsTab />
+      ) : (
+        <>
 
       <div
         style={{
@@ -710,6 +747,8 @@ export default function QcPage() {
           ) : ''
         }
       />
+        </>
+      )}
     </>
   );
 }
