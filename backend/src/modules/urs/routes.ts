@@ -18,6 +18,7 @@ import { actorFrom } from '../../core/audit.js';
 import { AuthorizationError, NotFoundError, ValidationError } from '../../core/errors.js';
 import { expectedUpdatedAtSchema } from '../../domain/edit-version.js';
 import { sendDocumentHtml, sendDocumentPdf, sendDocumentXlsx } from '../documents/routes.js';
+import { kickVendorSelectionWriteback } from '../vendor-selection-writeback/worker.js';
 import { listAllowedMachines, machineScope } from './machines.js';
 import { machineCost } from './cost.js';
 import { ursRequiredForNewItems } from './new-item.js';
@@ -285,6 +286,7 @@ router.post(
       if (!mayEditPoUrs(req.user, p)) throw AuthorizationError('You may not fill the URS of this purchase order.');
       return (await upsertPoLineUrs(tx, poLineId!, { input, actor: actorFrom(req), scope, mode: 'create' })).id;
     });
+    kickVendorSelectionWriteback();
     sendCreated(res, await withSnapshot((tx) => loadUrsView(tx, id, req.user)));
   }),
 );
@@ -318,6 +320,7 @@ router.put(
       const scope = await machineScope(tx, req.user!);
       await updateUrsById(tx, id, { input, actor: actorFrom(req), scope, expectedUpdatedAt });
     });
+    kickVendorSelectionWriteback();
     sendOk(res, await withSnapshot((tx) => loadUrsView(tx, id, req.user)));
   }),
 );

@@ -72,6 +72,8 @@ import { machineForLine, machineParams } from '../indent/urs-lines.js';
 import { newOrderCurrency, editedOrderCurrency } from './order-currency.js'; // migration 150
 import { resolveLineVendors, savedVendorsOf, vendorParams, type LineVendors } from './line-vendors.js'; // migration 150
 import { poLinesUrsApplies } from '../urs/department.js';
+import { upsertVendorSelectionForPo } from '../vendor-selection-writeback/service.js';
+import { kickVendorSelectionWriteback } from '../vendor-selection-writeback/worker.js';
 import type { AuditActor } from '../../core/audit.js';
 import termsRoutes from '../terms/po-routes.js';
 import {
@@ -1457,9 +1459,12 @@ router.post(
         ...(excessLog.message ? { message: excessLog.message } : {}),
       });
 
+      await upsertVendorSelectionForPo(tx, header.id, userId);
+
       return header.id;
     });
 
+    kickVendorSelectionWriteback();
     sendCreated(res, await queryOne('SELECT * FROM purchase_order_headers WHERE id = $1', [id]));
   }),
 );
@@ -1791,6 +1796,7 @@ router.put(
           },
           message: `${amendReason ? `Amended after issue: ${amendReason}` : 'Changed after issue'}${excessLog.message ? ` | ${excessLog.message}` : ''}`,
         });
+        await upsertVendorSelectionForPo(tx, id, userId);
         return;
       }
 
@@ -1801,8 +1807,10 @@ router.put(
         after: { status, lineCount: body.lines.length, ...(terms.changed ? { terms: terms.rows.map(termSummary) } : {}), ...excessLog.after },
         ...(excessLog.message ? { message: excessLog.message } : {}),
       });
+      await upsertVendorSelectionForPo(tx, id, userId);
     });
 
+    kickVendorSelectionWriteback();
     sendOk(res, await queryOne('SELECT * FROM purchase_order_headers WHERE id = $1', [id]));
   }),
 );
@@ -1879,9 +1887,11 @@ router.post(
         actor: actorFrom(req), action: 'ISSUE', entity: 'purchase_order', entityId: id,
         entityLabel: po.po_no, before: { status: po.status }, after: { status: 'OPEN' },
       });
+      await upsertVendorSelectionForPo(tx, id, req.user!.id);
       return po.po_no;
     });
 
+    kickVendorSelectionWriteback();
     sendOk(res, { message: `Purchase order ${result} has been issued and is now open for receipt.` });
   }),
 );
@@ -2026,9 +2036,11 @@ router.post(
         entityLabel: po.po_no, before: { status: po.status }, after: { status: 'CANCELLED' },
         message: reason,
       });
+      await upsertVendorSelectionForPo(tx, id, req.user!.id);
       return po.po_no;
     });
 
+    kickVendorSelectionWriteback();
     sendOk(res, {
       message: `Purchase order ${result} has been cancelled. Any indent quantities it reserved are available again.`,
     });

@@ -52,6 +52,7 @@ import { machineScope, type MachineScope } from '../urs/machines.js';
 import { ursInputSchema, ursByIndentLine } from '../urs/service.js';
 import { indentLinesUrsApplies } from '../urs/department.js';
 import { assertIndentUrsComplete, machineForLine, machineParams, saveIndentLinesUrs } from './urs-lines.js';
+import { kickVendorSelectionWriteback } from '../vendor-selection-writeback/worker.js';
 
 const router = Router();
 
@@ -1212,6 +1213,7 @@ router.post(
 
     const created = await getIndentDocument(id, undefined, req.user);
     // The unclassified items accepted with a warning, for the form to show (owner rule 4).
+    kickVendorSelectionWriteback();
     sendCreated(res, { ...created, type_warnings: typeWarningsOf(warnings) });
   }),
 );
@@ -1568,6 +1570,7 @@ router.put(
       return typeCheck.warnings;
     });
 
+    kickVendorSelectionWriteback();
     const updated = await getIndentDocument(id, undefined, req.user);
     sendOk(res, { ...updated, type_warnings: typeWarningsOf(warnings) });
   }),

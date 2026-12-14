@@ -21,6 +21,7 @@ import { startWritebackScheduler, stopWritebackScheduler } from './modules/sheet
 import { startInventoryWritebackScheduler, stopInventoryWritebackScheduler } from './modules/inventory-writeback/worker.js';
 import { startFmsWritebackScheduler, stopFmsWritebackScheduler } from './modules/fms-writeback/worker.js';
 import { startPoDataScheduler, stopPoDataScheduler } from './modules/po-data-writeback/worker.js';
+import { startVendorSelectionScheduler, stopVendorSelectionScheduler } from './modules/vendor-selection-writeback/worker.js';
 import { startFmsCloseScheduler, stopFmsCloseScheduler } from './modules/fms-close/scheduler.js';
 import { startJobWorkScheduler, stopJobWorkScheduler } from './modules/job-work/scheduler.js';
 import { ensureHistoricalQcImported } from './modules/qc/logbook-fms-sync.js';
@@ -105,6 +106,7 @@ async function bootstrap(): Promise<void> {
   // Migration 105: ERP Indent/PO/GRN -> Purchase FMS / Store GRN (writes nothing until fms_writeback.enabled).
   startFmsWritebackScheduler();
   startPoDataScheduler();
+  startVendorSelectionScheduler();
   // p7/close (migration 115): Purchase FMS column BE = CLOSE -> indent line closed; only while fms_close.enabled.
   startFmsCloseScheduler();
   // Spreadsheets [9, 11, 12, 13]: periodic Job Work 3-sheet ingest + replica spreadsheet mirror while Live Sync is ON.
@@ -131,6 +133,7 @@ async function bootstrap(): Promise<void> {
     stopInventoryWritebackScheduler();
     stopFmsWritebackScheduler();
     stopPoDataScheduler();
+    stopVendorSelectionScheduler();
     stopFmsCloseScheduler();
     stopJobWorkScheduler();
   stopReplicaScheduler();

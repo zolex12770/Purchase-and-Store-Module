@@ -22,6 +22,7 @@ import { ConflictError, NotFoundError, ValidationError, type FieldIssue } from '
 import { env } from '../../config/env.js';
 import { assertUnchangedSince, expectedUpdatedAtSchema } from '../../domain/edit-version.js';
 import type { AuthUser } from '../../auth/middleware.js';
+import { upsertVendorSelectionFromUrs } from '../vendor-selection-writeback/service.js';
 import { machineScope, resolveMachine, type MachineScope } from './machines.js';
 import { ursItemSql, ursOutsideMaintenanceError } from './department.js';
 
@@ -570,6 +571,7 @@ async function saveUrs(q: Queryable, line: LineFacts, args: UrsSaveArgs): Promis
       after: auditShape(row!),
       message: `URS ${row!.urs_no} filled for ${line.itemCode} on ${what}.`,
     });
+    await upsertVendorSelectionFromUrs(q, id, args.actor.userId);
     return { id, ursNo: row!.urs_no, created: true, changed: true };
   }
 
@@ -616,6 +618,7 @@ async function saveUrs(q: Queryable, line: LineFacts, args: UrsSaveArgs): Promis
     after: auditShape(row),
     message: `URS ${row.urs_no} changed (${line.itemCode} on ${what}).`,
   });
+  await upsertVendorSelectionFromUrs(q, Number(row.id), args.actor.userId);
   return { id: Number(row.id), ursNo: row.urs_no, created: false, changed: true };
 }
 
