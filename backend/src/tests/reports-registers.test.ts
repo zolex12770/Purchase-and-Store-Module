@@ -114,13 +114,13 @@ afterAll(async () => {
 });
 
 describe('catalog', () => {
-  it('lists all 37 registers in three groups for a Super Admin', async () => {
+  it('lists all 38 registers in three groups for a Super Admin', async () => {
     const res = await get('/catalog');
     expect(res.status).toBe(200);
-    expect(res.body.data).toHaveLength(37);
-    expect(new Set(res.body.data.map((e: { key: string }) => e.key)).size).toBe(37);
+    expect(res.body.data).toHaveLength(38);
+    expect(new Set(res.body.data.map((e: { key: string }) => e.key)).size).toBe(38);
     const groups = Object.fromEntries(res.body.meta.groups.map((g: { key: string; total: number; visible: number }) => [g.key, [g.total, g.visible]]));
-    expect(groups).toEqual({ purchase: [9, 9], store: [12, 12], 'job-work': [16, 16] });
+    expect(groups).toEqual({ purchase: [10, 10], store: [12, 12], 'job-work': [16, 16] });
     for (const e of res.body.data) {
       expect(e.columns.length).toBeGreaterThan(0);
       expect(e.canExport).toBe(true);
@@ -224,7 +224,7 @@ describe('rights', () => {
     const res = await get('/catalog', viewerToken);
     expect(res.status).toBe(200);
     expect(res.body.data.map((e: { key: string }) => e.key).sort()).toEqual(['material-issue', 'requisition-pending', 'requisition-register']);
-    expect(res.body.meta.total).toBe(37);
+    expect(res.body.meta.total).toBe(38);
     expect(res.body.data.every((e: { canExport: boolean }) => !e.canExport)).toBe(true);
   });
 

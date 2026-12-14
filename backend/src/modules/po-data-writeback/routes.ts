@@ -8,6 +8,7 @@ import { asyncHandler, sendOk, validateBody } from '../../core/http.js';
 import { requirePermission } from '../../auth/middleware.js';
 import { audit, actorFrom } from '../../core/audit.js';
 import { poDataEnabled, setPoDataEnabled, readPoDataConfig, runPoDataPass, poDataStatus } from './worker.js';
+import { jobWorkFinalSupplierEnabled, jobWorkFinalSupplierStatus, readJobWorkFinalSupplierConfig, runJobWorkFinalSupplierPass } from '../job-work-writeback/worker.js';
 
 const router = Router();
 
@@ -45,6 +46,28 @@ router.post(
   asyncHandler(async (req, res) => {
     const { dryRun, force } = req.body as { dryRun: boolean; force: boolean };
     sendOk(res, await runPoDataPass({ dryRun, force, actor: actorFrom(req) }));
+  }),
+);
+
+router.get(
+  '/job-work-status',
+  requirePermission('sync.view'),
+  asyncHandler(async (_req, res) => {
+    sendOk(res, {
+      enabled: await jobWorkFinalSupplierEnabled(),
+      config: await readJobWorkFinalSupplierConfig(),
+      ...jobWorkFinalSupplierStatus(),
+    });
+  }),
+);
+
+router.post(
+  '/job-work-run',
+  requirePermission('sync.admin'),
+  validateBody(z.object({ dryRun: z.boolean().default(true), force: z.boolean().default(false) })),
+  asyncHandler(async (req, res) => {
+    const { dryRun, force } = req.body as { dryRun: boolean; force: boolean };
+    sendOk(res, await runJobWorkFinalSupplierPass({ dryRun, force, actor: actorFrom(req) }));
   }),
 );
 

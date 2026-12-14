@@ -65,6 +65,8 @@ export interface BuildContext {
   perms: ReadonlySet<string>;
   /** Job Work setting jobwork.overdue_days. */
   overdueDays: number;
+  /** Selected option filter values keyed by param (status, type, verified). */
+  options?: Record<string, string>;
 }
 
 export interface ReportFacts {

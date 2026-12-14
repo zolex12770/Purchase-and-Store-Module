@@ -435,7 +435,7 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
       ...(f.no_po ? [`${f.no_po.toLocaleString('en-IN')} of these ${total.toLocaleString('en-IN')} lines are not linked to a purchase order; their PO No shows as —.`] : []),
       ...notRecorded(f.no_challan, total, 'A challan number', 'not entered on the GRN'),
     ],
-    base: () => `
+    base: (ctx) => `
       SELECT gl.id, g.grn_no, g.financial_year, g.grn_date, gt.name AS grn_type, s.supplier_name, ${blank('s.gst_no')} AS supplier_gstin,
              ph.po_no, ${blank('g.challan_no')} AS challan_no, g.challan_date, ${blank('g.invoice_no')} AS invoice_no, g.invoice_date,
              ${blank('g.vehicle_no')} AS vehicle_no, gl.line_no, gl.item_code, gl.item_description,
@@ -457,8 +457,50 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
         LEFT JOIN LATERAL ${grnLineIndentSourcesSql('gl', 'ph.financial_year')} src ON TRUE
         LEFT JOIN lookups gt ON gt.id = g.grn_type_id
         LEFT JOIN lookups u ON u.id = gl.uom_id
-       -- a line removed from its GRN (migration 147) is not a receipt
-       WHERE gl.voided_at IS NULL`,
+       -- a line removed from its GRN (migration 147) is not a receipt; cancelled GRNs belong to Cancelled GRN Register
+       WHERE gl.voided_at IS NULL${ctx.options?.status ? '' : " AND g.status <> 'CANCELLED'"}`,
+  },
+  {
+    key: 'cancelled-grn-register',
+    group: 'purchase',
+    title: 'Cancelled GRN Register',
+    description: 'Audit register of cancelled goods receipt notes preserved for history (excluded from active inward register, stock, and pending PO calculations).',
+    source: 'grn_headers and grn_lines where status = CANCELLED, with cancelling user and PO link.',
+    ...GRN,
+    date: { label: 'GRN date', column: 'grn_date' },
+    search: ['grn_no', 'supplier_name', 'po_no', 'invoice_no', 'item_code', 'item_description', 'cancelled_by_name', 'cancel_reason'],
+    searchHint: 'GRN no, supplier, PO no, invoice no, item, cancelled by, cancellation reason',
+    columns: [
+      { key: 'grn_no', label: 'GRN No', type: 'code' },
+      { key: 'financial_year', label: 'FY', type: 'code' },
+      { key: 'grn_date', label: 'GRN Date', type: 'date' },
+      { key: 'supplier_name', label: 'Supplier', type: 'text' },
+      { key: 'po_no', label: 'PO No', type: 'code' },
+      { key: 'item_code', label: 'Item Code', type: 'code' },
+      { key: 'item_description', label: 'Item Description', type: 'text' },
+      { key: 'grn_qty', label: 'Qty', type: 'qty', unitKey: 'uom' },
+      { key: 'uom', label: 'UOM', type: 'uom' },
+      { key: 'cancelled_at', label: 'Cancellation Date', type: 'datetime' },
+      { key: 'cancelled_by_name', label: 'Cancelled By', type: 'text' },
+      { key: 'cancel_reason', label: 'Cancellation Reason', type: 'text' },
+      { key: 'status', label: 'Status', type: 'status' },
+    ],
+    orderBy: 'r.cancelled_at DESC NULLS LAST, r.grn_date DESC, r.grn_no DESC, r.line_no ASC, r.id DESC',
+    emptyNote: 'No cancelled GRNs in this period.',
+    base: () => `
+      SELECT gl.id, g.grn_no, g.financial_year, g.grn_date, s.supplier_name,
+             ph.po_no, gl.line_no, gl.item_code, gl.item_description,
+             gl.grn_qty, u.code AS uom, g.cancelled_at,
+             ${blank('uc.employee_name')} AS cancelled_by_name,
+             ${blank('g.cancel_reason')} AS cancel_reason, g.status
+        FROM grn_lines gl
+        JOIN grn_headers g ON g.id = gl.grn_id
+        LEFT JOIN suppliers s ON s.id = g.supplier_id
+        LEFT JOIN users uc ON uc.id = g.cancelled_by
+        LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+        LEFT JOIN purchase_order_headers ph ON ph.id = COALESCE(pol.po_id, g.po_id)
+        LEFT JOIN lookups u ON u.id = gl.uom_id
+       WHERE gl.voided_at IS NULL AND g.status = 'CANCELLED'`,
   },
   {
     key: 'grn-pending-qc',

@@ -157,9 +157,13 @@ export const GRN_FROM = `
   JOIN suppliers s ON s.id = g.supplier_id
   LEFT JOIN lookups gt ON gt.id = g.grn_type_id`;
 
-export function buildGrnFilter(q: GrnListFilter): SqlBuilder {
+export function buildGrnFilter(q: GrnListFilter, opts?: { includeCancelled?: boolean }): SqlBuilder {
   const b = new SqlBuilder();
   b.addIn('g.status', q.status);
+  // Cancelled GRNs belong strictly to the Cancelled tab/view, never active register lists, KPIs or default exports.
+  if (!opts?.includeCancelled && !q.status?.length) {
+    b.addRaw("g.status <> 'CANCELLED'");
+  }
   b.addIn('g.qc_status', q.qcStatus);
   b.addIn('g.supplier_id', q.supplierId);
   // poId is matched below through the header OR the lines: a plain header match here
@@ -279,13 +283,14 @@ router.get(
     const rows = await query(
       `SELECT g.id, g.grn_no, g.financial_year, g.grn_date, g.grn_time, g.status, g.qc_status, g.invoice_no, g.invoice_date,
               g.challan_no, g.challan_date, g.vehicle_no, g.transporter_name, g.lr_no, g.remarks, g.posted_at,
+              g.cancelled_at, g.cancel_reason, uc.employee_name AS cancelled_by_name,
               g.grn_type_id, gt.name AS grn_type_name,
               g.po_id, p.po_no, p.financial_year AS po_financial_year, p.po_date, p.status AS po_status,
               g.supplier_id, s.supplier_name, s.supplier_code,
               u.employee_name AS received_by_name,
               g.requester_user_id,
               COALESCE(u_req.employee_name, g.requester_name) AS requester_name,
-              agg.line_count, agg.total_qty, agg.total_amount,
+              agg.line_count, agg.total_qty, agg.total_amount, agg.items_summary,
               (EXISTS (SELECT 1 FROM grn_lines l WHERE l.grn_id = g.id AND l.po_line_id IS NOT NULL)) AS is_po_based,
               -- p8: a PO of another FY than the GRN's carries its FY, so two POs with one number stay two.
               (SELECT string_agg(DISTINCT poh.po_no || CASE WHEN poh.financial_year <> g.financial_year
@@ -296,11 +301,14 @@ router.get(
          ${GRN_FROM}
          LEFT JOIN users u ON u.id = g.received_by_user_id
          LEFT JOIN users u_req ON u_req.id = g.requester_user_id
+         LEFT JOIN users uc ON uc.id = g.cancelled_by
          LEFT JOIN (
            SELECT gl.grn_id, COUNT(*)::int AS line_count,
-                  SUM(gl.grn_qty) AS total_qty, SUM(${grnLineTotalSql('gl', 'pol')}) AS total_amount
+                  SUM(gl.grn_qty) AS total_qty, SUM(${grnLineTotalSql('gl', 'pol')}) AS total_amount,
+                  string_agg(gl.item_code || ' — ' || gl.item_description || ' (' || ROUND(gl.grn_qty, 4)::text || COALESCE(' ' || lu.code, '') || ')', '; ' ORDER BY gl.line_no, gl.id) AS items_summary
              FROM grn_lines gl
              LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
+             LEFT JOIN lookups lu ON lu.id = gl.uom_id
             WHERE gl.voided_at IS NULL
             GROUP BY gl.grn_id
          ) agg ON agg.grn_id = g.id
@@ -319,7 +327,7 @@ router.get(
     );
     for (const r of rows) r.uom_totals = rowUom.get(Number(r.id)) ?? [];
 
-    const cb = buildGrnFilter({ ...q, status: undefined });
+    const cb = buildGrnFilter({ ...q, status: undefined }, { includeCancelled: true });
     const counts = await query<{ status: string; n: string }>(
       `SELECT g.status, COUNT(*) AS n ${GRN_FROM} ${cb.where()} GROUP BY g.status`,
       cb.params,

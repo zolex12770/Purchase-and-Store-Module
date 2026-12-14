@@ -19,7 +19,7 @@ import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal'
 import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { GrnSubRow } from '../../components/DocumentSubRows';
 import { StatTile, StatGrid, LineScopeNote } from '../../components/KpiCard';
-import { money, qty, formatDate, count, text } from '../../lib/format';
+import { money, qty, formatDate, formatDateTime, count, text } from '../../lib/format';
 import { formatUomTotals, formatUomTooltip, type UomTotalRow } from '../../lib/uomFormat';
 import { useLookups } from '../../lib/masters';
 import { useFinancialYears, fyLabel } from '../../lib/financialYear';
@@ -51,12 +51,16 @@ interface GrnRow {
   line_count: number | null;
   total_qty: string | null;
   total_amount: string | null;
+  items_summary?: string | null;
+  cancelled_at?: string | null;
+  cancel_reason?: string | null;
+  cancelled_by_name?: string | null;
   remarks: string;
   uom_totals?: UomTotalRow[];
 }
 
 const STATUS_TABS = [
-  { key: '', label: 'All' },
+  { key: '', label: 'All Active' },
   { key: 'DRAFT', label: 'Draft' },
   { key: 'POSTED', label: 'Posted' },
   { key: 'CANCELLED', label: 'Cancelled' },
@@ -112,7 +116,8 @@ export default function GrnList() {
   });
 
   const counts = list.data?.meta.statusCounts ?? {};
-  const totalAll = Object.values(counts).reduce((a, b) => a + b, 0);
+  // All Active excludes CANCELLED GRNs so the active register badge reflects valid Draft + Posted GRNs only.
+  const totalAll = Object.entries(counts).filter(([k]) => k !== 'CANCELLED').reduce((a, [, b]) => a + b, 0);
   const totals = list.data?.meta.totals;
   const qcCount = (code: string) => totals?.qcStatusCounts?.[code] ?? 0;
   const pendingQcDetail = [
@@ -176,6 +181,12 @@ export default function GrnList() {
     { key: 'lines', header: 'Lines', align: 'right', render: (r) => <span className="num">{count(r.line_count ?? 0)}</span> },
     { key: 'qty', header: 'GRN Qty', align: 'right', render: (r) => <span className="num cell-strong" title={formatUomTooltip(r.uom_totals, 'qty')}>{r.uom_totals?.length ? formatUomTotals(r.uom_totals, 'qty') : qty(r.total_qty ?? 0)}</span> },
     { key: 'value', header: 'Value', align: 'right', render: (r) => <span className="num">{money(r.total_amount ?? 0)}</span> },
+    ...(activeStatus === 'CANCELLED' ? [
+      { key: 'itemsSummary', header: 'Item Details', render: (r: GrnRow) => <div style={{ maxWidth: 280 }} className="cell-muted truncate" title={r.items_summary ?? ''}>{text(r.items_summary)}</div> },
+      { key: 'cancelledAt', header: 'Cancellation Date', render: (r: GrnRow) => <span className="cell-muted">{r.cancelled_at ? formatDateTime(r.cancelled_at) : '—'}</span> },
+      { key: 'cancelledBy', header: 'Cancelled By', render: (r: GrnRow) => <span className="cell-muted">{text(r.cancelled_by_name)}</span> },
+      { key: 'cancelReason', header: 'Cancellation Reason', render: (r: GrnRow) => <div style={{ maxWidth: 240 }} title={r.cancel_reason ?? ''}>{text(r.cancel_reason)}</div> },
+    ] as Column<GrnRow>[] : []),
     { key: 'status', header: 'Status', sortKey: 'status', align: 'center', render: (r) => <StatusBadge status={r.status} /> },
     { key: 'postatus', header: 'PO Status', align: 'center', optional: true, render: (r) => (r.po_status ? <StatusBadge status={r.po_status} /> : <span className="cell-faint">—</span>) },
     {

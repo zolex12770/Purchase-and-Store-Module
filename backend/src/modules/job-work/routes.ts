@@ -35,6 +35,7 @@ import {
 import {
   exclusiveJobWorkSync, jobWorkSchedulerStatus, scheduleJobWorkReplicaMirror,
 } from './scheduler.js';
+import { scheduleJobWorkFinalSupplierPass } from '../job-work-writeback/worker.js';
 import {
   nextJobWorkNumber, overdueDays, receiptTolerancePct, loadSupplier, loadItem,
   KPI_DEFS, kpiDef, kpiWhere, computeKpis, MODULE_VIEW, MODULE_SEARCH, MODULE_SORT, DEFAULT_SORT,
@@ -392,6 +393,7 @@ router.post(
       return row!;
     });
     invalidateDashboard();
+    scheduleJobWorkFinalSupplierPass();
     sendCreated(res, created);
   }),
 );
@@ -495,6 +497,7 @@ router.post(
       return { ...row!, pending_base_after: pendingAfter, base_uom: base };
     });
     invalidateDashboard();
+    scheduleJobWorkFinalSupplierPass();
     sendCreated(res, created);
   }),
 );
@@ -795,6 +798,7 @@ router.post(
       return row!;
     });
     invalidateDashboard();
+    scheduleJobWorkFinalSupplierPass();
     sendCreated(res, created);
   }),
 );
@@ -1015,6 +1019,7 @@ router.post(
       return row!;
     });
     invalidateDashboard();
+    scheduleJobWorkFinalSupplierPass();
     sendCreated(res, created);
   }),
 );

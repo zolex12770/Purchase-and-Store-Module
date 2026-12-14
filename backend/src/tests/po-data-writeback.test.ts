@@ -152,6 +152,29 @@ describe('P.O Data planner', () => {
     expect(planPoData(t.values, t.formulas, [erp({})]).headerProblems.join(' ')).toMatch(/GRN No\./);
   });
 
+  it('matches case-insensitive "Supplier name" header, ignores trailing Sr. No.-only rows, and zeros unpaid cancelled GRNs', () => {
+    const rows = [
+      full(1, { 'GRN No.': 'ZG/RM/0001' }),
+      sheetRow(2, {}),
+      sheetRow(3, {}),
+    ];
+    const t = tab(rows);
+    // Live sheet uses lowercase "Supplier name" and pre-filled '=B...+1' formulas in Sr. No.
+    t.values[0]![C['Supplier Name']!] = 'Supplier name';
+    t.formulas[2]![C['Sr. No.']!] = '=B2+1';
+    t.formulas[3]![C['Sr. No.']!] = '=B3+1';
+
+    const cancelledKey = rowKey('ZG/RM/0001', 'RM001', 'Copper Rod');
+    const p = planPoData(t.values, t.formulas, [erp({ grnNo: 'ZG/RM/0002', itemCode: 'RM001', recQty: 5 })], {
+      cancelledKeys: new Set([cancelledKey]),
+    });
+    expect(p.headerProblems).toEqual([]);
+    expect(p.lastRow).toBe(2);
+    expect(p.appendAt).toBe(3);
+    expect(p.updates).toEqual([{ row: 2, col: C['Rec. Qty']!, value: 0, header: 'Rec. Qty' }]);
+    expect(p.appends).toHaveLength(1);
+  });
+
   it('formula shifting and ranges', () => {
     expect(shiftFormula('=IF(O5>0,O5*R5,"")+$B$5+SUM(A1:A5)', 5, 9)).toBe('=IF(O9>0,O9*R9,"")+$B$5+SUM(A1:A9)');
     expect(updateRanges('P.O Data', [{ row: 4, col: 2, value: 'a', header: '' }, { row: 5, col: 2, value: 'b', header: '' }, { row: 9, col: 2, value: 'c', header: '' }]))

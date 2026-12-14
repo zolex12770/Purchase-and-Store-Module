@@ -272,6 +272,7 @@ export function compileReport(def: ReportDef, f: ReportFilter, perms: ReadonlySe
   const ctx: BuildContext = {
     p, range, from: f.from, to: f.to, perms, overdueDays,
     periodDays: f.from && f.to ? daysBetween(f.from, f.to) : undefined,
+    options: f.options,
   };
   const base = def.base(ctx);
 

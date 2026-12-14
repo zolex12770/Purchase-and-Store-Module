@@ -65,7 +65,9 @@ export const REGISTER_GAP = 50;
 
 export interface PlanOptions {
   /** Today's ERP rows only for this financial year's GRNs are passed in by the caller. */
-  sheetTitle: string;
+  sheetTitle?: string;
+  /** Cancelled GRN line keys (`rowKey(...)`) whose active sheet `Rec. Qty` should be zeroed when unpaid. */
+  cancelledKeys?: ReadonlySet<string>;
 }
 
 export interface CellUpdate { row: number; col: number; value: Cell; header: string }
@@ -153,12 +155,14 @@ function sameValue(sheet: Cell, desired: Cell, kind: 'num' | 'date' | 'pct' | 't
  * @param values  the tab as UNFORMATTED_VALUE (dates as serial numbers), row 1 = header
  * @param formulas the same rows as FORMULA (only used to know which cells hold a formula, and to copy them)
  */
-export function planPoData(values: Cell[][], formulas: Cell[][], erp: ErpPoDataRow[]): PoDataPlan {
+export function planPoData(values: Cell[][], formulas: Cell[][], erp: ErpPoDataRow[], opts?: PlanOptions): PoDataPlan {
   const header = (values[0] ?? []).map((h) => String(h ?? '').trim());
+  const normHdr = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const headerNorm = header.map(normHdr);
   const col = {} as Record<HKey, number>;
   const headerProblems: string[] = [];
   for (const [k, name] of Object.entries(H) as Array<[HKey, string]>) {
-    const i = header.indexOf(name);
+    const i = headerNorm.indexOf(normHdr(name));
     if (i < 0) headerProblems.push(`Header "${name}" not found in row 1.`);
     col[k] = i;
   }
@@ -168,9 +172,20 @@ export function planPoData(values: Cell[][], formulas: Cell[][], erp: ErpPoDataR
   };
   if (headerProblems.length) return empty;
   const lastCol = Math.max(...Object.values(col));
+  const paymentDateCol = headerNorm.indexOf('payment date');
 
-  // The register: from row 2 until REGISTER_GAP consecutive rows with nothing in columns B..lastCol.
-  const filled = (r: number) => (values[r - 1] ?? []).slice(1, lastCol + 1).some((v) => !isBlank(v));
+  const formulaSet = new Set(FORMULA_COLUMNS.map((k) => col[k]));
+  // Ignore trailing Sr. No. cells (formula '=B...+1' or pre-numbered integers) and formula-only columns when finding the register end.
+  const filled = (r: number) => {
+    const row = values[r - 1] ?? [];
+    for (let c = 1; c <= lastCol; c += 1) {
+      if (isBlank(row[c])) continue;
+      if (c === col.srNo) continue;
+      if (formulaSet.has(c) && isFormula(formulas[r - 1]?.[c] ?? row[c])) continue;
+      return true;
+    }
+    return false;
+  };
   let lastRow = 1; let gap = 0; let nextBlockRow: number | null = null;
   for (let r = 2; r <= values.length; r += 1) {
     if (filled(r)) {
@@ -275,8 +290,24 @@ export function planPoData(values: Cell[][], formulas: Cell[][], erp: ErpPoDataR
   let sheetOnly = 0; let sheetDuplicates = 0;
   for (const [k, rows] of byKey) {
     const n = used.get(k) ?? 0;
-    if (n === 0) sheetOnly += rows.length;
-    else sheetDuplicates += rows.length - n;
+    if (n === 0) {
+      sheetOnly += rows.length;
+      if (opts?.cancelledKeys?.has(k)) {
+        for (const r of rows) {
+          if (
+            (paymentDateCol < 0 || isBlank(cell(r, paymentDateCol)))
+            && !isBlank(cell(r, col.recQty))
+            && Number(cell(r, col.recQty)) !== 0
+            && !isFormula(fcell(r, col.recQty))
+          ) {
+            updates.push({ row: r, col: col.recQty, value: 0, header: H.recQty });
+            updatesByColumn[H.recQty] = (updatesByColumn[H.recQty] ?? 0) + 1;
+          }
+        }
+      }
+    } else {
+      sheetDuplicates += rows.length - n;
+    }
   }
 
   // Appended rows: formulas from the nearest register row above that has one in that column.
@@ -306,7 +337,8 @@ export function planPoData(values: Cell[][], formulas: Cell[][], erp: ErpPoDataR
     const r = appendAt + i;
     const row: Cell[] = new Array(lastCol).fill(''); // columns B..lastCol (index c -> c - 1)
     const put = (k: HKey, v: Cell) => { if (col[k] >= 1) row[col[k] - 1] = v ?? ''; };
-    put('srNo', r - 1);
+    const existingSrFormula = fcell(r, col.srNo);
+    put('srNo', isFormula(existingSrFormula) ? existingSrFormula : r - 1);
     put('indentNo', e.indentNos ? asText(e.indentNos) : (e.poNo ? '' : 'Direct'));
     put('indentDate', sheetDate(e.indentDate));
     put('itemCode', asText(e.itemCode));

@@ -19,8 +19,9 @@ import { logger } from '../../core/logger.js';
 import { audit, SYSTEM_ACTOR, type AuditActor } from '../../core/audit.js';
 import { grnEffectiveRateSql } from '../../domain/grn-value.js';
 import { createGoogleFmsClient, a1Tab, type FmsSheetsClient } from '../fms-writeback/client.js';
+import { jobWorkFinalSupplierEnabled, runJobWorkFinalSupplierPass } from '../job-work-writeback/worker.js';
 import { spreadsheetRefusal } from '../fms-writeback/config.js';
-import { planPoData, updateRanges, colLetter, type Cell, type ErpPoDataRow, type PoDataPlan } from './plan.js';
+import { planPoData, rowKey, updateRanges, colLetter, type Cell, type ErpPoDataRow, type PoDataPlan } from './plan.js';
 
 export const LIVE_PO_DATA_SPREADSHEET_ID = '1i6EpG-XYGHDnAw3Vdg-tF3QQmL9iYvXAtGwspStxV5E';
 
@@ -130,14 +131,25 @@ let google: FmsSheetsClient | null = null;
 export function setPoDataClient(c: FmsSheetsClient | null): void { injected = c; }
 const client = (): FmsSheetsClient => injected ?? (google ??= createGoogleFmsClient({ maxPerMinute: 8 }));
 
+async function projectCancelledPoDataKeys(financialYear: string): Promise<Set<string>> {
+  const rows = await query<{ grn_no: string; item_code: string | null; item_description: string | null }>(
+    `SELECT g.grn_no, gl.item_code, gl.item_description
+       FROM grn_headers g
+       JOIN grn_lines gl ON gl.grn_id = g.id AND gl.voided_at IS NULL
+      WHERE g.financial_year = $1 AND g.status = 'CANCELLED'`,
+    [financialYear],
+  );
+  return new Set(rows.map((r) => rowKey(r.grn_no, r.item_code ?? '', r.item_description ?? '')));
+}
+
 async function readTab(c: FmsSheetsClient, cfg: PoDataConfig, lastRowHint?: number): Promise<{ values: Cell[][]; formulas: Cell[][] }> {
   const t = a1Tab(cfg.tab);
-  const [values] = await c.batchGet(cfg.spreadsheetId, [`${t}!A1:AZ`], 'UNFORMATTED_VALUE');
-  // Formulas only for the register (the tab holds a large separate block below it).
-  const plan = planPoData(values as Cell[][], [], []);
-  const upTo = Math.max(lastRowHint ?? 0, plan.lastRow) + 1;
-  const [formulas] = await c.batchGet(cfg.spreadsheetId, [`${t}!A1:AZ${upTo}`], 'FORMULA');
-  return { values: values as Cell[][], formulas: formulas as Cell[][] };
+  const upTo = lastRowHint && lastRowHint > 0 ? lastRowHint + 10 : null;
+  const range = upTo ? `${t}!A1:AZ${upTo}` : `${t}!A1:AZ`;
+  // Read FORMULA in a single call (~2s): returns serial dates & literal values without triggering a 60s full-sheet formula recalculation timeout.
+  const [formulas] = await c.batchGet(cfg.spreadsheetId, [range], 'FORMULA');
+  const rows = formulas as Cell[][];
+  return { values: rows, formulas: rows };
 }
 
 let running: Promise<PoDataPassResult> | null = null;
@@ -163,10 +175,13 @@ async function pass(opts: { dryRun?: boolean; force?: boolean; actor?: AuditActo
   if (refusal) return done({ ...base, refused: refusal });
   try {
     const c = client();
-    await c.reserve?.(4);
-    const erp = await projectPoData(cfg.financialYear);
+    await c.reserve?.(3);
+    const [erp, cancelledKeys] = await Promise.all([
+      projectPoData(cfg.financialYear),
+      projectCancelledPoDataKeys(cfg.financialYear),
+    ]);
     const { values, formulas } = await readTab(c, cfg);
-    const plan: PoDataPlan = planPoData(values, formulas, erp);
+    const plan: PoDataPlan = planPoData(values, formulas, erp, { cancelledKeys });
     const r: PoDataPassResult = {
       ...base, erpRows: erp.length, registerRows: Math.max(0, plan.lastRow - 1), matched: plan.matched,
       cellsPlanned: plan.updates.length, updatesByColumn: plan.updatesByColumn, sheetOnly: plan.sheetOnly,
@@ -200,7 +215,7 @@ async function pass(opts: { dryRun?: boolean; force?: boolean; actor?: AuditActo
 
     // Read back and plan again: verified when nothing is left to change and every new row is found.
     const back = await readTab(c, cfg, lastAppendRow);
-    const again = planPoData(back.values, back.formulas, erp);
+    const again = planPoData(back.values, back.formulas, erp, { cancelledKeys });
     const verify = { checked: true, remainingUpdates: again.updates.length, remainingAppends: again.appends.length, verified: again.updates.length === 0 && again.appends.length === 0 };
     const result: PoDataPassResult = { ...r, ok: verify.verified, rowsAppended: plan.appends.length, verify };
     if (plan.updates.length || plan.appends.length) {
@@ -233,6 +248,9 @@ export async function poDataTick(): Promise<void> {
     if (Date.now() - lastTickAt < cfg.intervalMinutes * 60_000) return;
     lastTickAt = Date.now();
     await runPoDataPass();
+    if (await jobWorkFinalSupplierEnabled()) {
+      await runJobWorkFinalSupplierPass();
+    }
   } catch (err) {
     logger.error('P.O Data write-back tick failed', { error: err instanceof Error ? err.message : String(err) });
   }
