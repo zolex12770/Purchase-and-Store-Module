@@ -34,6 +34,7 @@ import { assertDateInFinancialYear } from '../../domain/financial-year.js';
 import { requireAnyPermission, requirePermission, hasPermission } from '../../auth/middleware.js';
 import { audit, auditIn, actorFrom } from '../../core/audit.js';
 import { syncGrnPostToLogbookAndFms } from '../qc/logbook-fms-sync.js';
+import { kickImportedItemsSync } from '../imported-items/sync.js';
 import { setHistoryReason } from '../../core/actor-context.js';
 import { amendReasonProblem, diffFields, diffLines } from '../../core/line-diff.js';
 import {
@@ -1945,6 +1946,7 @@ router.post(
       return header.id;
     });
 
+    kickImportedItemsSync();
     sendCreated(res, await queryOne('SELECT * FROM grn_headers WHERE id = $1', [id]));
   }),
 );
@@ -2633,6 +2635,7 @@ router.post(
       return { grnNo: grn.grn_no, poStatuses: posted.poStatuses, qcStatus: posted.qcStatus, heldForQc: posted.heldForQc };
     });
 
+    kickImportedItemsSync();
     sendOk(res, {
       ...result,
       message: (result.poStatuses.length > 0

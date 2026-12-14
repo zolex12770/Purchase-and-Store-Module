@@ -60,6 +60,7 @@ const RackManagementPage  = lazy(() => import('./pages/rack/RackManagementPage')
 const LossDestructionPage = lazy(() => import('./pages/loss-destruction/LossDestructionPage'));
 // p2-fmsrecon
 const FmsReconciliationPage = lazy(() => import('./pages/inventory/FmsReconciliationPage'));
+const ImportedItemsTrackerPage = lazy(() => import('./pages/imported-items/ImportedItemsTrackerPage'));
 const QcPage              = lazy(() => import('./pages/qc/QcPage'));
 const JobWorkPage         = lazy(() => import('./pages/job-work/JobWorkPage'));
 const DocumentsPage       = lazy(() => import('./pages/documents/DocumentsPage')); // p2-docs
@@ -284,6 +285,7 @@ export default function App() {
                 <Route path="/loss-destruction" element={guard('loss_destruction.view', <LossDestructionPage />)} />
                 {/* p2-fmsrecon */}
                 <Route path="/inventory/fms-reconciliation" element={guardScreen('/inventory/fms-reconciliation', <FmsReconciliationPage />)} />
+                <Route path="/inventory/imported-items" element={guardScreen('/inventory', <ImportedItemsTrackerPage />)} />
                 <Route path="/inventory/auto-indent" element={<Navigate to="/inventory?tab=auto-indent" replace />} />
 
                 <Route path="/qc" element={guard('qc.view', <QcPage />)} />

@@ -54,6 +54,7 @@ import inventoryRoutes from './modules/inventory/routes.js';
 import nrgpRoutes from './modules/nrgp/routes.js';
 import rackRoutes from './modules/rack/routes.js';
 import lossDestructionRoutes from './modules/loss-destruction/routes.js';
+import importedItemsRoutes from './modules/imported-items/routes.js';
 // p2-fmsrecon: read-only Inventory FMS Reconciliation (inventory.view; export inventory.export)
 import fmsReconRoutes from './modules/inventory/fms-recon.routes.js';
 import dataManagementRoutes from './modules/admin/data-management.routes.js';
@@ -274,6 +275,7 @@ export function createApp(): Express {
   guarded.use('/nrgp', nrgpRoutes);
   guarded.use('/racks', rackRoutes);
   guarded.use('/loss-destruction', lossDestructionRoutes);
+  guarded.use('/imported-items', importedItemsRoutes);
   // Read-only integrity report (system.admin): before the data-management router so its
   // paths never reach that router's handlers.
   // p7-del (owner directive 3-Dec, item 7): Admin-only permanent delete of documents, with dependency guard,

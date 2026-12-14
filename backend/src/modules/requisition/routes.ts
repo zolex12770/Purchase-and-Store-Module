@@ -33,6 +33,7 @@ import { expectedUpdatedAtSchema, assertUnchangedSince } from '../../domain/edit
 import { issueRequisitionLine, reverseRequisitionIssueLine, ensureMlnIssueColumns } from '../../domain/stock.js';
 import { sendDocumentHtml, sendDocumentPdf, sendDocumentXlsx } from '../documents/routes.js'; // p2-docs
 import { kickWriteback } from '../sheet-writeback/worker.js';
+import { kickImportedItemsSync } from '../imported-items/sync.js';
 import { assertRequisitionStock, itemAvailability, zeroStockRestrictionOn, ZERO_STOCK_MESSAGE } from '../../domain/requisition-stock.js';
 import {
   approverBasis, approvalScope, decisionRefusal, deciderScope, maySelfDecide, isOwnRequisition, viewerMayDecideSql,
@@ -1256,6 +1257,7 @@ router.post(
     });
 
     triggerRequisitionSheetSync(actorFrom(req));
+    kickImportedItemsSync();
     sendCreated(res, { ...result, message: `Issue slip ${result.issueSlipNo} created against ${result.requisitionNo}.` });
   }),
 );

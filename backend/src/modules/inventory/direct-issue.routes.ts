@@ -26,6 +26,7 @@ import { loadCompanySettings } from '../../domain/company.js';
 import { sendPrintDocument } from '../../core/html.js';
 import { renderDirectIssueSlipHtml } from './direct-issue-document.js';
 import { tableXlsx, XLSX_TABLE_CAP } from '../../core/xlsx-table.js';
+import { kickImportedItemsSync } from '../imported-items/sync.js';
 
 const router = Router();
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -399,6 +400,7 @@ router.post(
       };
     });
 
+    kickImportedItemsSync();
     sendCreated(res, {
       ...result,
       message: `Direct Store Issue ${result.issueNo} successfully posted. Stock deducted from ledger.`,

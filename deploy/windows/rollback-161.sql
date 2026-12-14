@@ -1,0 +1,9 @@
+DROP TABLE IF EXISTS imported_item_sync_state;
+DROP INDEX IF EXISTS idx_imp_exc_type_code;
+DROP TABLE IF EXISTS imported_item_exceptions;
+DROP INDEX IF EXISTS idx_imp_trends_month;
+DROP TABLE IF EXISTS imported_item_monthly_trends;
+DROP INDEX IF EXISTS idx_imp_txns_month;
+DROP INDEX IF EXISTS idx_imp_txns_item_date;
+DROP TABLE IF EXISTS imported_item_transactions;
+DROP TABLE IF EXISTS imported_item_master;
