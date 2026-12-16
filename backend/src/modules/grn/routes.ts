@@ -380,7 +380,7 @@ const poItemsQuerySchema = z.object({
   dateFrom: dateStr.optional(),
   dateTo: dateStr.optional(),
   view: z.enum(['pending', 'all']).default('pending'),
-  limit: z.coerce.number().int().min(1).max(5000).default(200),
+  limit: z.coerce.number().int().min(1).max(25000).default(200),
   /** Owner, 2-Dec (common filters, Material to receive): PO number and item code / description contain. */
   docNo: containsText,
   itemText: containsText,

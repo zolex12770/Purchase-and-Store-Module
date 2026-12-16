@@ -23,7 +23,7 @@ import { EVIDENCE_COUNTS_WITH, evidenceCountColumns } from '../purchase-order/re
 import { listSchema as grnListSchema, buildGrnFilter, grnLineScope, GRN_FROM } from '../grn/routes.js';
 import { grnEffectiveRateSql, grnLineGstAmountSql, grnLineSubtotalSql, grnLineTotalSql } from '../../domain/grn-value.js';
 import { grnLineIndentSourcesSql } from '../../domain/grn-indent-sources.js';
-import { openPendingGstSql, openPendingTotalSql } from '../../domain/pending.js';
+import { openPendingGstSql, openPendingTotalSql, poLineOverdueSql } from '../../domain/pending.js';
 import {
   listSchema as requisitionListSchema, buildFilter as buildRequisitionFilter, LIST_FROM as REQUISITION_FROM,
 } from '../requisition/routes.js';
@@ -344,6 +344,11 @@ export const DATASETS: Record<string, DatasetDef> = {
       const b = buildPoFilter(q);
       b.addIn('h.id', q.ids);
       const scope = poLineScope(q, b, 'v');
+      const lineFilters: string[] = [];
+      if (scope) lineFilters.push(scope);
+      if (q.pendingOnly === 'true') lineFilters.push('v.open_pending_qty > 0');
+      if (q.overdue === 'true') lineFilters.push(poLineOverdueSql('v'));
+      const extraWhere = lineFilters.length ? ` AND ${lineFilters.join(' AND ')}` : '';
       return {
         sql: `SELECT v.po_no, ph.financial_year, v.po_date, ph.po_time, COALESCE(it.name, pt.name) AS po_type_name, s.supplier_name,
                      v.po_status AS status,
@@ -372,7 +377,7 @@ export const DATASETS: Record<string, DatasetDef> = {
                 LEFT JOIN lookups pt ON pt.id = v.po_type_id
                 LEFT JOIN lookups it ON it.id = v.indent_type_id
                 LEFT JOIN lookups u  ON u.id  = v.uom_id
-               WHERE ${inList('v.po_id', 'h.id', PO_FROM, b)}${scope ? ` AND ${scope}` : ''}
+               WHERE ${inList('v.po_id', 'h.id', PO_FROM, b)}${extraWhere}
                ORDER BY v.po_date DESC, v.po_no DESC, v.line_no`,
         params: b.params,
       };
@@ -419,6 +424,11 @@ export const DATASETS: Record<string, DatasetDef> = {
       const b = buildPoFilter(q);
       b.addIn('h.id', q.ids);
       const scope = poLineScope(q, b, 'v');
+      const lineFilters: string[] = [];
+      if (scope) lineFilters.push(scope);
+      if (q.pendingOnly === 'true') lineFilters.push('v.open_pending_qty > 0');
+      if (q.overdue === 'true') lineFilters.push(poLineOverdueSql('v'));
+      const extraWhere = lineFilters.length ? ` AND ${lineFilters.join(' AND ')}` : '';
       return {
         // Pending GRN Qty is what the list's Pending Qty tile adds up: the line's balance
         // while it is still to be received on an issued, open order (migration 031), so
@@ -448,7 +458,7 @@ export const DATASETS: Record<string, DatasetDef> = {
                 LEFT JOIN lookups pt ON pt.id = v.po_type_id
                 LEFT JOIN lookups it ON it.id = v.indent_type_id
                 LEFT JOIN lookups u  ON u.id  = v.uom_id
-               WHERE ${inList('v.po_id', 'h.id', PO_FROM, b)}${scope ? ` AND ${scope}` : ''}
+               WHERE ${inList('v.po_id', 'h.id', PO_FROM, b)}${extraWhere}
                ORDER BY v.po_date DESC, v.po_no DESC, v.line_no`,
         params: b.params,
       };

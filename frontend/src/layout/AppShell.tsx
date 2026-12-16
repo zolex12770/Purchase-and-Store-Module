@@ -36,6 +36,7 @@ import { FyBadge } from '../components/FyBadge'; // p8: FY badge on Indent / PO 
 import { NAV, findActive, isGroup, navAllowed, type NavGroup, type NavItem } from './navModel';
 import { DrillProvider } from '../components/premium/DrillDialog'; // p9
 import { ZolexMark } from '../components/premium/ZolexMark'; // p9
+import { FollowUpAlertModal } from '../components/FollowUpAlertModal';
 
 export { PageHeader } from './PageHeader';
 export type { PageAction, Crumb } from './PageHeader';
@@ -176,6 +177,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         }}
       >
         <TopBar section={active.section} onSignOut={async () => { await signOut(); navigate('/login'); }} />
+        <FollowUpAlertModal />
         <main id="main-content" className="app-content" tabIndex={-1}>
           {/* p9: one records popup for every premium card, chart and workflow step (useDrill). */}
           <DrillProvider>{children}</DrillProvider>

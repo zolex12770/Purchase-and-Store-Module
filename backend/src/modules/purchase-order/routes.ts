@@ -142,6 +142,10 @@ export const listSchema = listQuerySchema.extend({
   fy: fyFilter,
   /** p17: unit(s) of measure: orders with a line in these units, their tiles those lines only. */
   uomId: csvIdArray,
+  /** Filter by item code or description text (aligned with Material Pending to Receive). */
+  itemText: containsText,
+  /** Line-level exports only include lines with open_pending_qty > 0. */
+  pendingOnly: z.enum(['true', 'false']).optional(),
 });
 
 /**
@@ -163,7 +167,16 @@ export type PoListFilter = Omit<z.infer<typeof listSchema>, 'page' | 'pageSize' 
  * groups, type, HOD), as a condition on `line`; '' when none is set (domain/item-scope.ts).
  * The list, its total tiles, its lines export and the PO KPIs and charts all use it.
  */
-export const poLineScope = (q: PoListFilter, b: SqlBuilder, line: string): string => itemLineScope(q, b, line);
+export const poLineScope = (q: PoListFilter, b: SqlBuilder, line: string): string => {
+  const parts: string[] = [];
+  const itemScope = itemLineScope(q, b, line);
+  if (itemScope) parts.push(itemScope);
+  if (q.itemText?.trim()) {
+    const p = b.push(`%${q.itemText.trim().toLowerCase()}%`);
+    parts.push(`(lower(${line}.item_code) LIKE ${p} OR lower(${line}.item_description) LIKE ${p})`);
+  }
+  return parts.join(' AND ');
+};
 
 export function buildPoFilter(q: PoListFilter): SqlBuilder {
   const b = new SqlBuilder();

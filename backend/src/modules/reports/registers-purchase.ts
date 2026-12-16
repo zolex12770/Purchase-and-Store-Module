@@ -36,15 +36,17 @@ const notRecorded = (n: number | null, total: number, what: string, why: string)
 const INDENT_LINES = `
   SELECT v.indent_line_id AS id, v.indent_no, h.financial_year, v.indent_date, it.name AS indent_type,
          d.name AS department, cc.name AS cost_centre, ru.employee_name AS requested_by,
-         v.line_no, v.item_code, v.item_description, v.indent_qty, u.code AS uom,
-         v.ordered_qty, v.pending_qty, v.estimated_rate,
+         v.line_no, v.item_code, COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name,
+         v.item_description, v.indent_qty, v.approved_qty, u.code AS uom,
+         v.ordered_qty, v.pending_qty, v.open_pending_qty, v.estimated_rate,
          round(v.indent_qty * v.estimated_rate, 2) AS estimated_value,
-         round(v.pending_qty * v.estimated_rate, 2) AS pending_value,
+         round(v.open_pending_qty * v.estimated_rate, 2) AS pending_value,
          COALESCE(v.required_by_date, h.required_by_date) AS required_by,
          (${IST_TODAY} - v.indent_date) AS age_days,
          v.indent_status, v.line_status, v.is_eligible_for_po
     FROM v_indent_line_balance v
     JOIN purchase_indent_headers h ON h.id = v.indent_id
+    LEFT JOIN items itm ON itm.id = v.item_id
     LEFT JOIN lookups it ON it.id = v.indent_type_id
     LEFT JOIN lookups d ON d.id = v.department_id
     LEFT JOIN lookups cc ON cc.id = v.cost_centre_id
@@ -122,10 +124,12 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
       { key: 'indent_type', label: 'Indent Type', type: 'text' },
       { key: 'department', label: 'Department', type: 'text' },
       { key: 'item_code', label: 'Item Code', type: 'code' },
+      { key: 'item_name', label: 'Item Name', type: 'text' },
       { key: 'item_description', label: 'Item Description', type: 'text' },
       { key: 'indent_qty', label: 'Indent Qty', type: 'qty', total: true, unitKey: 'uom' },
+      { key: 'approved_qty', label: 'Approved Qty', type: 'qty', total: true, unitKey: 'uom' },
       { key: 'ordered_qty', label: 'Ordered Qty', type: 'qty', total: true, unitKey: 'uom' },
-      { key: 'pending_qty', label: 'Pending Qty', type: 'qty', total: true, unitKey: 'uom' },
+      { key: 'open_pending_qty', label: 'Pending Qty', type: 'qty', total: true, unitKey: 'uom' },
       { key: 'uom', label: 'UOM', type: 'uom' },
       { key: 'estimated_rate', label: 'Est. Rate', type: 'rate' },
       { key: 'pending_value', label: 'Pending Value', type: 'money', total: true },
@@ -136,7 +140,7 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
     facts: { no_rate: INDENT_FACTS.no_rate },
     factNotes: (f, total) => notRecorded(f.no_rate, total, 'An estimated rate', 'indents imported from the business sheet carry none; their pending value is —'),
     emptyNote: 'Every approved indent line is fully on purchase orders or closed.',
-    base: () => `SELECT * FROM (${INDENT_LINES}) v0 WHERE v0.is_eligible_for_po`,
+    base: () => `SELECT * FROM (${INDENT_LINES}) v0 WHERE v0.is_eligible_for_po AND v0.open_pending_qty > 0`,
   },
   {
     key: 'po-register',
@@ -268,8 +272,9 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
       param: 'status',
       label: 'Receipt',
       options: [
-        { value: 'OPEN', label: 'Nothing received yet (Open)', where: "r.po_status = 'OPEN'" },
-        { value: 'PARTIALLY_RECEIVED', label: 'Partially received', where: "r.po_status = 'PARTIALLY_RECEIVED'" },
+        { value: 'OPEN', label: 'Nothing received yet (PO)', where: "r.po_status = 'OPEN'" },
+        { value: 'PARTIALLY_RECEIVED', label: 'Partially received (PO)', where: "r.po_status = 'PARTIALLY_RECEIVED'" },
+        { value: 'UNRECEIVED_LINES', label: 'Items with 0 accepted qty', where: 'r.received_qty <= 0' },
         { value: 'OVERDUE', label: 'Past the delivery date', where: 'r.overdue_days > 0' },
       ],
     }],
@@ -279,9 +284,11 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
       { key: 'po_date', label: 'PO Date', type: 'date' },
       { key: 'supplier_name', label: 'Supplier', type: 'text' },
       { key: 'item_code', label: 'Item Code', type: 'code' },
+      { key: 'item_name', label: 'Item Name', type: 'text' },
       { key: 'item_description', label: 'Item Description', type: 'text' },
       { key: 'po_qty', label: 'PO Qty', type: 'qty', total: true, unitKey: 'uom' },
-      { key: 'received_qty', label: 'Received', type: 'qty', total: true, unitKey: 'uom' },
+      { key: 'received_qty', label: 'Accepted / Received', type: 'qty', total: true, unitKey: 'uom' },
+      { key: 'qc_rejected_qty', label: 'QC Rejected', type: 'qty', total: true, unitKey: 'uom' },
       { key: 'pending_qty', label: 'Pending', type: 'qty', total: true, unitKey: 'uom' },
       { key: 'uom', label: 'UOM', type: 'uom' },
       { key: 'rate', label: 'Rate', type: 'rate' },
@@ -292,6 +299,7 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
       { key: 'delivery_date', label: 'Delivery Date', type: 'date' },
       { key: 'age_days', label: 'Age (days)', type: 'days' },
       { key: 'overdue_days', label: 'Overdue (days)', type: 'days' },
+      { key: 'line_status', label: 'Line Status', type: 'status' },
       { key: 'po_status', label: 'PO Status', type: 'status' },
     ],
     orderBy: 'r.po_date ASC, r.po_no ASC, r.line_no ASC, r.id ASC',
@@ -301,19 +309,23 @@ export const PURCHASE_REGISTERS: ReportDef[] = [
       : []),
     emptyNote: 'No open purchase order has quantity still to be received.',
     base: () => `
-      SELECT v.po_line_id AS id, v.po_no, h.financial_year, v.po_date, s.supplier_name, v.line_no, v.item_code, v.item_description,
-             v.po_qty, v.received_qty, v.open_pending_qty AS pending_qty, u.code AS uom, v.final_rate AS rate,
+      SELECT v.po_line_id AS id, v.po_no, h.financial_year, v.po_date, s.supplier_name, v.line_no, v.item_code,
+             COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name,
+             v.item_description,
+             v.po_qty, v.received_qty, v.qc_rejected_qty, v.open_pending_qty AS pending_qty, u.code AS uom, v.final_rate AS rate,
              v.open_pending_amount AS pending_value,
              v.gst_pct,
              ${openPendingGstSql('v')} AS pending_gst,
              ${openPendingTotalSql('v')} AS pending_total,
-             COALESCE(v.delivery_date, h.delivery_date) AS delivery_date,
+             COALESCE(v.delivery_date, h.delivery_date, CASE WHEN itm.lead_time_days IS NOT NULL THEN (v.po_date + itm.lead_time_days) END) AS delivery_date,
              (${IST_TODAY} - v.po_date) AS age_days,
-             CASE WHEN COALESCE(v.delivery_date, h.delivery_date) < ${IST_TODAY}
-                  THEN ${IST_TODAY} - COALESCE(v.delivery_date, h.delivery_date) END AS overdue_days,
+             CASE WHEN COALESCE(v.delivery_date, h.delivery_date, CASE WHEN itm.lead_time_days IS NOT NULL THEN (v.po_date + itm.lead_time_days) END) < ${IST_TODAY}
+                  THEN ${IST_TODAY} - COALESCE(v.delivery_date, h.delivery_date, CASE WHEN itm.lead_time_days IS NOT NULL THEN (v.po_date + itm.lead_time_days) END) END AS overdue_days,
+             v.line_status,
              v.po_status
         FROM v_po_line_balance v
         JOIN purchase_order_headers h ON h.id = v.po_id
+        LEFT JOIN items itm ON itm.id = v.item_id
         LEFT JOIN suppliers s ON s.id = v.supplier_id
         LEFT JOIN lookups u ON u.id = v.uom_id
        WHERE v.open_pending_qty > 0`,

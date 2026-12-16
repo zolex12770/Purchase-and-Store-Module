@@ -24,6 +24,7 @@ import itemHistoryRoutes from './modules/masters/item-history.routes.js';
 import termsRoutes from './modules/terms/routes.js'; // Terms & Conditions master (migration 078)
 import indentRoutes from './modules/indent/routes.js';
 import poRoutes from './modules/purchase-order/routes.js';
+import followUpsRoutes from './modules/follow-ups/routes.js';
 import ursRoutes from './modules/urs/routes.js';
 import grnRoutes from './modules/grn/routes.js';
 import grnDueRoutes from './modules/grn/due-report.js'; // p3-items: GRN due & pending receipt report
@@ -296,6 +297,7 @@ export function createApp(): Express {
   guarded.use('/documents', documentRoutes);
   // end p2-docs
   guarded.use('/notifications', notificationsRoutes);
+  guarded.use('/purchase-followups', followUpsRoutes);
   guarded.use('/reports', reportsRoutes);
   // p3-invsync: Document History (migration 069), read-only; access follows the documents' view rights.
   guarded.use('/history', historyRoutes);

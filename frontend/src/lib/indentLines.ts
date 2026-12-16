@@ -71,6 +71,7 @@ export interface PendingLineRow {
   line_no: number;
   item_id: number;
   item_code: string;
+  item_name?: string | null;
   item_description: string;
   item_specification?: string | null;
   uom_code: string | null;

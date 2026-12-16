@@ -36,6 +36,7 @@ const IndentAnalysis = lazy(() => import('./pages/indent/IndentAnalysis'));
 const IndentPendingLines = lazy(() => import('./pages/indent/IndentPendingLines')); // p3-flow: indent lines pending for PO / HOD queue
 const PoList         = lazy(() => import('./pages/po/PoList'));
 const PoAwaitingIndent = lazy(() => import('./pages/po/PoAwaitingIndent'));
+const PurchaseFollowUps = lazy(() => import('./pages/po/PurchaseFollowUps'));
 const PoForm         = lazy(() => import('./pages/po/PoForm'));
 const PoDetail       = lazy(() => import('./pages/po/PoDetail'));
 const PoAnalysis     = lazy(() => import('./pages/po/PoAnalysis'));
@@ -242,7 +243,8 @@ export default function App() {
                 <Route path="/purchase-orders/to-receive" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/partial" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/pending" element={guard('po.view', <PoList />)} />
-                <Route path="/purchase-orders/awaiting" element={guard('po.create', <PoAwaitingIndent />)} />
+                <Route path="/purchase-orders/awaiting" element={<RequirePermission permission="po.view" anyOf={['po.create', 'po.view', 'indent.view']}><PoAwaitingIndent /></RequirePermission>} />
+                <Route path="/purchase-orders/follow-ups" element={guard('po.view', <PurchaseFollowUps />)} />
                 <Route path="/purchase-orders/complete" element={guard('po.view', <PoList />)} />
                 <Route path="/purchase-orders/analysis" element={guardAnalysis('po', <PoAnalysis />)} />
                 <Route path="/purchase-orders/indent-exceptions" element={guard('po.view', <PoIndentExceptions />)} />

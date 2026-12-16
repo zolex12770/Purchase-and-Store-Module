@@ -152,6 +152,8 @@ export const NAV: NavEntry[] = [
       { to: '/purchase-orders/to-receive', label: 'Pending to be Received', icon: <CircleAlert size={14} />, permission: 'po.view' },
       { to: '/purchase-orders/partial', label: 'Partially Received', icon: <PackageSearch size={14} />, permission: 'po.view' },
       { to: '/purchase-orders/complete', label: 'Fully Received', icon: <PackageCheck size={14} />, permission: 'po.view' },
+      { to: '/purchase-orders/awaiting', label: 'Indent Pending for PO', icon: <ListChecks size={14} />, permission: 'po.view' },
+      { to: '/purchase-orders/follow-ups', label: 'Follow-ups', icon: <Bell size={14} />, permission: 'po.view' },
     ],
   },
   {

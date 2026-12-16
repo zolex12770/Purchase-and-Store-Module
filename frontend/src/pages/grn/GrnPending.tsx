@@ -12,9 +12,10 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { PackageSearch, Truck, ExternalLink, ChevronDown, ChevronRight, ChevronsUpDown } from 'lucide-react';
+import { PackageSearch, Truck, ExternalLink, ChevronDown, ChevronRight, ChevronsUpDown, Download } from 'lucide-react';
 import { api, qs } from '../../lib/api';
 import { useAuth } from '../../lib/auth';
+import { useDownload } from '../../lib/useDownload';
 import { useFilters } from '../../lib/useFilters';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
@@ -71,6 +72,7 @@ interface PendingLine {
 export default function GrnPending() {
   const navigate = useNavigate();
   const { can } = useAuth();
+  const download = useDownload();
   const { filters, setFilters, clearFilters, activeCount } = useFilters();
   const { data: lookups } = useLookups();
   const uomScope = { filters, lookups };
@@ -95,6 +97,25 @@ export default function GrnPending() {
     sortDir: filters.sortDir,
     view: 'pending',
     limit: 5000,
+  });
+  const exportParams = qs({
+    search: filters.search,
+    supplierId: filters.supplierId,
+    poTypeId: filters.poTypeId,
+    departmentId: filters.departmentId,
+    costCentreId: filters.costCentreId,
+    itemId: filters.itemId,
+    uomId: filters.uomId,
+    overdue: filters.overdue,
+    userId: filters.userId,
+    hodId: filters.hodId,
+    dateFrom: filters.dateFrom,
+    dateTo: filters.dateTo,
+    docNo: filters.docNo,
+    itemText: filters.itemText,
+    fy: filters.fy,
+    view: 'pending',
+    pendingOnly: 'true',
   });
 
   const list = useQuery({
@@ -137,11 +158,25 @@ export default function GrnPending() {
         subtitle="Purchase orders where material has not fully come yet"
         breadcrumbs={[{ label: 'GRN', to: '/grn' }, { label: 'Pending' }]}
         actions={
-          can('grn.create') ? (
-            <Button variant="primary" size="sm" icon={<Truck size={14} />} onClick={() => navigate('/grn/new')}>
-              Receive Material
-            </Button>
-          ) : undefined
+          <div className="row" style={{ gap: 8 }}>
+            {can('po.export') && (
+              <>
+                <Button variant="secondary" size="sm" icon={<Download size={14} />}
+                        onClick={() => void download(`/io/export/po-lines?format=xlsx${exportParams.replace('?', '&')}`, 'material-pending-to-receive.xlsx')}>
+                  Export Excel
+                </Button>
+                <Button variant="secondary" size="sm" icon={<Download size={14} />}
+                        onClick={() => void download(`/io/export/po-lines?format=csv${exportParams.replace('?', '&')}`, 'material-pending-to-receive.csv')}>
+                  Export CSV
+                </Button>
+              </>
+            )}
+            {can('grn.create') && (
+              <Button variant="primary" size="sm" icon={<Truck size={14} />} onClick={() => navigate('/grn/new')}>
+                Receive Material
+              </Button>
+            )}
+          </div>
         }
       />
 
@@ -322,7 +357,7 @@ export default function GrnPending() {
         )}
         {rows.length >= 5000 && (
           <div style={{ padding: 'var(--sp-3) var(--sp-4)', fontSize: 'var(--text-sm)', color: 'var(--text-muted)', borderTop: '1px solid var(--border-subtle)' }}>
-            Showing the first {count(5000)} pending items. Narrow the filters (PO no, item, supplier) to find others.
+            Showing the first {count(5000)} pending items on screen. Use Export Excel/CSV above for all rows, or narrow the filters (PO no, item, supplier).
           </div>
         )}
       </Card>

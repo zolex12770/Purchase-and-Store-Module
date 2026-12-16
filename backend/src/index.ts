@@ -25,6 +25,7 @@ import { startVendorSelectionScheduler, stopVendorSelectionScheduler } from './m
 import { startFmsCloseScheduler, stopFmsCloseScheduler } from './modules/fms-close/scheduler.js';
 import { startJobWorkScheduler, stopJobWorkScheduler } from './modules/job-work/scheduler.js';
 import { startImportedItemsScheduler, stopImportedItemsScheduler } from './modules/imported-items/sync.js';
+import { startFollowUpScheduler, stopFollowUpScheduler } from './modules/follow-ups/sync.js';
 import { ensureHistoricalQcImported } from './modules/qc/logbook-fms-sync.js';
 
 const BANNER = `
@@ -113,6 +114,7 @@ async function bootstrap(): Promise<void> {
   // Spreadsheets [9, 11, 12, 13]: periodic Job Work 3-sheet ingest + replica spreadsheet mirror while Live Sync is ON.
   startJobWorkScheduler();
   startImportedItemsScheduler();
+  startFollowUpScheduler();
 
   if (env.NODE_ENV !== 'test') {
     setTimeout(() => {
@@ -139,6 +141,7 @@ async function bootstrap(): Promise<void> {
     stopFmsCloseScheduler();
     stopJobWorkScheduler();
     stopImportedItemsScheduler();
+    stopFollowUpScheduler();
   stopReplicaScheduler();
     stopBackupScheduler();
     stopInventoryScheduler();

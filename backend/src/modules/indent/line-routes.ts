@@ -180,6 +180,7 @@ export function buildPendingLinesFilter(q: PendingLinesQuery, userId: number): S
     b.addRaw(`(lower(v.indent_no) LIKE ${p}
       OR lower(v.item_code) LIKE ${p}
       OR lower(v.item_description) LIKE ${p}
+      OR lower(COALESCE(itm.item_name, '')) LIKE ${p}
       OR lower(COALESCE(h.requester_name, rq.employee_name, rb.employee_name, '')) LIKE ${p}
       OR lower(COALESCE(po.po_nos, '')) LIKE ${p}
       OR lower(COALESCE(po.suppliers, ss.supplier_name, '')) LIKE ${p}
@@ -199,7 +200,10 @@ export function buildPendingLinesFilter(q: PendingLinesQuery, userId: number): S
   }
   b.addIn('v.indent_type_id', q.indentTypeId);
   b.add('lower(v.item_code) LIKE ?', q.itemCode ? like(q.itemCode) : undefined);
-  b.add('lower(v.item_description) LIKE ?', q.itemName ? like(q.itemName) : undefined);
+  if (q.itemName) {
+    const p = b.push(like(q.itemName));
+    b.addRaw(`(lower(v.item_description) LIKE ${p} OR lower(COALESCE(itm.item_name, '')) LIKE ${p})`);
+  }
   b.addIn('h.requested_by_user_id', q.employeeId);
   if (q.requestedById?.length) {
     const p = b.push(q.requestedById);
@@ -242,7 +246,7 @@ const SORT: Record<NonNullable<PendingLinesQuery['sortBy']>, string> = {
 
 function rowSelect(userParam: string): string {
   return `SELECT v.indent_line_id, v.indent_id, v.indent_no, h.financial_year, v.indent_date, v.indent_status, v.line_no,
-            v.item_id, v.item_code, v.item_description, il.item_specification, um.code AS uom_code,
+            v.item_id, v.item_code, COALESCE(NULLIF(btrim(itm.item_name), ''), v.item_description) AS item_name, v.item_description, il.item_specification, um.code AS uom_code,
             v.department_id, d.name AS department_name, v.indent_type_id, it.name AS indent_type_name,
             h.suggested_supplier_id, ss.supplier_name AS suggested_supplier_name,
             v.required_by_date, v.indent_qty, v.approved_qty, v.ordered_qty, ${OPEN_PENDING_PO_SQL} AS pending_po_qty, v.pending_qty,
@@ -305,11 +309,11 @@ export async function pendingLinesPage(q: PendingLinesQuery, userId: number, all
 
 router.get(
   '/pending-lines',
-  requireAnyPermission('indent.view', 'po.create'),
+  requireAnyPermission('indent.view', 'po.view', 'po.create'),
   validateQuery(pendingLinesSchema),
   asyncHandler(async (req, res) => {
     const asked = parsedQuery<PendingLinesQuery>(res);
-    // Reached with po.create alone, this is the Purchase Order subtab: pending lines only.
+    // Reached with PO permissions alone (no indent.view), lock to PO worklist scope: eligible pending lines only.
     const q: PendingLinesQuery = hasPermission(req, 'indent.view') ? asked : { ...asked, scope: 'po' };
     const page = await pendingLinesPage(q, req.user!.id);
     sendPage(res, page.rows, page.total, q.page, q.pageSize, {
@@ -333,10 +337,11 @@ const EXPORT_LIMIT = 20000;
 
 router.get(
   '/pending-lines/export',
-  requirePermission('indent.view', 'indent.export'),
+  requireAnyPermission('indent.export', 'po.export'),
   validateQuery(pendingLinesSchema),
   asyncHandler(async (req, res) => {
-    const q = parsedQuery<PendingLinesQuery>(res);
+    const asked = parsedQuery<PendingLinesQuery>(res);
+    const q: PendingLinesQuery = hasPermission(req, 'indent.view') ? asked : { ...asked, scope: 'po' };
     const page = await pendingLinesPage({ ...q, page: 1, pageSize: EXPORT_LIMIT }, req.user!.id, true);
     if (page.total > EXPORT_LIMIT) {
       throw BusinessRuleError(`The filters select ${page.total} lines; narrow them to at most ${EXPORT_LIMIT} to export.`);
@@ -344,21 +349,25 @@ router.get(
     const wb = new ExcelJS.Workbook();
     const ws = wb.addWorksheet('Indent pending for PO');
     const cols: [string, string, number][] = [
+      ['Sr. No.', 'sr_no', 8],
       ['Indent No', 'indent_no', 18], ['FY', 'financial_year', 9], ['Indent Date', 'indent_date', 12], ['Line', 'line_no', 6],
-      ['Item Code', 'item_code', 16], ['Item Name', 'item_description', 40], ['UOM', 'uom_code', 8],
+      ['Item Code', 'item_code', 16], ['Item Name', 'item_name', 36], ['Item Description', 'item_description', 40], ['UOM', 'uom_code', 8],
       ['Department', 'department_name', 18], ['Indent Type', 'indent_type_name', 16],
       ['Required Date', 'required_by_date', 12], ['Raised By', 'raised_by_name', 20], ['Requested By', 'requester_name', 20],
       ['Approval Status', 'approval_state', 16], ['Approval Evidence', 'approval_evidence', 18],
-      ['Indent Qty', 'indent_qty', 12], ['Approved Qty', 'approved_qty', 12], ['Ordered Qty', 'ordered_qty', 12],
-      ['Pending PO Qty', 'pending_po_qty', 14], ['Live Stock', 'live_stock_qty', 13], ['Pending GRN', 'pending_grn_qty', 13],
+      ['Indent Qty', 'indent_qty', 12], ['Approved Qty', 'approved_qty', 12], ['Already PO Created Qty', 'ordered_qty', 20],
+      ['Pending for PO Qty', 'pending_po_qty', 18], ['Live Stock', 'live_stock_qty', 13], ['Pending GRN', 'pending_grn_qty', 13],
       ['Order Status', 'order_status', 18], ['Closed', 'is_closed', 8],
       ['Overdue', 'overdue', 8], ['Linked POs', 'linked_po_nos', 24], ['Suppliers', 'linked_suppliers', 30],
     ];
     ws.columns = cols.map(([header, key, width]) => ({ header, key, width }));
     const asDate = (v: unknown) => (v instanceof Date ? v.toISOString().slice(0, 10) : v == null ? '' : String(v).slice(0, 10));
+    let srNo = 0;
     for (const r of page.rows as Record<string, unknown>[]) {
+      srNo += 1;
       ws.addRow({
         ...r,
+        sr_no: srNo,
         indent_date: asDate(r.indent_date), required_by_date: asDate(r.required_by_date),
         indent_qty: Number(r.indent_qty), approved_qty: Number(r.approved_qty), ordered_qty: Number(r.ordered_qty),
         pending_po_qty: Number(r.pending_po_qty), live_stock_qty: Number(r.live_stock_qty ?? 0), pending_grn_qty: Number(r.pending_grn_qty ?? 0),

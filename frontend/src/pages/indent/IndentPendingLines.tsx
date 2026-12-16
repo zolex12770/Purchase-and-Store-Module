@@ -26,6 +26,7 @@ import { useFilters } from '../../lib/useFilters';
 import { handleSelectableRowKeyDown } from '../../lib/keyboardNav';
 import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
+import { PoSubTabs } from '../../components/PoSubTabs';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
 import { SpecCell } from '../../components/SpecModal';
@@ -124,7 +125,7 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
   const isSelectable = (r: PendingLineRow) =>
     hodMode ? isDecidable(r) : ((canShortClose && isClosable(r)) || (canCreatePo && isOrderable(r)));
 
-  const [displayMode, setDisplayMode] = useState<'grouped' | 'flat'>('grouped');
+  const [displayMode, setDisplayMode] = useState<'grouped' | 'flat'>(mode === 'po' ? 'flat' : 'grouped');
   const [expandedIndents, setExpandedIndents] = useState<Set<number>>(new Set());
   const toggleIndentExpand = (indentId: number) => setExpandedIndents((prev) => {
     const next = new Set(prev);
@@ -276,7 +277,15 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
       ) : null),
     } satisfies Column<PendingLineRow>] : []),
     {
-      key: 'no', header: 'Indent No', sortKey: 'indentNo', width: '150px',
+      key: 'srNo', header: 'Sr. No.', width: '64px', align: 'center',
+      render: (_r, idx) => {
+        const pg = Number(meta?.page ?? 1);
+        const ps = Number(meta?.pageSize ?? 50);
+        return <span className="num cell-muted">{(pg - 1) * ps + idx + 1}</span>;
+      },
+    },
+    {
+      key: 'no', header: 'Indent Number', sortKey: 'indentNo', width: '150px',
       render: (r) => (
         <div>
           <span className="cell-code cell-link" onClick={(e) => { e.stopPropagation(); navigate(`/indents/${r.indent_id}`); }}>
@@ -299,17 +308,24 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
         </div>
       ),
     },
+    { key: 'dept', header: 'Department', sortKey: 'department', render: (r) => text(r.department_name) },
     {
-      key: 'item', header: 'Item', sortKey: 'itemCode',
+      key: 'itemCode', header: 'Item Code', sortKey: 'itemCode', width: '130px',
+      render: (r) => <span className="cell-code">{r.item_code}</span>,
+    },
+    {
+      key: 'item', header: 'Item Name',
       render: (r) => (
         <div style={{ minWidth: 180, maxWidth: 320 }}>
-          <div className="cell-code">{r.item_code}</div>
-          <div className="cell-wrap" style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_description}</div>
-          <SpecCell spec={r.item_specification} itemCode={r.item_code} itemName={r.item_description} />
+          <div style={{ fontWeight: 500 }}>{r.item_name || r.item_description}</div>
+          {r.item_name && r.item_description && r.item_name !== r.item_description && (
+            <div className="cell-wrap" style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>{r.item_description}</div>
+          )}
+          <SpecCell spec={r.item_specification} itemCode={r.item_code} itemName={r.item_name || r.item_description} />
         </div>
       ),
     },
-    { key: 'dept', header: 'Department', sortKey: 'department', render: (r) => text(r.department_name) },
+    { key: 'uom', header: 'UOM', width: '74px', align: 'center', render: (r) => text(r.uom_code) },
     { key: 'type', header: 'Indent Type', optional: true, render: (r) => text(r.indent_type_name) },
     {
       key: 'required', header: 'Required By', sortKey: 'requiredDate', width: '110px',
@@ -323,11 +339,11 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
     },
     { key: 'raised', header: 'Employee', optional: true, render: (r) => text(r.raised_by_name) },
     { key: 'requester', header: 'Requested By', sortKey: 'requester', render: (r) => text(r.requester_name ?? r.raised_by_name) },
-    { key: 'iqty', header: 'Indent Qty', align: 'right', sortKey: 'indentQty', render: (r) => <span className="num">{qty(r.indent_qty)} {r.uom_code ?? ''}</span> },
-    { key: 'aqty', header: 'Approved Qty', align: 'right', render: (r) => <span className="num">{qty(r.approved_qty)}</span> },
-    { key: 'oqty', header: 'Ordered Qty', align: 'right', sortKey: 'orderedQty', render: (r) => <span className="num">{qty(r.ordered_qty)}</span> },
+    { key: 'iqty', header: 'Indent Qty', align: 'right', sortKey: 'indentQty', render: (r) => <span className="num">{qty(r.indent_qty)}</span> },
+    { key: 'aqty', header: 'Approved Qty', align: 'right', optional: mode === 'po', render: (r) => <span className="num">{qty(r.approved_qty)}</span> },
+    { key: 'oqty', header: 'Already PO Created Qty', align: 'right', sortKey: 'orderedQty', render: (r) => <span className="num">{qty(r.ordered_qty)}</span> },
     {
-      key: 'pqty', header: 'Pending PO Qty', align: 'right', sortKey: 'pendingPoQty',
+      key: 'pqty', header: 'Pending for PO Qty', align: 'right', sortKey: 'pendingPoQty',
       render: (r) => (
         <span className="num" style={{ color: Number(r.pending_po_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)', fontWeight: 600 }}>
           {qty(r.pending_po_qty)}
@@ -491,7 +507,7 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
                 Create Purchase Order
               </Button>
             )}
-            {can('indent.export') && (
+            {(can('indent.export') || (mode === 'po' && can('po.export'))) && (
               <Button variant="secondary" size="sm" icon={<Download size={13} />}
                       onClick={() => void download(`/indents/pending-lines/export${exportQuery}`, 'indent-pending-for-po.xlsx')}>
                 Export to Excel
@@ -525,6 +541,7 @@ export default function IndentPendingLines({ mode = 'indent' }: { mode?: 'indent
           />
         </div>
       )}
+      {mode === 'po' && <PoSubTabs active="awaiting" counts={{ awaiting: meta?.total }} />}
 
       {/* Global search, date presets, department, indent type, supplier, order status, sort, and collapsible advanced panel */}
       <FilterBar

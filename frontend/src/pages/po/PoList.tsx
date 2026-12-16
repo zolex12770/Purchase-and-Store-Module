@@ -15,9 +15,10 @@ import { PermanentDeleteButton } from '../../components/PermanentDeleteButton';
 import { canPermanentlyDelete } from '../../lib/permanentDelete';
 import { useFilters, filterIdentity } from '../../lib/useFilters';
 import { PageHeader } from '../../layout/AppShell';
+import { PoSubTabs } from '../../components/PoSubTabs';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
-import { Button, Tabs, StatusBadge, Badge, Card, CardBody, Segmented } from '../../components/ui';
+import { Button, StatusBadge, Badge, Card, CardBody, Segmented } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
 import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { PoSubRow } from '../../components/DocumentSubRows';
@@ -66,12 +67,7 @@ interface PoRow {
   uom_totals?: UomTotalRow[];
 }
 
-const CATEGORY_TABS = [
-  { key: 'all', path: '/purchase-orders', label: 'All PO' },
-  { key: 'unreceived', path: '/purchase-orders/to-receive', label: 'Pending to be Received' },
-  { key: 'partial', path: '/purchase-orders/partial', label: 'Partially Received' },
-  { key: 'complete', path: '/purchase-orders/complete', label: 'Fully Received' },
-] as const;
+const VIEW_TABS = new Set(['all', 'unreceived', 'partial', 'complete']);
 
 /** Where an order came from: every one, from an indent, or a Direct PO (the list's sourceMode filter). */
 const SOURCE_OPTIONS = [
@@ -298,8 +294,8 @@ export default function PoList() {
                   Export
                 </Button>
                 <Button variant="secondary" size="sm" icon={<Download size={13} />}
-                        onClick={() => void download(`/io/export/po-lines?format=xlsx${query.replace('?', '&')}`, view === 'pending' ? 'pending-po-items.xlsx' : 'purchase-order-items.xlsx')}>
-                  Export Items
+                        onClick={() => void download(`/io/export/po-lines?format=xlsx${query.replace('?', '&')}${view === 'partial' || view === 'pending' || filters.grnPending === 'true' ? '&pendingOnly=true' : ''}`, view === 'pending' ? 'pending-po-items.xlsx' : 'purchase-order-items.xlsx')}>
+                  {view === 'partial' || view === 'pending' || filters.grnPending === 'true' ? 'Export Pending Items' : 'Export Items'}
                 </Button>
               </>
             )}
@@ -354,20 +350,34 @@ export default function PoList() {
         />
       )}
 
-      <div style={{ marginBottom: 'var(--sp-4)' }}>
-        <Tabs
-          tabs={CATEGORY_TABS.map((t) => ({
-            key: t.key,
-            label: t.label,
-            count: t.key === 'all' ? totalAll : (categoryCounts?.[t.key] ?? 0),
-          }))}
-          active={view === 'pending' ? 'unreceived' : view}
-          onChange={(k) => {
-            const target = CATEGORY_TABS.find((t) => t.key === k);
-            if (target) navigate(target.path);
-          }}
-        />
-      </div>
+      {view === 'unreceived' && (
+        <Card style={{ marginBottom: 'var(--sp-4)' }}>
+          <CardBody style={{ padding: 'var(--sp-3) var(--sp-4)' }}>
+            <div className="row" style={{ gap: 'var(--sp-3)', flexWrap: 'wrap' }}>
+              <AlertTriangle size={16} style={{ color: 'var(--warning-600)', flexShrink: 0 }} />
+              <span className="grow" style={{ fontSize: 'var(--text-sm)' }}>
+                Showing open POs with zero GRN received yet. Partially received orders that still have unreceived or QC-rejected pending items
+                are in <strong>Partially Received</strong> and <strong>Material Pending to Receive</strong>.
+              </span>
+              {can('po.export') && (
+                <Button variant="secondary" size="sm" icon={<Download size={13} />}
+                        onClick={() => void download(`/io/export/po-lines?format=xlsx${qs({ ...listFilters, view: 'pending', pendingOnly: 'true' }).replace('?', '&')}`, 'all-pending-po-items.xlsx')}>
+                  Export All Pending Items (Excel)
+                </Button>
+              )}
+              {can('grn.create') && (
+                <Button variant="secondary" size="sm" onClick={() => navigate('/grn/pending')}>
+                  View All Pending Items
+                </Button>
+              )}
+            </div>
+          </CardBody>
+        </Card>
+      )}
+      <PoSubTabs
+        active={view === 'pending' || !VIEW_TABS.has(view) ? 'unreceived' : (view as 'all' | 'unreceived' | 'partial' | 'complete')}
+        counts={{ ...categoryCounts, all: totalAll }}
+      />
 
       <FilterBar
         filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
