@@ -336,6 +336,20 @@ export default function RequisitionList({ scope }: { scope?: RequisitionScope })
         }
       />
 
+      <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 'var(--sp-3)' }}>
+        {[
+          { to: '/requisitions', label: 'All Requisitions', active: scope === undefined },
+          { to: '/requisitions/mine', label: 'My Requisitions', active: scope === 'mine' },
+          ...(can('requisition.approve') ? [{ to: '/requisitions/hod-queue', label: 'Waiting Approval', active: scope === 'hod-pending' }] : []),
+          ...(can('requisition.issue') ? [{ to: '/requisitions/store-queue', label: 'Material to Issue', active: scope === 'store-queue' }] : []),
+          { to: '/requisitions/issued', label: 'Issue', active: false },
+        ].map((t) => (
+          <Button key={t.to} size="sm" variant={t.active ? 'primary' : 'secondary'} onClick={() => navigate(t.to)}>
+            {t.label}
+          </Button>
+        ))}
+      </div>
+
       {showDashboard && dashboard.data ? (
         <StatGrid min={180}>
           <StatTile label="My Requisitions" value={String(dashboard.data.myRequisitions)} onClick={() => navigate('/requisitions/mine')} />

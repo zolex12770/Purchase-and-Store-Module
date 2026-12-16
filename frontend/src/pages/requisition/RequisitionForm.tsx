@@ -33,7 +33,7 @@ import {
 import { EditConflictNotice } from '../../components/EditConflictNotice';
 import { qty, today, text, toShortUom, isIntegerUom } from '../../lib/format';
 import { newLineUid } from '../../lib/lineUid';
-import { checkLineQuantities, compareQty, isBlankLine, sumQty } from '../../lib/quantity';
+import { checkLineQuantities, isBlankLine, sumQty } from '../../lib/quantity';
 import { useEditLoad, isStaleEdit } from '../../lib/editForm';
 
 const ZERO_STOCK_MESSAGE = 'Requisition cannot be created because Live Available Stock is zero.';
@@ -288,8 +288,11 @@ export default function RequisitionForm() {
   // Live Available Stock of every item on the form, read now (never cached).
   const itemIdsKey = [...new Set(lines.map((l) => l.itemId).filter((v): v is number => v != null))].sort((a, b) => a - b).join(',');
   const availability = useQuery({
-    queryKey: ['requisitions', 'stock-availability', itemIdsKey],
-    queryFn: () => api.get<StockAvailability>(`/requisitions/stock-availability?itemIds=${itemIdsKey}`),
+    queryKey: ['requisitions', 'stock-availability', itemIdsKey, isEdit ? id : 'new'],
+    queryFn: () =>
+      api.get<StockAvailability>(
+        `/requisitions/stock-availability?itemIds=${itemIdsKey}${isEdit && id ? `&excludeRequisitionId=${id}` : ''}`,
+      ),
     enabled: itemIdsKey.length > 0,
     staleTime: 0,
     gcTime: 0,
@@ -299,16 +302,42 @@ export default function RequisitionForm() {
   const availabilityOf = (itemId: number | null) =>
     itemId == null ? undefined : availability.data?.items.find((a) => a.itemId === itemId);
   const ruleOn = availability.data?.ruleOn ?? true;
+  // Item-wise requested total across all lines on this form (handles repeated items cleanly)
+  const itemTotalsInForm = new Map<number, number>();
+  for (const l of itemLines) {
+    if (l.itemId != null && Number(l.requestedQty) > 0) {
+      itemTotalsInForm.set(l.itemId, (itemTotalsInForm.get(l.itemId) ?? 0) + Number(l.requestedQty));
+    }
+  }
+  const exceedProblemFor = (l: LineDraft): string | undefined => {
+    if (!ruleOn || l.itemId == null) return undefined;
+    const a = availabilityOf(l.itemId);
+    if (!a || a.blocked) return undefined;
+    const reqNum = Number(l.requestedQty);
+    if (!Number.isFinite(reqNum) || reqNum <= 0) return undefined;
+    const totalReq = itemTotalsInForm.get(l.itemId) ?? reqNum;
+    const availNum = Number(a.availableQty);
+    if (totalReq > availNum) {
+      const u = toShortUom(l.uomCode);
+      return `Requested qty (${qty(totalReq)}${u ? ` ${u}` : ''}) exceeds Available Live Stock (${qty(availNum)}${u ? ` ${u}` : ''}).`;
+    }
+    return undefined;
+  };
   // The server names refused lines by their index among the lines sent (itemLines).
   const sentUids = useRef<string[]>([]);
   const lineError = (uid: string): string | undefined => {
     const n = sentUids.current.indexOf(uid);
     return n >= 0 ? errors[`lines.${n}.itemId`] : undefined;
   };
-  /** What is wrong with a line's quantity: the server's word on the last save, else the form's own check once a save was tried. */
+  /** What is wrong with a line's quantity: live stock limit, server's word on the last save, or basic qty check. */
   const qtyProblem = (uid: string): string | undefined => {
     const n = sentUids.current.indexOf(uid);
-    return (n >= 0 ? errors[`lines.${n}.requestedQty`] : undefined) ?? (saveAttempted ? qtyCheck.problems.get(uid) : undefined);
+    const l = lines.find((x) => x.uid === uid);
+    return (
+      (l ? exceedProblemFor(l) : undefined)
+      ?? (n >= 0 ? errors[`lines.${n}.requestedQty`] : undefined)
+      ?? (saveAttempted ? qtyCheck.problems.get(uid) : undefined)
+    );
   };
 
   const save = useMutation({
@@ -347,12 +376,21 @@ export default function RequisitionForm() {
     if (!costCentreId) issues.costCentreId = 'Select a cost centre.';
     if (itemLines.length === 0) issues.lines = 'Add at least one item line with a quantity.';
     else if (qtyCheck.message) issues.lines = qtyCheck.message;
-    // Zero Live Stock restriction: refuse only the lines whose item has nothing available.
+    // Live Available Stock restriction: block zero stock AND requestedQty > availableQty item-wise.
     const blocked = itemLines.filter((l) => availabilityOf(l.itemId)?.blocked);
-    if (blocked.length > 0) {
+    const exceeded = itemLines.filter((l) => Boolean(exceedProblemFor(l)));
+    if (blocked.length > 0 || exceeded.length > 0) {
       sentUids.current = itemLines.map((l) => l.uid);
-      itemLines.forEach((l, n) => { if (availabilityOf(l.itemId)?.blocked) issues[`lines.${n}.itemId`] = ZERO_STOCK_MESSAGE; });
-      issues.lines = `${ZERO_STOCK_MESSAGE} Remove or change: ${blocked.map((l) => l.itemCode).join(', ')}.`;
+      itemLines.forEach((l, n) => {
+        if (availabilityOf(l.itemId)?.blocked) issues[`lines.${n}.itemId`] = ZERO_STOCK_MESSAGE;
+        const ex = exceedProblemFor(l);
+        if (ex) issues[`lines.${n}.requestedQty`] = ex;
+      });
+      if (blocked.length > 0) {
+        issues.lines = `${ZERO_STOCK_MESSAGE} Remove or change: ${blocked.map((l) => l.itemCode).join(', ')}.`;
+      } else if (exceeded.length > 0) {
+        issues.lines = exceedProblemFor(exceeded[0]!)!;
+      }
     }
     setErrors(issues);
     if (Object.keys(issues).length > 0) {
@@ -373,7 +411,7 @@ export default function RequisitionForm() {
       <PageHeader
         title={isEdit ? 'Edit Requisition' : 'Create Requisition'}
         subtitle={ruleOn
-          ? 'Request material for your department. Items with zero Live Available Stock cannot be requisitioned.'
+          ? 'Request material for your department. Requested quantity must not exceed Available Live Stock.'
           : 'Request material for your department. Stores issues what is physically on hand.'}
         breadcrumbs={[{ label: 'Requisition', to: '/requisitions' }, { label: isEdit ? 'Edit' : 'New' }]}
         actions={
@@ -558,14 +596,14 @@ export default function RequisitionForm() {
                       {(() => {
                         const a = availabilityOf(l.itemId);
                         const problem = lineError(l.uid) ?? (a?.blocked ? ZERO_STOCK_MESSAGE : undefined);
-                        const short = a && !a.blocked && compareQty(a.availableQty, l.requestedQty) < 0;
+                        const overLimit = Boolean(exceedProblemFor(l));
                         return (
                           <>
                             <td
                               className="right num"
                               style={{
-                                color: problem ? 'var(--danger-600)' : short ? 'var(--warning-600)' : 'var(--text-faint)',
-                                fontWeight: problem || short ? 600 : 400,
+                                color: problem || overLimit ? 'var(--danger-600)' : 'var(--text-faint)',
+                                fontWeight: problem || overLimit ? 600 : 400,
                                 whiteSpace: 'normal',
                               }}
                               title={a ? `Live stock ${qty(a.liveStockQty)} − held by approved requisitions ${qty(a.allocatedQty)} = available ${qty(a.availableQty)}` : undefined}
@@ -654,8 +692,7 @@ export default function RequisitionForm() {
             <>
               <strong>Save draft</strong> keeps this editable. <strong>Submit for HOD approval</strong> sends it to your
               department's HOD. {ruleOn
-                ? <>An item with zero Live Available Stock cannot be requisitioned (Inventory Controls). Requesting more
-                  than is available is allowed; Stores issues what is physically on hand.</>
+                ? <>An item with zero Live Available Stock cannot be requisitioned and Requested Quantity must not exceed Available Live Stock (Inventory Controls).</>
                 : <>Requesting more than the current Live Stock is allowed; Stores decides the actual issue quantity
                   later, limited only by what is physically on hand at that time.</>}
             </>

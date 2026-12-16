@@ -138,7 +138,8 @@ describe('movementMeta', () => {
   it('lists every type the stock ledger records, each with a label of its own', () => {
     expect([...LEDGER_TXN_TYPES].sort()).toEqual([
       'DIRECT_ISSUE', 'DIRECT_ISSUE_REVERSAL', 'GRN_INWARD', 'GRN_REVERSAL', 'INVENTORY_ADJUST', 'INVENTORY_IN',
-      'INVENTORY_OUT', 'INVENTORY_REVERSAL', 'REQUISITION_ISSUE', 'REQUISITION_REVERSAL', 'SHEET_SYNC',
+      'INVENTORY_OUT', 'INVENTORY_REVERSAL', 'LOSS_DESTRUCTION', 'LOSS_DESTRUCTION_REVERSAL',
+      'NRGP_OUTWARD', 'NRGP_REVERSAL', 'REQUISITION_ISSUE', 'REQUISITION_REVERSAL', 'SHEET_SYNC',
       'STOCK_ADJUSTMENT', 'STOCK_ADJUSTMENT_REVERSAL', 'STOCK_ALIGNMENT',
     ]);
     const labels = LEDGER_TXN_TYPES.map((t) => movementMeta(t).label);

@@ -13,8 +13,9 @@ import { z } from 'zod';
 import { query, queryOne, execute, withTransaction, txQuery, txQueryOne, SqlBuilder, itemPendingGrnJoin, type Queryable } from '../../db/index.js';
 import {
   asyncHandler, sendOk, sendCreated, sendPage, validateBody, validateQuery,
-  parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvArray, csvIdArray,
+  parsedQuery, listQuerySchema, resolveSort, offsetOf, idParam, csvArray, csvIdArray, attachmentDisposition,
 } from '../../core/http.js';
+import { tableXlsx, XLSX_TABLE_CAP } from '../../core/xlsx-table.js';
 import { NotFoundError, BusinessRuleError, ValidationError, AuthorizationError, ConflictError } from '../../core/errors.js';
 import { requirePermission, requireAnyPermission } from '../../auth/middleware.js';
 import { auditIn, audit, actorFrom } from '../../core/audit.js';
@@ -399,20 +400,255 @@ router.get(
  * available, and whether the Zero Live Stock restriction blocks the item. */
 const availabilitySchema = z.object({
   itemIds: z.string().trim().regex(/^\d+(,\d+)*$/, 'Comma-separated item ids.'),
+  excludeRequisitionId: z.coerce.number().int().positive().optional(),
 });
 router.get(
   '/stock-availability',
   requireAnyPermission('requisition.create', 'requisition.view', 'requisition.issue'),
   asyncHandler(async (req, res) => {
-    const { itemIds } = availabilitySchema.parse(req.query);
+    const { itemIds, excludeRequisitionId } = availabilitySchema.parse(req.query);
     const ids = itemIds.split(',').map(Number).slice(0, 200);
     const result = await withTransaction(async (tx) => {
       const ruleOn = await zeroStockRestrictionOn(tx);
-      const avail = await itemAvailability(tx, ids, { ruleOn });
+      const avail = await itemAvailability(tx, ids, { ruleOn, excludeRequisitionId });
       return { ruleOn, items: [...avail.values()] };
     });
     res.set('Cache-Control', 'no-store');
     sendOk(res, result, { message: ZERO_STOCK_MESSAGE, readAt: new Date().toISOString() });
+  }),
+);
+
+/* ── GET /requisitions/issued-items — Actual issued material transactions ──────
+ * Strictly returns ONLY item-wise rows where material was physically issued
+ * (ri.status = 'POSTED' AND ril.issue_qty > 0), excluding un-issued requests,
+ * pending approvals, approved-but-unissued requisitions, and cancelled rows. */
+const issuedItemsSchema = listQuerySchema.extend({
+  status: csvArray,
+  departmentId: csvIdArray,
+  itemId: csvIdArray,
+  dateFrom: dateStr.optional(),
+  dateTo: dateStr.optional(),
+  ids: csvIdArray,
+});
+
+const ISSUED_STATUS_EXPR = `
+  CASE
+    WHEN COALESCE(v.pending_qty, 0) <= 0 AND (rh.status IN ('FULLY_ISSUED', 'CLOSED') OR rl.short_closed_at IS NOT NULL) THEN 'Completed'
+    WHEN COALESCE(v.pending_qty, 0) > 0 THEN 'Partially Issued'
+    ELSE 'Issued'
+  END`;
+
+const ISSUED_FROM = `
+  FROM requisition_issue_lines ril
+  JOIN requisition_issues ri ON ri.id = ril.requisition_issue_id
+  JOIN requisition_headers rh ON rh.id = ri.requisition_id
+  JOIN requisition_lines rl ON rl.id = ril.requisition_line_id
+  JOIN v_requisition_line_balance v ON v.requisition_line_id = rl.id
+  LEFT JOIN items itm ON itm.id = ril.item_id
+  LEFT JOIN lookups u ON u.id = COALESCE(ril.uom_id, rl.uom_id, itm.uom_id)
+  LEFT JOIN lookups d ON d.id = rh.department_id
+  LEFT JOIN users ru ON ru.id = rh.requester_user_id
+  LEFT JOIN users ibu ON ibu.id = ri.store_user_id`;
+
+function buildIssuedItemsFilter(q: z.infer<typeof issuedItemsSchema>): SqlBuilder {
+  const b = new SqlBuilder();
+  b.addRaw(`ri.status = 'POSTED'`);
+  b.addRaw(`ril.issue_qty > 0`);
+  b.addRaw(`rh.status NOT IN ('DRAFT', 'PENDING_APPROVAL', 'RETURNED', 'REJECTED', 'CANCELLED')`);
+  b.addIn('ril.id', q.ids);
+  b.addIn('rh.department_id', q.departmentId);
+  b.addIn('ril.item_id', q.itemId);
+  b.add('ri.issue_date >= ?', q.dateFrom);
+  b.add('ri.issue_date <= ?', q.dateTo);
+  if (q.status && q.status.length > 0) {
+    const p = b.push(q.status);
+    b.addRaw(`(${ISSUED_STATUS_EXPR}) = ANY(${p})`);
+  }
+  if (q.search) {
+    const p = b.push(`%${q.search.toLowerCase()}%`);
+    b.addRaw(
+      `(lower(ri.issue_slip_no) LIKE ${p} ` +
+      `OR lower(rh.requisition_no) LIKE ${p} ` +
+      `OR lower(COALESCE(itm.item_code, rl.item_code, '')) LIKE ${p} ` +
+      `OR lower(COALESCE(NULLIF(itm.item_name, ''), itm.item_description, rl.item_description, '')) LIKE ${p} ` +
+      `OR lower(COALESCE(d.name, rh.department_name, '')) LIKE ${p} ` +
+      `OR lower(COALESCE(ru.employee_name, rh.employee_name, '')) LIKE ${p} ` +
+      `OR lower(COALESCE(ibu.employee_name, '')) LIKE ${p})`,
+    );
+  }
+  return b;
+}
+
+const ISSUED_SORTABLE: Record<string, string> = {
+  issueDate: 'ri.issue_date',
+  issueSlipNo: 'ri.issue_slip_no',
+  requisitionNo: 'rh.requisition_no',
+  itemCode: 'itm.item_code',
+  actualIssuedQty: 'ril.issue_qty',
+  createdAt: 'ri.created_at',
+};
+
+router.get(
+  '/issued-items',
+  requirePermission('requisition.view'),
+  validateQuery(issuedItemsSchema),
+  asyncHandler(async (_req, res) => {
+    const q = parsedQuery<z.infer<typeof issuedItemsSchema>>(res);
+    const b = buildIssuedItemsFilter(q);
+    const totalRow = await queryOne<{ n: string }>(`SELECT COUNT(*)::int AS n ${ISSUED_FROM} ${b.where()}`, b.params);
+    const total = Number(totalRow?.n ?? 0);
+    const order = resolveSort(q, ISSUED_SORTABLE, 'issueDate');
+    const limit = b.push(q.pageSize);
+    const offset = b.push(offsetOf(q));
+
+    const rows = await query<Record<string, unknown>>(
+      `SELECT ril.id AS issue_line_id,
+              ri.id AS issue_id,
+              rh.id AS requisition_id,
+              rl.id AS requisition_line_id,
+              ri.issue_slip_no,
+              rh.requisition_no,
+              ri.issue_date,
+              ri.issue_time,
+              COALESCE(d.name, rh.department_name, '') AS department_name,
+              COALESCE(ru.employee_name, rh.employee_name, '') AS requested_by,
+              COALESCE(ru.employee_id, rh.employee_code, '') AS requested_by_code,
+              ril.item_id,
+              COALESCE(itm.item_code, rl.item_code) AS item_code,
+              COALESCE(NULLIF(itm.item_name, ''), itm.item_description, rl.item_description) AS item_name,
+              u.code AS uom_code,
+              rl.requested_qty AS requisition_qty,
+              rl.requested_qty AS approved_qty,
+              ril.issue_qty AS actual_issued_qty,
+              COALESCE(v.pending_qty, 0) AS pending_issue_qty,
+              COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
+              COALESCE(ibu.employee_name, '') AS issued_by,
+              ${ISSUED_STATUS_EXPR} AS status
+         ${ISSUED_FROM}
+         ${b.where()}
+        ORDER BY ${order}, ril.id DESC
+        LIMIT ${limit} OFFSET ${offset}`,
+      b.params,
+    );
+
+    const sb = buildIssuedItemsFilter(q);
+    const summary = await queryOne<{
+      txn_count: string;
+      slip_count: string;
+      req_count: string;
+      total_issued_qty: string;
+      total_pending_qty: string;
+      completed_cnt: string;
+      partial_cnt: string;
+    }>(
+      `SELECT COUNT(*)::int AS txn_count,
+              COUNT(DISTINCT ri.id)::int AS slip_count,
+              COUNT(DISTINCT rh.id)::int AS req_count,
+              COALESCE(SUM(ril.issue_qty), 0) AS total_issued_qty,
+              COALESCE(SUM(v.pending_qty), 0) AS total_pending_qty,
+              COUNT(*) FILTER (WHERE (${ISSUED_STATUS_EXPR}) = 'Completed')::int AS completed_cnt,
+              COUNT(*) FILTER (WHERE (${ISSUED_STATUS_EXPR}) = 'Partially Issued')::int AS partial_cnt
+         ${ISSUED_FROM}
+         ${sb.where()}`,
+      sb.params,
+    );
+
+    sendPage(res, rows, total, q.page, q.pageSize, { summary });
+  }),
+);
+
+router.get(
+  '/issued-items/export',
+  requireAnyPermission('requisition.export', 'requisition.issue'),
+  validateQuery(issuedItemsSchema.extend({ format: z.enum(['xlsx', 'csv']).optional().default('xlsx') })),
+  asyncHandler(async (req, res) => {
+    const q = parsedQuery<z.infer<typeof issuedItemsSchema> & { format: 'xlsx' | 'csv' }>(res);
+    const b = buildIssuedItemsFilter(q);
+    const lim = b.push(XLSX_TABLE_CAP);
+    const rows = await query<Record<string, unknown>>(
+      `SELECT ROW_NUMBER() OVER (ORDER BY ri.issue_date DESC, ril.id DESC)::int AS sr_no,
+              ri.issue_slip_no,
+              rh.requisition_no,
+              ri.issue_date,
+              COALESCE(d.name, rh.department_name, '') AS department_name,
+              COALESCE(ru.employee_name, rh.employee_name, '') AS requested_by,
+              COALESCE(itm.item_code, rl.item_code) AS item_code,
+              COALESCE(NULLIF(itm.item_name, ''), itm.item_description, rl.item_description) AS item_name,
+              u.code AS uom_code,
+              rl.requested_qty AS requisition_qty,
+              rl.requested_qty AS approved_qty,
+              ril.issue_qty AS actual_issued_qty,
+              COALESCE(v.pending_qty, 0) AS pending_issue_qty,
+              COALESCE(itm.live_stock_qty, 0) AS live_stock_qty,
+              COALESCE(ibu.employee_name, '') AS issued_by,
+              ${ISSUED_STATUS_EXPR} AS status
+         ${ISSUED_FROM}
+         ${b.where()}
+        ORDER BY ri.issue_date DESC, ril.id DESC
+        LIMIT ${lim}`,
+      b.params,
+    );
+
+    if (q.format === 'csv') {
+      const headers = [
+        'Sr. No.', 'Issue Slip No.', 'Requisition No.', 'Issue Date', 'Department', 'Requested By',
+        'Item Code', 'Item Name', 'UOM', 'Requisition Qty', 'Approved Qty',
+        'Actual Issued Qty', 'Pending Issue Qty', 'Live Stock', 'Issued By', 'Status',
+      ];
+      const escCsv = (val: unknown) => {
+        let s = val == null ? '' : val instanceof Date ? val.toISOString().slice(0, 10) : String(val);
+        if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+        return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      };
+      const lines = [
+        headers.map(escCsv).join(','),
+        ...rows.map((r) => [
+          r.sr_no, r.issue_slip_no, r.requisition_no, r.issue_date, r.department_name, r.requested_by,
+          r.item_code, r.item_name, r.uom_code, r.requisition_qty, r.approved_qty,
+          r.actual_issued_qty, r.pending_issue_qty, r.live_stock_qty, r.issued_by, r.status,
+        ].map(escCsv).join(',')),
+      ];
+      const buf = Buffer.from('\uFEFF' + lines.join('\r\n'), 'utf8');
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', attachmentDisposition('requisition-issued-items', 'csv'));
+      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(buf);
+    } else {
+      const buf = await tableXlsx({
+        title: 'Requisition Material Issue Register',
+        sheet: 'Issued Items',
+        filters: [q.search ? `Search: ${q.search}` : 'All actual issued transactions'],
+        generatedBy: `${req.user!.employeeName ?? ''} (${req.user!.employeeId ?? ''})`.trim(),
+        columns: [
+          { key: 'sr_no', label: 'Sr. No.', width: 8 },
+          { key: 'issue_slip_no', label: 'Issue Slip No.', width: 20 },
+          { key: 'requisition_no', label: 'Requisition No.', width: 20 },
+          { key: 'issue_date', label: 'Issue Date', type: 'date', width: 13 },
+          { key: 'department_name', label: 'Department', width: 18 },
+          { key: 'requested_by', label: 'Requested By', width: 20 },
+          { key: 'item_code', label: 'Item Code', width: 16 },
+          { key: 'item_name', label: 'Item Name', width: 28 },
+          { key: 'uom_code', label: 'UOM', width: 8 },
+          { key: 'requisition_qty', label: 'Requisition Qty', type: 'qty', width: 14 },
+          { key: 'approved_qty', label: 'Approved Qty', type: 'qty', width: 14 },
+          { key: 'actual_issued_qty', label: 'Actual Issued Qty', type: 'qty', width: 15 },
+          { key: 'pending_issue_qty', label: 'Pending Issue Qty', type: 'qty', width: 15 },
+          { key: 'live_stock_qty', label: 'Live Stock', type: 'qty', width: 14 },
+          { key: 'issued_by', label: 'Issued By', width: 18 },
+          { key: 'status', label: 'Status', width: 16 },
+        ],
+        rows,
+        total: rows.length,
+      });
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', attachmentDisposition('requisition-issued-items', 'xlsx'));
+      res.setHeader('Content-Length', String(buf.length));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.end(buf);
+    }
+    await audit({ actor: actorFrom(req), action: 'EXPORT', entity: 'requisition_issue', message: `Exported ${rows.length} issued item row(s).` });
   }),
 );
 
@@ -562,7 +798,12 @@ const requisitionSchema = z.object({
 
 type RequisitionBody = z.infer<typeof requisitionSchema>;
 
-async function writeRequisitionLines(tx: Queryable, requisitionId: number, lines: RequisitionBody['lines']): Promise<void> {
+async function writeRequisitionLines(
+  tx: Queryable,
+  requisitionId: number,
+  lines: RequisitionBody['lines'],
+  excludeRequisitionId?: number,
+): Promise<void> {
   const itemIds = [...new Set(lines.map((l) => l.itemId))];
   const items = await txQuery<{ id: number; item_code: string; item_description: string; uom_id: number | null; main_group_id: number | null; is_active: boolean }>(
     tx, 'SELECT id, item_code, item_description, uom_id, main_group_id, is_active FROM items WHERE id = ANY($1) AND deleted_at IS NULL', [itemIds],
@@ -579,9 +820,9 @@ async function writeRequisitionLines(tx: Queryable, requisitionId: number, lines
   assertWholeUnitQuantities(lines.map((l, i) => ({
     field: `lines.${i}.requestedQty`, lineNo: i + 1, itemCode: itemMap.get(l.itemId)!.item_code, qty: l.requestedQty, unitCode: units.get(l.itemId),
   })));
-  // Zero Live Stock restriction (setting requisition.restrict_zero_stock, ON by default): only the
-  // lines whose item has no Live Available Stock are refused, each named (domain/requisition-stock.ts).
-  await assertRequisitionStock(tx, lines);
+  // Live Available Stock validation (setting requisition.restrict_zero_stock, ON by default):
+  // checks zero stock AND Requested Qty <= Available Live Stock item-wise under row lock.
+  await assertRequisitionStock(tx, lines, { excludeRequisitionId });
 
   let mainGroupNames = new Map<number, string>();
   const groupIds = [...new Set(items.map((i) => i.main_group_id).filter((v): v is number => v != null))];
@@ -752,7 +993,7 @@ router.put(
       // The new lines are written BEFORE the status changes: the submit trigger (074) checks the
       // lines saved at that moment, so writing them after refused a resubmit over a zero-stock
       // line this very edit had removed, with a message naming no line on the form.
-      await writeRequisitionLines(tx, id, body.lines);
+      await writeRequisitionLines(tx, id, body.lines, id);
 
       // Two separate statements, not one with an optional fragment: the old
       // single statement numbered its parameters for the "submit" case only, so
@@ -841,13 +1082,16 @@ function transitionRoute(path: string, opts: TransitionOptions): void {
         if (!opts.hodOnly) assertOwnRequisition(req, header);
         assertNotAlready('Requisition', header.requisition_no, header.status, opts.to);
         assertRequisitionTransition(header.status, opts.to);
-        if (opts.action === 'SUBMIT') {
-          // Zero Live Stock restriction: a draft saved earlier (or while the rule was OFF) is checked
-          // again when it is submitted.
-          const submitLines = await txQuery<{ item_id: number }>(
-            tx, 'SELECT item_id FROM requisition_lines WHERE requisition_id = $1 ORDER BY line_no, id', [id],
+        if (opts.action === 'SUBMIT' || opts.action === 'APPROVE') {
+          // Live Stock validation: revalidated on submit and again at HOD approval under item FOR UPDATE lock.
+          const stockLines = await txQuery<{ item_id: number; requested_qty: string }>(
+            tx, 'SELECT item_id, requested_qty FROM requisition_lines WHERE requisition_id = $1 ORDER BY line_no, id', [id],
           );
-          await assertRequisitionStock(tx, submitLines.map((l) => ({ itemId: Number(l.item_id) })));
+          await assertRequisitionStock(
+            tx,
+            stockLines.map((l) => ({ itemId: Number(l.item_id), requestedQty: l.requested_qty })),
+            { excludeRequisitionId: id },
+          );
         }
 
         // Approve / reject / return (department-wise HOD scoping, P3):
@@ -1217,9 +1461,23 @@ router.post(
         }
 
         const issueQty = toQty(line.issueQty);
-        // Rule 8/24: the ONLY ceiling is current stock — issueRequisitionLine
-        // enforces that atomically under the item row lock. Rule 24 (explicit):
-        // NEVER check issueQty against requested/pending — over-issue is allowed.
+        // Reserve check when restriction is ON: when issuing beyond this line's pending requested
+        // balance, ensure we do not consume stock already allocated to other approved requisitions.
+        if (await zeroStockRestrictionOn(tx)) {
+          const pendingForLine = dec(bal.requested_qty).minus(dec(bal.issued_qty));
+          if (dec(issueQty).greaterThan(pendingForLine)) {
+            const availForIssue = await itemAvailability(tx, [bal.item_id], {
+              lock: true, ruleOn: true, excludeRequisitionId: id,
+            });
+            const otherAvail = availForIssue.get(Number(bal.item_id));
+            if (otherAvail && dec(issueQty).greaterThan(dec(otherAvail.availableQty))) {
+              throw BusinessRuleError(
+                `Cannot over-issue ${toQty(issueQty)} for ${bal.item_code}: after reserving ${otherAvail.allocatedQty} for other open requisitions, only ${otherAvail.availableQty} is unallocated (live stock ${otherAvail.liveStockQty}).`,
+              );
+            }
+          }
+        }
+        // Concurrency-safe deduction: issueRequisitionLine locks `items FOR UPDATE OF i` and rejects if live_stock_qty < issueQty.
         const { resolvedAllocations } = await issueRequisitionLine(
           tx, { item_id: bal.item_id, uom_id: bal.uom_id }, issueQty,
           {

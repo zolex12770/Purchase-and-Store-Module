@@ -51,6 +51,7 @@ const GrnDetail      = lazy(() => import('./pages/grn/GrnDetail'));
 const GrnAnalysis    = lazy(() => import('./pages/grn/GrnAnalysis'));
 const GrnLabels      = lazy(() => import('./pages/grn/GrnLabels'));
 const RequisitionList     = lazy(() => import('./pages/requisition/RequisitionList'));
+const RequisitionIssuedList = lazy(() => import('./pages/requisition/RequisitionIssuedList'));
 const RequisitionForm     = lazy(() => import('./pages/requisition/RequisitionForm'));
 const RequisitionDetail   = lazy(() => import('./pages/requisition/RequisitionDetail'));
 const RequisitionAnalysis = lazy(() => import('./pages/requisition/RequisitionAnalysis'));
@@ -269,6 +270,7 @@ export default function App() {
                 <Route path="/requisitions/mine" element={guard('requisition.view', <RequisitionList scope="mine" />)} />
                 <Route path="/requisitions/hod-queue" element={guard('requisition.approve', <RequisitionList scope="hod-pending" />)} />
                 <Route path="/requisitions/store-queue" element={guard('requisition.issue', <RequisitionList scope="store-queue" />)} />
+                <Route path="/requisitions/issued" element={guard('requisition.view', <RequisitionIssuedList />)} />
                 <Route path="/requisitions/analysis" element={guardAnalysis('requisition', <RequisitionAnalysis />)} />
                 <Route path="/requisitions/:id" element={guard('requisition.view', <RequisitionDetail />)} />
                 <Route path="/requisitions/:id/edit" element={guard('requisition.edit', <RequisitionForm />)} />

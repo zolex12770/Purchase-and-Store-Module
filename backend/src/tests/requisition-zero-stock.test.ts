@@ -140,7 +140,9 @@ describe('Zero Live Stock restriction — ON by default', () => {
     const held = await create(userToken, [['ZS-HELD', 1]]);
     expect(held.status).toBe(422);
     expect(held.body.error.issues[0].message).toMatch(/live stock 5, already held by approved requisitions 5, available 0/);
-    const part = await create(userToken, [['ZS-PART', 4]]); // more than available is still allowed: only zero is refused
+    const over = await create(userToken, [['ZS-PART', 4]]); // exceeds available (2) -> blocked by new cap rule
+    expect(over.status).toBe(422);
+    const part = await create(userToken, [['ZS-PART', 2]]); // within available (2) -> allowed
     expect(part.status).toBe(201);
   });
 
@@ -290,9 +292,9 @@ describe('concurrent requisitions', () => {
       create(userToken, [['ZS-NEG', 1], ['ZS-POS', 1]], true),
       create(userToken, [['ZS-POS', 2]], true),
     ]);
-    expect(results.map((r) => r.status)).toEqual([201, 422, 201, 422, 201]);
-    expect(await reqCount()).toBe(before + 3);
+    expect(results.map((r) => r.status)).toEqual([201, 422, 422, 422, 201]);
+    expect(await reqCount()).toBe(before + 2);
     const nos = results.filter((r) => r.status === 201).map((r) => r.body.data.requisitionNo ?? r.body.data.requisition_no);
-    expect(new Set(nos).size).toBe(3);
+    expect(new Set(nos).size).toBe(2);
   });
 });

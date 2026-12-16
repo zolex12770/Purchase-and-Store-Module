@@ -26,6 +26,7 @@ import { startFmsCloseScheduler, stopFmsCloseScheduler } from './modules/fms-clo
 import { startJobWorkScheduler, stopJobWorkScheduler } from './modules/job-work/scheduler.js';
 import { startImportedItemsScheduler, stopImportedItemsScheduler } from './modules/imported-items/sync.js';
 import { startFollowUpScheduler, stopFollowUpScheduler } from './modules/follow-ups/sync.js';
+import { startLossDestroySheetScheduler, stopLossDestroySheetScheduler } from './modules/loss-destruction/sheet-sync.js';
 import { ensureHistoricalQcImported } from './modules/qc/logbook-fms-sync.js';
 
 const BANNER = `
@@ -115,6 +116,7 @@ async function bootstrap(): Promise<void> {
   startJobWorkScheduler();
   startImportedItemsScheduler();
   startFollowUpScheduler();
+  startLossDestroySheetScheduler();
 
   if (env.NODE_ENV !== 'test') {
     setTimeout(() => {
@@ -142,6 +144,7 @@ async function bootstrap(): Promise<void> {
     stopJobWorkScheduler();
     stopImportedItemsScheduler();
     stopFollowUpScheduler();
+    stopLossDestroySheetScheduler();
   stopReplicaScheduler();
     stopBackupScheduler();
     stopInventoryScheduler();

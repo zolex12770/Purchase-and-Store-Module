@@ -226,6 +226,10 @@ const MOVEMENT_LABEL: Record<string, string> = {
   DIRECT_ISSUE_REVERSAL: 'Direct issue reversal',
   STOCK_ADJUSTMENT: 'Count adjustment',
   STOCK_ADJUSTMENT_REVERSAL: 'Count adjustment reversal',
+  LOSS_DESTRUCTION: 'Loss & Destroy (Scrap)',
+  LOSS_DESTRUCTION_REVERSAL: 'Loss & Destroy reversal',
+  NRGP_OUTWARD: 'NRGP outward',
+  NRGP_REVERSAL: 'NRGP reversal',
   // Movements entered on the category workspaces (backend domain/inventory.ts).
   INVENTORY_IN: 'Receipt entered in ERP',
   INVENTORY_OUT: 'Issue entered in ERP',
@@ -248,6 +252,7 @@ const MOVEMENT_LABEL: Record<string, string> = {
 export const LEDGER_TXN_TYPES = [
   'GRN_INWARD', 'GRN_REVERSAL', 'REQUISITION_ISSUE', 'REQUISITION_REVERSAL',
   'DIRECT_ISSUE', 'DIRECT_ISSUE_REVERSAL', 'STOCK_ADJUSTMENT', 'STOCK_ADJUSTMENT_REVERSAL',
+  'LOSS_DESTRUCTION', 'LOSS_DESTRUCTION_REVERSAL', 'NRGP_OUTWARD', 'NRGP_REVERSAL',
   'INVENTORY_IN', 'INVENTORY_OUT', 'INVENTORY_ADJUST', 'INVENTORY_REVERSAL',
   'SHEET_SYNC', 'STOCK_ALIGNMENT',
 ] as const;

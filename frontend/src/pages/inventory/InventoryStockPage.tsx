@@ -1588,6 +1588,11 @@ export default function InventoryStockPage() {
         meta={!dataAdmin && !CATEGORY_TABS.includes(currentTab) ? <StockAsOf /> : undefined}
         actions={
           <div className="row" style={{ gap: 'var(--sp-2)' }}>
+            {currentTab === 'overview' && can('loss_destruction.view') && (
+              <Button variant="secondary" size="sm" onClick={() => navigate('/inventory/loss-destruction')}>
+                Loss & Destroy
+              </Button>
+            )}
             {currentTab === 'overview' && can('inventory.adjust') && dataAdmin && (
               <Button
                 variant="primary"

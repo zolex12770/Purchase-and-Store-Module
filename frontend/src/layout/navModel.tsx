@@ -6,7 +6,7 @@ import type { ReactNode } from 'react';
 import {
   LayoutDashboard, Database, FileText, ShoppingCart, Truck, Shield, RefreshCw, Package, Building2, Tags,
   Users as UsersIcon, ScrollText, HardDriveDownload, ArrowLeftRight, Settings, CircleAlert, Zap, Tag,
-  PackageSearch, PackageCheck, ListChecks, Home, ShieldCheck, Boxes, PackageMinus, History,
+  PackageSearch, PackageCheck, CheckCircle2, ListChecks, Home, ShieldCheck, Boxes, PackageMinus, History,
   ClipboardCheck, Layers, BarChart3, Factory, Warehouse, Wrench, Activity,
   Bell, KeyRound, Barcode, Gauge, AlertTriangle, Globe,
 } from 'lucide-react';
@@ -175,6 +175,7 @@ export const NAV: NavEntry[] = [
       { to: '/requisitions/mine', label: 'My requisitions', icon: <FileText size={14} />, permission: 'requisition.view' },
       { to: '/requisitions/hod-queue', label: 'Waiting for my approval', icon: <ListChecks size={14} />, permission: 'requisition.approve' },
       { to: '/requisitions/store-queue', label: 'Material to issue', icon: <PackageSearch size={14} />, permission: 'requisition.issue' },
+      { to: '/requisitions/issued', label: 'Issue', icon: <CheckCircle2 size={14} />, permission: 'requisition.view' },
       { to: '/requisitions/analysis', label: 'Requisition analysis', icon: <BarChart3 size={14} />, ...analysisRights('requisition') },
     ],
   },
@@ -199,7 +200,7 @@ export const NAV: NavEntry[] = [
       { to: '/inventory/direct-issue', label: 'Direct issue', icon: <PackageMinus size={14} />, ...SCREEN_ACCESS['/inventory/direct-issue'], section: 'Store' },
       { to: '/inventory/nrgp', label: 'Non-returnable gate pass (NRGP)', icon: <Truck size={14} />, permission: 'nrgp.view', section: 'Store' },
       { to: '/inventory/racks', label: 'Rack management', icon: <Warehouse size={14} />, permission: 'rack.view', section: 'Store' },
-      { to: '/inventory/loss-destruction', label: 'Loss & destruction', icon: <AlertTriangle size={14} />, permission: 'loss_destruction.view', section: 'Store' },
+      { to: '/inventory/loss-destruction', label: 'Loss & Destroy', icon: <AlertTriangle size={14} />, permission: 'loss_destruction.view', section: 'Store' },
       { to: '/inventory?tab=auto-indent', label: 'Auto-indent', icon: <Zap size={14} />, ...INVENTORY_TAB.autoIndent, section: 'Store' },
     ],
   },
