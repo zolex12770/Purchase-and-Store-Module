@@ -9,7 +9,7 @@ import { query, queryOne, withTransaction, txQueryOne, SqlBuilder, type Queryabl
 import { NotFoundError, BusinessRuleError } from '../../core/errors.js';
 import { kolkataToday } from '../../core/http.js';
 import { addContains, addFyFilter } from '../../domain/list-filters.js';
-import { totalsByUom, type UomTotal } from '../../domain/pending.js';
+import { totalsByUom, IST_TODAY_SQL, type UomTotal } from '../../domain/pending.js';
 import {
   computeFollowUpState,
   FOLLOWUP_REMINDER_WINDOW_DAYS,
@@ -252,16 +252,16 @@ function hydrateFollowUpRow(r: RawFollowUpRow, today: string): FollowUpRowDto {
   };
 }
 
-function sqlStatusExpression(todayParam: string): string {
+function sqlStatusExpression(): string {
   const isOpenSql = `(v.po_status IN ('OPEN', 'PARTIALLY_RECEIVED') AND NOT v.is_closed AND v.open_pending_qty > 0)`;
-  const daysRemSql = `(${TARGET_DATE_SQL} - ${todayParam}::date)`;
+  const daysRemSql = `(${TARGET_DATE_SQL} - ${IST_TODAY_SQL})`;
   return `
     CASE
       WHEN NOT ${isOpenSql} THEN 'FULLY_RECEIVED'
       WHEN ${TARGET_DATE_SQL} IS NOT NULL AND ${daysRemSql} < 0 THEN 'OVERDUE'
       WHEN ${TARGET_DATE_SQL} IS NOT NULL AND ${daysRemSql} = 0 THEN 'DELIVERY_DUE'
       WHEN (${TARGET_DATE_SQL} IS NOT NULL AND ${daysRemSql} = ${FOLLOWUP_REMINDER_WINDOW_DAYS})
-           OR (pf.next_followup_date IS NOT NULL AND pf.next_followup_date <= ${todayParam}::date) THEN 'FOLLOWUP_TODAY'
+           OR (pf.next_followup_date IS NOT NULL AND pf.next_followup_date <= ${IST_TODAY_SQL}) THEN 'FOLLOWUP_TODAY'
       WHEN ${TARGET_DATE_SQL} IS NOT NULL AND ${daysRemSql} BETWEEN 1 AND ${FOLLOWUP_REMINDER_WINDOW_DAYS - 1} THEN 'DUE_FOR_FOLLOWUP'
       WHEN v.received_qty > 0 AND v.open_pending_qty > 0 THEN 'PARTIALLY_RECEIVED'
       WHEN ${TARGET_DATE_SQL} IS NOT NULL THEN 'SCHEDULED'
@@ -270,10 +270,9 @@ function sqlStatusExpression(todayParam: string): string {
   `;
 }
 
-function buildFollowUpBaseFilter(q: FollowUpListQuery, today: string): { b: SqlBuilder; todayParam: string; statusExpr: string } {
+function buildFollowUpBaseFilter(q: FollowUpListQuery): { b: SqlBuilder; statusExpr: string } {
   const b = new SqlBuilder();
-  const todayParam = b.push(today);
-  const statusExpr = sqlStatusExpression(todayParam);
+  const statusExpr = sqlStatusExpression();
 
   // Follow-ups cover issued orders (never drafts or cancelled POs).
   b.addRaw("v.po_status NOT IN ('DRAFT', 'CANCELLED')");
@@ -318,7 +317,7 @@ function buildFollowUpBaseFilter(q: FollowUpListQuery, today: string): { b: SqlB
     }
   }
 
-  return { b, todayParam, statusExpr };
+  return { b, statusExpr };
 }
 
 const FOLLOWUP_FROM = `
@@ -392,7 +391,7 @@ function followUpSelectCols(userParam: string | null, statusExpr: string): strin
   `;
 }
 
-function orderByFollowUp(q: FollowUpListQuery, todayParam: string, statusExpr: string): string {
+function orderByFollowUp(q: FollowUpListQuery, statusExpr: string): string {
   const dir = q.sortDir === 'desc' ? 'DESC' : 'ASC';
   const urgencyRank = `CASE (${statusExpr})
     WHEN 'OVERDUE' THEN 0
@@ -410,10 +409,10 @@ function orderByFollowUp(q: FollowUpListQuery, todayParam: string, statusExpr: s
     case 'supplier': return `s.supplier_name ${dir}, v.po_date DESC, v.line_no ASC`;
     case 'itemCode': return `v.item_code ${dir}, v.po_date DESC`;
     case 'targetDate': return `${TARGET_DATE_SQL} ${dir} NULLS LAST, v.po_date DESC`;
-    case 'daysRemaining': return `(${TARGET_DATE_SQL} - ${todayParam}::date) ${dir} NULLS LAST, v.po_date DESC`;
+    case 'daysRemaining': return `(${TARGET_DATE_SQL} - ${IST_TODAY_SQL}) ${dir} NULLS LAST, v.po_date DESC`;
     case 'pendingQty': return `v.open_pending_qty ${dir}, v.po_date DESC`;
     default:
-      return `${urgencyRank} ASC, (${TARGET_DATE_SQL} - ${todayParam}::date) ASC NULLS LAST, v.po_date DESC, v.line_no ASC`;
+      return `${urgencyRank} ASC, (${TARGET_DATE_SQL} - ${IST_TODAY_SQL}) ASC NULLS LAST, v.po_date DESC, v.line_no ASC`;
   }
 }
 
@@ -439,10 +438,10 @@ export async function listFollowUps(
   all = false,
 ): Promise<{ rows: FollowUpRowDto[]; total: number; summary: FollowUpSummary }> {
   const today = kolkataToday();
-  const { b, todayParam, statusExpr } = buildFollowUpBaseFilter(q, today);
+  const { b, statusExpr } = buildFollowUpBaseFilter(q);
 
   // Summary counts use all filters EXCEPT q.status so filter tabs always display live counts.
-  const sumBase = buildFollowUpBaseFilter({ ...q, status: 'ALL' }, today);
+  const sumBase = buildFollowUpBaseFilter({ ...q, status: 'ALL' });
   const sumRow = await queryOne<Record<string, number | string>>(
     `SELECT COUNT(*)::int AS total_count,
             COUNT(*) FILTER (WHERE (${sumBase.statusExpr}) = 'OVERDUE')::int AS overdue_count,
@@ -470,7 +469,7 @@ export async function listFollowUps(
   }, `${FOLLOWUP_FROM} ${b.where()}`, b.params);
 
   const userParam = userId ? b.push(userId) : null;
-  const orderSql = orderByFollowUp(q, todayParam, statusExpr);
+  const orderSql = orderByFollowUp(q, statusExpr);
   const limitSql = all ? '' : `LIMIT ${b.push(q.pageSize)} OFFSET ${b.push((q.page - 1) * q.pageSize)}`;
 
   const rawRows = await query<RawFollowUpRow>(
@@ -636,8 +635,7 @@ export async function ensureFollowUpRow(
 export async function getFollowUpDetail(poLineId: number, userId: number | null) {
   const today = kolkataToday();
   const b = new SqlBuilder();
-  const todayParam = b.push(today);
-  const statusExpr = sqlStatusExpression(todayParam);
+  const statusExpr = sqlStatusExpression();
   const userParam = userId ? b.push(userId) : null;
   const lineParam = b.push(poLineId);
 
@@ -842,7 +840,7 @@ export async function acknowledgeAlert(poLineId: number, userId: number): Promis
     const fu = await ensureFollowUpRow(tx, poLineId, today);
     const detailRow = await txQueryOne<RawFollowUpRow>(
       tx,
-      `SELECT ${followUpSelectCols(null, sqlStatusExpression(`'${today}'`))}
+      `SELECT ${followUpSelectCols(null, sqlStatusExpression())}
          ${FOLLOWUP_FROM} WHERE v.po_line_id = $1`,
       [poLineId],
     );

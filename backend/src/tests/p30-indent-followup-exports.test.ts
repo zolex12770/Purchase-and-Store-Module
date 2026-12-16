@@ -373,6 +373,15 @@ describe('Priority 2 — Automated Purchase Follow-Ups & Follow Up Sheet Sync', 
     const poNo = poDetail.body.data.po_no as string;
     const poLineId = Number(poDetail.body.data.lines[0].po_line_id);
 
+    // List endpoint with status=ALL and Excel export must succeed cleanly on initial open
+    const listAllRes = await request(app).get(api('/purchase-followups?page=1&pageSize=50&status=ALL')).set(auth());
+    expect(listAllRes.status, JSON.stringify(listAllRes.body)).toBe(200);
+    expect((listAllRes.body.data as Array<{ po_line_id: number }>).some((r) => r.po_line_id === poLineId)).toBe(true);
+    expect(listAllRes.body.meta.summary.totalCount).toBeGreaterThanOrEqual(1);
+
+    const fuExp = await request(app).get(api('/purchase-followups/export?format=xlsx&status=ALL')).set(auth());
+    expect(fuExp.status).toBe(200);
+
     // Alerts include this line before acknowledgement
     const al1 = await request(app).get(api('/purchase-followups/alerts')).set(auth());
     expect(al1.status).toBe(200);
@@ -409,6 +418,11 @@ describe('Priority 2 — Automated Purchase Follow-Ups & Follow Up Sheet Sync', 
     expect(revRes.body.data.current_target_date).toBe(newTarget);
     expect(revRes.body.data.revision_count).toBe(1);
     expect(revRes.body.data.followup_status).toBe('FOLLOWUP_TODAY');
+
+    const detRes = await request(app).get(api(`/purchase-followups/${poLineId}`)).set(auth());
+    expect(detRes.status).toBe(200);
+    expect(detRes.body.data.logs).toHaveLength(1);
+    expect(detRes.body.data.revisions).toHaveLength(1);
 
     const al3 = await request(app).get(api('/purchase-followups/alerts')).set(auth());
     expect((al3.body.data.alerts as Array<{ po_line_id: number }>).some((a) => a.po_line_id === poLineId)).toBe(true);
