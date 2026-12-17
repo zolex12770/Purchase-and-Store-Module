@@ -104,6 +104,7 @@ export function deriveQualityStatusLabel(qcStatus: string, holdQty: number, reje
   if (qcStatus === 'QC_PASSED') return 'QC OK';
   if (qcStatus === 'ACCEPTED_WITH_DEVIATION') return rejectedQty > 0 ? 'QC PARTIAL REJECT' : 'APPROVED ON DEVIATION';
   if (qcStatus === 'QC_FAILED') return 'REJECTED';
+  if (qcStatus === 'REWORK') return 'REWORK (DECISION PENDING)';
   if (qcStatus === 'ON_HOLD' || holdQty > 0) return 'HOLD (DECISION PENDING)';
   if (qcStatus === 'NOT_APPLICABLE') return 'WITHOUT INSPECTION';
   return 'PENDING QC';
@@ -678,7 +679,7 @@ export async function syncQcDecisionToLogbookAndFms(
     qcResult = 'REJECTED';
     erpFinal = 'REJECT';
     retDate = retDate ?? addDaysIso(inspDate, retentionDays);
-  } else if (qi.status === 'ON_HOLD') {
+  } else if (qi.status === 'ON_HOLD' || qi.status === 'REWORK') {
     qcResult = 'HOLD';
     erpFinal = 'HOLD';
   } else if (qi.status === 'QC_IN_PROGRESS') {

@@ -24,7 +24,7 @@ import { AdvancedFilters, type AdvancedField, type AdvancedValues } from '../../
 
 /** p3-invsync: the totals the server returns with a filtered list (meta.summary). */
 interface StockTotals { items: number; totalQty: number; totalAvailable: number; totalValue: number; negativeItems: number; zeroItems: number; uom: string | null }
-interface TxnTotals { movements: number; inQty: number; outQty: number; totalQty: number; totalWeightKg: number; totalAmount: number; uom: string | null }
+interface TxnTotals { movements: number; inQty: number; physicalInQty?: number; qcExcludedQty?: number; outQty: number; totalQty: number; totalWeightKg: number; totalAmount: number; uom: string | null }
 interface TxnFacets { txnTypes: { value: string; n: number }[]; movementTypes: { value: string; n: number }[]; uoms: { value: string; n: number }[]; locations: { value: string; n: number }[] }
 const facetOptions = (rows: { value: string; n: number }[] | undefined) => (rows ?? []).map((r) => ({ value: r.value, label: `${r.value} (${r.n})` }));
 
@@ -54,6 +54,10 @@ interface CategoryItemRow {
   allocated_qty: string;
   available_qty: string;
   qc_hold_qty: string;
+  qc_excluded_qty?: string;
+  qc_rejected_qty?: string;
+  qc_rework_qty?: string;
+  qc_pending_qty?: string;
   min_stock_level: string;
   reorder_point: string;
   rack_id: string | null;
@@ -79,6 +83,9 @@ interface CategoryTxnRow {
   txn_type: string;
   direction: 'IN' | 'OUT' | 'ADJUST';
   quantity: string;
+  qc_excluded_qty?: string;
+  usable_qty?: string;
+  qc_status_ref?: string | null;
   weight_kg: string | null;
   uom: string;
   rate: string | null;
@@ -702,6 +709,11 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
         render: (r) => {
           const q = Number(r.live_stock_qty || 0);
           const pending = Number(r.erp_pending_qty || 0);
+          const qcExcl = Number(r.qc_excluded_qty || 0);
+          const qcRej = Number(r.qc_rejected_qty || 0);
+          const qcHold = Number(r.qc_hold_qty || 0);
+          const qcRw = Number(r.qc_rework_qty || 0);
+          const qcPend = Number(r.qc_pending_qty || 0);
           return (
             <div className="num cell-strong" style={{ color: q <= 0 ? 'var(--danger-600)' : 'inherit' }}>
               {qty(q)}
@@ -712,6 +724,15 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                   title={`Sheet ${qty(Number(r.sheet_live_stock_qty || 0))} ${pending > 0 ? '+' : '-'} ${qty(Math.abs(pending))} ERP movement(s) the sheet does not show yet: ${r.erp_pending_docs ?? ''}`}
                 >
                   sheet {qty(Number(r.sheet_live_stock_qty || 0))}, ERP {pending > 0 ? '+' : ''}{qty(pending)}
+                </div>
+              )}
+              {(qcExcl > 0 || qcRej > 0 || qcHold > 0 || qcRw > 0 || qcPend > 0) && (
+                <div style={{ fontSize: '10px', fontWeight: 400, color: 'var(--danger-600)' }}>
+                  {qcExcl > 0 && `Excl -${qty(qcExcl)} `}
+                  {qcRej > 0 && `Rej ${qty(qcRej)} `}
+                  {qcHold > 0 && `Hold ${qty(qcHold)} `}
+                  {qcRw > 0 && `Rework ${qty(qcRw)} `}
+                  {qcPend > 0 && `PendQC ${qty(qcPend)}`}
                 </div>
               )}
             </div>
@@ -929,6 +950,13 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
                   : dataAdmin ? `Sheet${r.source_row_index ? ` row ${r.source_row_index}` : ''}` : 'Store register'}
               </Badge>
             </span>
+            {r.qc_status_ref && (
+              <span style={{ marginLeft: 6 }}>
+                <Badge tone={r.qc_status_ref === 'QC_FAILED' || r.qc_status_ref === 'CANCELLED' ? 'danger' : 'warning'} plain>
+                  {r.qc_status_ref.replace(/_/g, ' ')}
+                </Badge>
+              </span>
+            )}
             {r.department && (
               <span style={{ fontSize: '11px', color: 'var(--text-muted)', marginLeft: 6 }}>
                 Dept: {r.department}
@@ -939,13 +967,24 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
       },
       {
         key: 'quantity',
-        header: 'Quantity',
+        header: 'Quantity (Phys / Usable)',
         align: 'right',
-        render: (r) => (
-          <div className="num cell-strong" style={{ color: r.direction === 'IN' ? 'var(--success-700)' : 'var(--danger-700)' }}>
-            {r.direction === 'IN' ? '+' : '-'}{qty(r.quantity)} {toShortUom(r.uom)}
-          </div>
-        ),
+        render: (r) => {
+          const excl = Number(r.qc_excluded_qty || 0);
+          const usable = r.usable_qty !== undefined ? Number(r.usable_qty) : Number(r.quantity);
+          return (
+            <div>
+              <div className="num cell-strong" style={{ color: r.direction === 'IN' ? (excl >= Number(r.quantity) ? 'var(--danger-700)' : 'var(--success-700)') : 'var(--danger-700)' }}>
+                {r.direction === 'IN' ? '+' : '-'}{qty(r.quantity)} {toShortUom(r.uom)}
+              </div>
+              {r.direction === 'IN' && excl > 0 && (
+                <div style={{ fontSize: '10px', color: 'var(--danger-600)' }}>
+                  QC Excl: -{qty(excl)} · Usable: {qty(usable)} {toShortUom(r.uom)}
+                </div>
+              )}
+            </div>
+          );
+        },
       },
       {
         key: 'weight_kg',
@@ -1497,7 +1536,12 @@ export function CategoryWorkspaceView({ category, onOpenAdjustment }: Props) {
               summary={txnTotals ? (
                 <>
                   Filtered: <strong>{count(txnTotals.movements)}</strong> movements
-                  {txnTotals.inQty > 0 && <> · inward <strong>{qty(txnTotals.inQty)}</strong></>}
+                  {(txnTotals.inQty > 0 || (txnTotals.physicalInQty ?? 0) > 0) && (
+                    <> · accepted inward <strong>{qty(txnTotals.inQty)}</strong></>
+                  )}
+                  {(txnTotals.qcExcludedQty ?? 0) > 0 && (
+                    <span style={{ color: 'var(--danger-600)' }}> (phys {qty(txnTotals.physicalInQty ?? 0)} − QC excl {qty(txnTotals.qcExcludedQty ?? 0)})</span>
+                  )}
                   {txnTotals.outQty > 0 && <> · outward <strong>{qty(txnTotals.outQty)}</strong></>}
                   {txnTotals.uom ? <> {toShortUom(txnTotals.uom)}</> : (txnTotals.inQty > 0 || txnTotals.outQty > 0) ? <> (mixed units)</> : null}
                   {txnTotals.totalWeightKg > 0 && <> · <strong>{qty(txnTotals.totalWeightKg)}</strong> kg</>}

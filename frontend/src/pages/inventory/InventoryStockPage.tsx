@@ -62,6 +62,10 @@ interface StockRow {
   allocated_stock_qty: string;
   available_stock_qty: string;
   qc_pending_stock_qty?: string;
+  qc_pending_only_qty?: string;
+  qc_hold_qty?: string;
+  qc_rework_qty?: string;
+  qc_rejected_qty?: string;
   min_stock: string;
   max_stock: string | null;
   reorder_level: string;
@@ -1040,16 +1044,22 @@ export default function InventoryStockPage() {
         const physical = Number(r.live_stock_qty || 0);
         const usable = Number(r.available_stock_qty || 0);
         const allocated = Number(r.allocated_stock_qty || 0);
-        const qcPending = Number(r.qc_pending_stock_qty || 0);
+        const qcPending = Number(r.qc_pending_only_qty ?? r.qc_pending_stock_qty ?? 0);
+        const qcHold = Number(r.qc_hold_qty || 0);
+        const qcRework = Number(r.qc_rework_qty || 0);
+        const qcRejected = Number(r.qc_rejected_qty || 0);
         return (
           <div>
             <div className="num cell-strong" style={{ color: usable <= 0 ? 'var(--danger-600)' : 'inherit' }}>
               {qty(r.available_stock_qty)}
             </div>
             <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>
-              <span>{qty(physical)} phys</span>
+              <span>{qty(physical)} usable</span>
               {allocated > 0 && <span style={{ color: 'var(--warning-600)', marginLeft: 4 }}>• {qty(allocated)} rsvd</span>}
-              {qcPending > 0 && <span style={{ color: 'var(--brand-600)', marginLeft: 4 }}>• {qty(qcPending)} QC</span>}
+              {qcPending > 0 && <span style={{ color: 'var(--brand-600)', marginLeft: 4 }}>• {qty(qcPending)} pend QC</span>}
+              {qcHold > 0 && <span style={{ color: 'var(--warning-700)', marginLeft: 4 }}>• {qty(qcHold)} hold</span>}
+              {qcRework > 0 && <span style={{ color: 'var(--warning-700)', marginLeft: 4 }}>• {qty(qcRework)} rework</span>}
+              {qcRejected > 0 && <span style={{ color: 'var(--danger-600)', marginLeft: 4 }}>• {qty(qcRejected)} rej</span>}
             </div>
           </div>
         );

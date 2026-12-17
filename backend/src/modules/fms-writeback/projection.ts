@@ -312,8 +312,17 @@ async function projectGrn(id: number): Promise<Projection> {
   if (!h) return { docType: 'GRN', docId: id, docNo: null, state: 'GONE', erpIssued: true, financialYear: null, tab: 'STORE_GRN', rows: [] };
   const lines = await query<Row>(
     `SELECT l.line_no, l.item_code, l.item_description, l.grn_qty, l.rate, u.code AS uom, g.name AS main_group,
-            pl.po_qty, ph.po_no, ph.po_date::text AS po_date
+            pl.po_qty, ph.po_no, ph.po_date::text AS po_date,
+            CASE
+              WHEN COALESCE(l.qc_required, FALSE) = FALSE AND qi.id IS NULL THEN l.grn_qty
+              WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(l.accepted_qty, qi.accepted_qty, 0)
+              ELSE 0
+            END AS usable_qty
        FROM grn_lines l
+       LEFT JOIN LATERAL (
+         SELECT q.id, q.status, q.accepted_qty FROM qc_inspections q
+          WHERE q.grn_line_id = l.id ORDER BY q.id DESC LIMIT 1
+       ) qi ON TRUE
        LEFT JOIN lookups u ON u.id = l.uom_id
        LEFT JOIN items it ON it.id = l.item_id
        LEFT JOIN lookups g ON g.id = it.main_group_id
@@ -321,12 +330,15 @@ async function projectGrn(id: number): Promise<Projection> {
        LEFT JOIN purchase_order_headers ph ON ph.id = pl.po_id
       WHERE l.grn_id = $1 AND l.voided_at IS NULL ORDER BY l.line_no, l.id`, [id],
   );
+  // Only QC-accepted / non-QC lines enter Store GRN inward sheet; PENDING_QC, QC_FAILED, ON_HOLD and REWORK
+  // are withheld so rejected or quarantined material never inflates sheet stock (fix CPCB004 leak).
+  const writableLines = lines.filter((l) => Number(l.usable_qty ?? 0) > 0);
   const grnDate = dateCell(s(h.grn_date), 'dd-MMM-yyyy');
   const billDate = dateCell(s(h.bill_date), 'dd-MMM-yyyy');
   return {
     docType: 'GRN', docId: id, docNo: s(h.grn_no), state: stateOf(s(h.status), GRN_ACTIVE),
     erpIssued: h.created_by != null, financialYear: fyOf(h.financial_year, h.grn_date), tab: 'STORE_GRN',
-    rows: lines.map((l) => {
+    rows: writableLines.map((l) => {
       const poNo = l.po_no != null ? s(l.po_no) : '-';
       return {
         key: { E: s(h.grn_no), J: s(l.item_code), L: poNo },
@@ -336,7 +348,7 @@ async function projectGrn(id: number): Promise<Projection> {
           J: plain(l.item_code), K: plain(l.item_description), L: plain(poNo),
           M: l.po_no != null ? dateCell(s(l.po_date), 'dd-MMM-yyyy') : plain('-'),
           N: plain(l.main_group), O: num(s(l.po_qty)), P: plain(l.uom), Q: num(s(l.po_qty)),
-          R: num(s(l.rate)), S: num(s(l.grn_qty)),
+          R: num(s(l.rate)), S: num(s(l.usable_qty)),
         },
       };
     }),

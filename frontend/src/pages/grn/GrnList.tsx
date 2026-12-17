@@ -50,6 +50,13 @@ interface GrnRow {
   received_by_name: string | null;
   line_count: number | null;
   total_qty: string | null;
+  physical_qty?: string | null;
+  accepted_qty?: string | null;
+  rejected_qty?: string | null;
+  hold_qty?: string | null;
+  rework_qty?: string | null;
+  pending_qc_qty?: string | null;
+  usable_qty?: string | null;
   total_amount: string | null;
   items_summary?: string | null;
   cancelled_at?: string | null;
@@ -179,7 +186,35 @@ export default function GrnList() {
     { key: 'grntype', header: 'GRN Type', optional: true, render: (r) => <span className="cell-muted">{text(r.grn_type_name)}</span> },
     { key: 'receiver', header: 'Received By', optional: true, render: (r) => text(r.received_by_name) },
     { key: 'lines', header: 'Lines', align: 'right', render: (r) => <span className="num">{count(r.line_count ?? 0)}</span> },
-    { key: 'qty', header: 'GRN Qty', align: 'right', render: (r) => <span className="num cell-strong" title={formatUomTooltip(r.uom_totals, 'qty')}>{r.uom_totals?.length ? formatUomTotals(r.uom_totals, 'qty') : qty(r.total_qty ?? 0)}</span> },
+    {
+      key: 'qty',
+      header: 'GRN Qty (Phys / Usable)',
+      align: 'right',
+      render: (r) => {
+        const acc = Number(r.accepted_qty ?? 0);
+        const rej = Number(r.rejected_qty ?? 0);
+        const hold = Number(r.hold_qty ?? 0);
+        const rw = Number(r.rework_qty ?? 0);
+        const pend = Number(r.pending_qc_qty ?? 0);
+        const hasSplit = rej > 0 || hold > 0 || rw > 0 || pend > 0;
+        return (
+          <div>
+            <span className="num cell-strong" title={formatUomTooltip(r.uom_totals, 'qty')}>
+              {r.uom_totals?.length ? formatUomTotals(r.uom_totals, 'qty') : qty(r.total_qty ?? 0)}
+            </span>
+            {hasSplit && (
+              <div style={{ fontSize: '10px', marginTop: 2 }}>
+                <span style={{ color: 'var(--success-700)' }}>{qty(acc)} acc</span>
+                {rej > 0 && <span style={{ color: 'var(--danger-600)', marginLeft: 4 }}>· {qty(rej)} rej</span>}
+                {hold > 0 && <span style={{ color: 'var(--warning-700)', marginLeft: 4 }}>· {qty(hold)} hold</span>}
+                {rw > 0 && <span style={{ color: 'var(--warning-700)', marginLeft: 4 }}>· {qty(rw)} rework</span>}
+                {pend > 0 && <span className="cell-muted" style={{ marginLeft: 4 }}>· {qty(pend)} pend QC</span>}
+              </div>
+            )}
+          </div>
+        );
+      },
+    },
     { key: 'value', header: 'Value', align: 'right', render: (r) => <span className="num">{money(r.total_amount ?? 0)}</span> },
     ...(activeStatus === 'CANCELLED' ? [
       { key: 'itemsSummary', header: 'Item Details', render: (r: GrnRow) => <div style={{ maxWidth: 280 }} className="cell-muted truncate" title={r.items_summary ?? ''}>{text(r.items_summary)}</div> },

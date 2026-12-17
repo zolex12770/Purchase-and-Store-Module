@@ -50,6 +50,7 @@ import {
   type QuarantineCandidate, type Row, type StockParse,
 } from './sheet-model.js';
 import { countsTowardsStock, toShortUom } from '../../domain/uom.js';
+import { computeSheetQcExclusions, syncInventoryItemsQcBuckets } from '../../domain/stock-integrity.js';
 import { auditIn, SYSTEM_ACTOR } from '../../core/audit.js';
 import { pendingErpMovements, describePending, pendingRemark, reconcileErpWithSheet, type ItemSheetScope } from './erp-pending.js';
 import { confirmErpRows, markedTotals, emptyErpRows, type ErpRowsSummary, type TabRead } from './erp-rows.js';
@@ -976,6 +977,10 @@ async function alignPurchaseStock(
       candidates: d.candidates.map((x) => `${x.sheetRef ?? x.txnNo} (${x.category}, ${x.sheetDate})`).join(', '),
     });
   }
+  // Exclude QC-rejected, QC-hold, rework, pending-QC, and cancelled-GRN sheet GRN inflows from Purchase usable stock.
+  const qcExclusions = await computeSheetQcExclusions(tx, { persistAnnotations: true });
+  await syncInventoryItemsQcBuckets(tx, qcExclusions);
+
   const pending = await pendingErpMovements(tx, [...listingsByItem.keys()].map(Number));
   const changes: Array<{ item_id: number; target: number; delta: number; uom_id: number | null; remarks: string | null }> = [];
   const categoryChanges: number[] = [];
@@ -999,7 +1004,17 @@ async function alignPurchaseStock(
       });
     }
     if (counted.length === 0) continue;
-    const sheetQty = round4(counted.reduce((a, l) => a + Number(l.sheet_qty), 0));
+    const seenCatCode = new Set<string>();
+    let totalQcExcluded = 0;
+    const sheetQty = round4(
+      counted.reduce((a, l) => {
+        const key = `${l.category}\u0000${l.item_code.trim().toUpperCase()}`;
+        const excl = seenCatCode.has(key) ? 0 : (qcExclusions.byCategoryCode.get(key)?.excludedQty ?? 0);
+        seenCatCode.add(key);
+        totalQcExcluded = round4(totalQcExcluded + excl);
+        return a + Math.max(0, Number(l.sheet_qty) - excl);
+      }, 0),
+    );
     const erp = pending.get(Number(r.id));
     const wanted = round4(sheetQty + (erp?.net ?? 0));
     const target = Math.max(0, wanted);
@@ -1012,9 +1027,11 @@ async function alignPurchaseStock(
       });
     }
     if (Math.abs(delta) >= 0.0001) {
+      const qcNote = totalQcExcluded > 0.0001 ? `Excluded non-usable QC/cancelled GRN inward: -${totalQcExcluded}` : null;
+      const baseNote = erp ? pendingRemark(sheetQty, erp, wanted, target) : null;
       changes.push({
         item_id: Number(r.id), target, delta, uom_id: r.uom_id ? Number(r.uom_id) : null,
-        remarks: erp ? pendingRemark(sheetQty, erp, wanted, target) : null,
+        remarks: [baseNote, qcNote].filter(Boolean).join('; ') || null,
       });
     }
   }
@@ -1325,6 +1342,8 @@ async function runCategory(category: InventoryCategory, opts: SyncOptions): Prom
       result.quarantinedRecords = await applyQuarantine(
         tx, category, result.tabs.map((t) => t.tab).filter((t) => !layoutChanged.has(t)), candidates, result.runId,
       );
+      const catExclusions = await computeSheetQcExclusions(tx, { category, persistAnnotations: true });
+      await syncInventoryItemsQcBuckets(tx, catExclusions, category);
       await reconcileCategory(tx, cfg, stock, candidates, result, withErpRows(sheetTotals, erpTotals));
       await alignPurchaseStock(tx, cfg, stock, result, opts);
     }

@@ -96,8 +96,12 @@ export async function getEligibleMlnsForItem(
           AND txn_type NOT IN ('GRN_INWARD', 'GRN_REVERSAL')
         GROUP BY mln_no
      ) outward ON outward.mln_no = m.mln_no
+     LEFT JOIN LATERAL (
+       SELECT q.status FROM qc_inspections q WHERE q.grn_line_id = gl.id ORDER BY q.id DESC LIMIT 1
+     ) qi ON TRUE
      WHERE m.item_id = $1
        AND gh.status = 'POSTED'
+       AND (COALESCE(gl.qc_required, FALSE) = FALSE OR qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION'))
        AND (m.qty - COALESCE(outward.issued_qty, 0)) > 0
      ORDER BY COALESCE(gh.grn_date, m.issued_at::date) ASC, m.issued_at ASC, m.id ASC`,
     [itemId],

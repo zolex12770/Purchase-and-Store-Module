@@ -148,10 +148,12 @@ export async function liveInventoryItemsSql(tx?: Queryable, pending?: Map<number
   const map = pending ?? await erpPendingByListing(q);
   const cols = (await inventoryItemColumns(q)).filter((c) => SAFE_IDENT.test(c));
   const select = cols.map((c) => {
-    if (c === 'live_stock_qty') return '(ii0.live_stock_qty + COALESCE(ep.qty, 0))::numeric(18, 4) AS live_stock_qty';
+    if (c === 'live_stock_qty') {
+      return '(ii0.live_stock_qty - COALESCE(ii0.qc_excluded_qty, 0) + COALESCE(ep.qty, 0))::numeric(18, 4) AS live_stock_qty';
+    }
     if (c === 'available_qty') {
-      return `CASE WHEN ep.qty IS NULL THEN ii0.available_qty
-                   ELSE GREATEST(ii0.live_stock_qty + ep.qty - COALESCE(ii0.allocated_qty, 0), 0) END AS available_qty`;
+      return `CASE WHEN ep.qty IS NULL AND COALESCE(ii0.qc_excluded_qty, 0) = 0 THEN ii0.available_qty
+                   ELSE GREATEST(ii0.live_stock_qty - COALESCE(ii0.qc_excluded_qty, 0) + COALESCE(ep.qty, 0) - COALESCE(ii0.allocated_qty, 0), 0) END AS available_qty`;
     }
     return `ii0.${c}`;
   });

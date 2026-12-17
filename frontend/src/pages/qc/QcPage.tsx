@@ -55,7 +55,7 @@ interface InspectionRow {
   uom_id: number | null;
   uom_code: string;
   // CANCELLED: closed without a decision because its GRN was cancelled.
-  status: 'PENDING_QC' | 'QC_IN_PROGRESS' | 'QC_PASSED' | 'ACCEPTED_WITH_DEVIATION' | 'QC_FAILED' | 'ON_HOLD' | 'CANCELLED';
+  status: 'PENDING_QC' | 'QC_IN_PROGRESS' | 'QC_PASSED' | 'ACCEPTED_WITH_DEVIATION' | 'QC_FAILED' | 'ON_HOLD' | 'REWORK' | 'CANCELLED';
   inspector_id: number | null;
   inspector_name: string | null;
   inspection_date: string | null;
@@ -74,6 +74,9 @@ interface InspectionRow {
   po_qty?: string | null;
   po_pending_qty?: string | null;
   hold_qty?: string | null;
+  rework_qty?: string | null;
+  returned_to_vendor_qty?: string | null;
+  rtv_reference?: string | null;
 }
 
 interface QcStats {
@@ -83,6 +86,7 @@ interface QcStats {
   passed: number;
   failed: number;
   onHold: number;
+  rework?: number;
   closed: number;
 }
 
@@ -109,6 +113,7 @@ const QC_STATUS_LABEL: Record<string, string> = {
   ACCEPTED_WITH_DEVIATION: 'Deviation Pass',
   QC_FAILED: 'Rejected',
   ON_HOLD: 'On Hold',
+  REWORK: 'Rework',
   CANCELLED: 'Closed',
 };
 const isPassStatus = (s: string) => s === 'QC_PASSED' || s === 'ACCEPTED_WITH_DEVIATION';
@@ -144,6 +149,11 @@ export default function QcPage() {
   const [changeMode, setChangeMode] = useState(false);
   const [confirmChange, setConfirmChange] = useState(false);
   const [changeReason, setChangeReason] = useState('');
+  /* Supplier Return (RTV) modal for rejected quantities */
+  const [rtvItem, setRtvItem] = useState<InspectionRow | null>(null);
+  const [rtvQty, setRtvQty] = useState('');
+  const [rtvRef, setRtvRef] = useState('');
+  const [rtvNotes, setRtvNotes] = useState('');
 
   // What the form shows and sends: a failed inspection is fixed at nothing accepted and
   // everything received rejected ('Full Rejection / RTV'), the only split the server takes.
@@ -229,6 +239,20 @@ export default function QcPage() {
       void refreshAfterGrnChange(qc);
     },
     onError: (err) => toast.fromError(err, 'Failed to change the QC decision'),
+  });
+
+  const rtvMutation = useMutation({
+    mutationFn: ({ id, payload }: { id: number; payload: { returnQty: number; rtvReference: string; notes: string } }) =>
+      api.post<{ message?: string; usableLiveStockQty: string; returnedQty: string }>(`/qc/inspections/${id}/return-to-vendor`, payload),
+    onSuccess: (res) => {
+      toast.success('Supplier Return (RTV) recorded', `${qty(res.returnedQty)} returned to vendor without double-deducting usable stock (${qty(res.usableLiveStockQty)}).`);
+      setRtvItem(null);
+      setRtvQty('');
+      setRtvRef('');
+      setRtvNotes('');
+      void refreshAfterGrnChange(qc);
+    },
+    onError: (err) => toast.fromError(err, 'Failed to record supplier return'),
   });
 
   const openInspection = (row: InspectionRow, change = false) => {
@@ -368,10 +392,18 @@ export default function QcPage() {
           <div className="num" style={{ fontSize: 'var(--text-xs)' }}>
             <div style={{ color: 'var(--success-600)', fontWeight: 600 }}>{qty(r.accepted_qty)} pass</div>
             {Number(r.rejected_qty) > 0 && (
-              <div style={{ color: 'var(--danger-600)' }}>{qty(r.rejected_qty)} rejected</div>
+              <div style={{ color: 'var(--danger-600)' }}>
+                {qty(r.rejected_qty)} rejected
+                {Number(r.returned_to_vendor_qty ?? 0) > 0 && (
+                  <span className="cell-muted"> ({qty(r.returned_to_vendor_qty)} RTV)</span>
+                )}
+              </div>
             )}
             {Number(r.hold_qty ?? 0) > 0 && (
               <div style={{ color: 'var(--warning-700)' }}>{qty(r.hold_qty)} hold</div>
+            )}
+            {Number(r.rework_qty ?? 0) > 0 && (
+              <div style={{ color: 'var(--warning-700)' }}>{qty(r.rework_qty)} rework</div>
             )}
           </div>
         );
@@ -392,6 +424,8 @@ export default function QcPage() {
             return <Badge tone="danger"><XCircle size={11} style={{ marginRight: 3 }} /> Rejected</Badge>;
           case 'ON_HOLD':
             return <Badge tone="neutral"><Clock size={11} style={{ marginRight: 3 }} /> On Hold</Badge>;
+          case 'REWORK':
+            return <Badge tone="warning"><RotateCcw size={11} style={{ marginRight: 3 }} /> Rework</Badge>;
           case 'QC_IN_PROGRESS':
             return <Badge tone="info"><Clock size={11} style={{ marginRight: 3 }} /> Testing</Badge>;
           case 'CANCELLED':
@@ -438,6 +472,8 @@ export default function QcPage() {
         // An undecided-or-reopenable row keeps the inspector's Update; a pass (or a row this user
         // cannot Update) offers the admin change, which needs a reason and re-posts the stock.
         const canChange = !canInspect && can('qc.adjust') && canChangeDecision(r);
+        const remRejected = Math.max(0, Number(r.rejected_qty || 0) - Number(r.returned_to_vendor_qty || 0));
+        const canRtv = remRejected > 0 && (can('qc.inspect') || can('qc.approve') || can('qc.adjust')) && r.grn_status === 'POSTED';
         return (
           <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
             {canInspect && (
@@ -448,6 +484,20 @@ export default function QcPage() {
                 onClick={() => openInspection(r)}
               >
                 {r.status === 'PENDING_QC' ? 'Inspect' : 'Update'}
+              </Button>
+            )}
+            {canRtv && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  setRtvItem(r);
+                  setRtvQty(String(remRejected));
+                  setRtvRef(r.rtv_reference ?? '');
+                  setRtvNotes('');
+                }}
+              >
+                RTV
               </Button>
             )}
             {canChange && (
@@ -526,6 +576,7 @@ export default function QcPage() {
             { key: 'QC_PASSED,ACCEPTED_WITH_DEVIATION', label: 'Passed & Released', count: stats?.passed ?? undefined },
             { key: 'QC_FAILED', label: 'Rejected', count: stats?.failed ?? undefined },
             { key: 'ON_HOLD', label: 'On Hold', count: stats?.onHold ?? undefined },
+            { key: 'REWORK', label: 'Rework', count: stats?.rework ?? undefined },
           ]}
           active={activeTab}
           onChange={(t) => {
@@ -653,6 +704,7 @@ export default function QcPage() {
               <option value="ACCEPTED_WITH_DEVIATION">Accepted with Deviation (Conditional Pass)</option>
               <option value="QC_FAILED">QC Failed (Full Rejection / RTV)</option>
               <option value="ON_HOLD">On Hold (Quarantine for Re-Testing)</option>
+              <option value="REWORK">Rework (Hold for Correction & Re-Inspect)</option>
               <option value="QC_IN_PROGRESS">QC In Progress (Under Testing)</option>
             </Select>
           </Field>
@@ -747,6 +799,51 @@ export default function QcPage() {
           ) : ''
         }
       />
+
+      <Modal
+        open={Boolean(rtvItem)}
+        onClose={() => setRtvItem(null)}
+        title="Return Rejected Material to Vendor (RTV)"
+        subtitle={rtvItem ? `${rtvItem.grn_no} · ${rtvItem.item_code} — ${rtvItem.item_name}` : ''}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setRtvItem(null)}>Cancel</Button>
+            <Button
+              variant="primary"
+              loading={rtvMutation.isPending}
+              onClick={() => {
+                if (!rtvItem) return;
+                const val = Number(rtvQty || 0);
+                if (val <= 0) { toast.error('Return quantity must be greater than zero.'); return; }
+                rtvMutation.mutate({
+                  id: rtvItem.id,
+                  payload: { returnQty: val, rtvReference: rtvRef.trim(), notes: rtvNotes.trim() },
+                });
+              }}
+            >
+              Confirm RTV
+            </Button>
+          </>
+        }
+      >
+        {rtvItem && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)' }}>
+            <div style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)' }}>
+              Rejected Qty: <strong>{qty(rtvItem.rejected_qty)}</strong> · Already Returned: <strong>{qty(rtvItem.returned_to_vendor_qty ?? 0)}</strong>.
+              Recording RTV tracks supplier return without reducing usable stock (rejected qty was never added to usable stock).
+            </div>
+            <Field label={`Return Quantity (${toShortUom(rtvItem.uom_code)})`} required>
+              <Input type="number" step="any" min="0" value={rtvQty} onChange={(e) => setRtvQty(e.target.value)} />
+            </Field>
+            <Field label="RTV / Debit Note / Challan Reference">
+              <Input value={rtvRef} onChange={(e) => setRtvRef(e.target.value)} placeholder="Optional reference no…" />
+            </Field>
+            <Field label="Notes">
+              <Textarea rows={2} value={rtvNotes} onChange={(e) => setRtvNotes(e.target.value)} placeholder="Optional return remarks…" />
+            </Field>
+          </div>
+        )}
+      </Modal>
         </>
       )}
     </>

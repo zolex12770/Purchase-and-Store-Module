@@ -380,7 +380,13 @@ router.get(
                  ${STOCK_STATUS_SQL} AS stock_status
             FROM items i
             ${REQUISITION_ALLOCATION_JOIN}
-            ${SHEET_RATE_JOIN}
+            LEFT JOIN (
+          SELECT item_id, SUM(pending_qty) AS pending_indent_qty
+            FROM v_indent_line_balance
+           WHERE indent_status IN ('APPROVED', 'PENDING_APPROVAL')
+           GROUP BY item_id
+        ) ind ON ind.item_id = i.id
+        ${SHEET_RATE_JOIN}
            WHERE i.deleted_at IS NULL AND i.is_active = TRUE
              ${uomIds ? 'AND i.uom_id = ANY($1::bigint[])' : ''}
         ) t
@@ -639,10 +645,32 @@ router.get(
       -- under test or On Hold have moved nothing. Counting PENDING_QC and QC_IN_PROGRESS only,
       -- net of those figures, dropped a 5-unit lot put On Hold from the figure (E2E S3-10d/f).
       LEFT JOIN (
-        SELECT item_id, SUM(received_qty) AS qc_pending_qty
-          FROM qc_inspections
-         WHERE status IN (${OPEN_QC_STATUSES.map((s) => `'${s}'`).join(', ')})
-         GROUP BY item_id
+        SELECT qi.item_id,
+               SUM(CASE WHEN qi.status IN ('PENDING_QC', 'QC_IN_PROGRESS') THEN qi.received_qty ELSE 0 END) AS qc_pending_only_qty,
+               SUM(
+                 CASE WHEN qi.status = 'ON_HOLD' THEN
+                   CASE WHEN COALESCE(qi.hold_qty, 0) > 0 THEN qi.hold_qty
+                        ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.rework_qty, 0)) END
+                 ELSE 0 END
+               ) AS qc_hold_qty,
+               SUM(
+                 CASE WHEN qi.status = 'REWORK' THEN
+                   CASE WHEN COALESCE(qi.rework_qty, 0) > 0 THEN qi.rework_qty
+                        ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.hold_qty, 0)) END
+                 ELSE 0 END
+               ) AS qc_rework_qty,
+               SUM(
+                 CASE WHEN qi.status = 'QC_FAILED' THEN COALESCE(NULLIF(qi.rejected_qty, 0), qi.received_qty)
+                      WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION', 'ON_HOLD', 'REWORK') THEN COALESCE(qi.rejected_qty, 0)
+                      ELSE 0 END
+               ) AS qc_rejected_qty,
+               SUM(COALESCE(qi.returned_to_vendor_qty, 0)) AS qc_rtv_qty,
+               SUM(CASE WHEN qi.status IN (${OPEN_QC_STATUSES.map((s) => `'${s}'`).join(', ')}) THEN qi.received_qty ELSE 0 END) AS qc_pending_qty
+          FROM qc_inspections qi
+          JOIN grn_headers gh ON gh.id = qi.grn_id AND gh.status = 'POSTED'
+          LEFT JOIN grn_lines gl ON gl.id = qi.grn_line_id
+         WHERE gl.voided_at IS NULL
+         GROUP BY qi.item_id
       ) qc ON qc.item_id = i.id
       ${SHEET_RATE_JOIN}
     `;
@@ -763,7 +791,12 @@ router.get(
                i.live_stock_qty,
                COALESCE(req.allocated_qty, 0) AS allocated_stock_qty,
                GREATEST(0, i.live_stock_qty - COALESCE(req.allocated_qty, 0)) AS available_stock_qty,
+               COALESCE(qc.qc_pending_only_qty, 0) AS qc_pending_only_qty,
                COALESCE(qc.qc_pending_qty, 0) AS qc_pending_stock_qty,
+               COALESCE(qc.qc_hold_qty, 0) AS qc_hold_qty,
+               COALESCE(qc.qc_rework_qty, 0) AS qc_rework_qty,
+               COALESCE(qc.qc_rejected_qty, 0) AS qc_rejected_qty,
+               COALESCE(qc.qc_rtv_qty, 0) AS qc_returned_to_vendor_qty,
                COALESCE(i.min_stock, 0) AS min_stock,
                i.max_stock,
                COALESCE(i.reorder_level, 0) AS reorder_level,
@@ -852,6 +885,10 @@ router.get(
              i.live_stock_qty,
              COALESCE(req.allocated_qty, 0) AS allocated_stock,
              GREATEST(0, i.live_stock_qty - COALESCE(req.allocated_qty, 0)) AS available_stock,
+             COALESCE(qc.qc_pending_only_qty, 0) AS qc_pending_qty,
+             COALESCE(qc.qc_hold_qty, 0) AS qc_hold_qty,
+             COALESCE(qc.qc_rework_qty, 0) AS qc_rework_qty,
+             COALESCE(qc.qc_rejected_qty, 0) AS qc_rejected_qty,
              COALESCE(i.reorder_level, 0) AS reorder_level,
              COALESCE(i.reorder_qty, 0) AS reorder_qty,
              COALESCE(i.min_stock, 0) AS min_stock,
@@ -866,17 +903,29 @@ router.get(
         LEFT JOIN lookups cc ON cc.id = i.cost_centre_id
         ${REQUISITION_ALLOCATION_JOIN}
         LEFT JOIN (
-          SELECT item_id, SUM(pending_qty) AS pending_indent_qty
-            FROM v_indent_line_balance
-           WHERE indent_status IN ('APPROVED', 'PENDING_APPROVAL')
-           GROUP BY item_id
-        ) ind ON ind.item_id = i.id
+          SELECT qi.item_id,
+                 SUM(CASE WHEN qi.status IN ('PENDING_QC', 'QC_IN_PROGRESS') THEN qi.received_qty ELSE 0 END) AS qc_pending_only_qty,
+                 SUM(CASE WHEN qi.status = 'ON_HOLD' THEN CASE WHEN COALESCE(qi.hold_qty, 0) > 0 THEN qi.hold_qty ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.rework_qty, 0)) END ELSE 0 END) AS qc_hold_qty,
+                 SUM(CASE WHEN qi.status = 'REWORK' THEN CASE WHEN COALESCE(qi.rework_qty, 0) > 0 THEN qi.rework_qty ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.hold_qty, 0)) END ELSE 0 END) AS qc_rework_qty,
+                 SUM(CASE WHEN qi.status = 'QC_FAILED' THEN COALESCE(NULLIF(qi.rejected_qty, 0), qi.received_qty) WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION', 'ON_HOLD', 'REWORK') THEN COALESCE(qi.rejected_qty, 0) ELSE 0 END) AS qc_rejected_qty
+            FROM qc_inspections qi
+            JOIN grn_headers gh ON gh.id = qi.grn_id AND gh.status = 'POSTED'
+            LEFT JOIN grn_lines gl ON gl.id = qi.grn_line_id
+           WHERE gl.voided_at IS NULL
+           GROUP BY qi.item_id
+        ) qc ON qc.item_id = i.id
         LEFT JOIN (
           SELECT item_id, SUM(pending_grn_qty) AS pending_po_qty
             FROM v_po_line_balance
            WHERE is_receivable = TRUE
            GROUP BY item_id
         ) po ON po.item_id = i.id
+        LEFT JOIN (
+          SELECT item_id, SUM(pending_qty) AS pending_indent_qty
+            FROM v_indent_line_balance
+           WHERE indent_status IN ('APPROVED', 'PENDING_APPROVAL')
+           GROUP BY item_id
+        ) ind ON ind.item_id = i.id
         ${SHEET_RATE_JOIN}
        ${b.where()}
        ORDER BY i.item_code ASC
@@ -888,7 +937,7 @@ router.get(
 
     const headers = [
       'Item Code', 'Item Description', 'Category', 'Opening Stock', 'UOM', 'Department', 'Cost Centre',
-      'Live Stock', 'Allocated Stock', 'Available Stock', 'Reorder Level',
+      'Live Stock (Usable)', 'Allocated Stock', 'Available Stock', 'QC Rejected Qty', 'QC Hold Qty', 'Rework Qty', 'Pending QC Qty', 'Reorder Level',
       'Reorder Qty', 'Min Stock', 'Max Stock', 'Pending Indents', 'Pending POs', 'Valuation (INR)', 'Status',
     ];
 
@@ -905,6 +954,10 @@ router.get(
         r.live_stock_qty,
         r.allocated_stock,
         r.available_stock,
+        r.qc_rejected_qty,
+        r.qc_hold_qty,
+        r.qc_rework_qty,
+        r.qc_pending_qty,
         r.reorder_level,
         r.reorder_qty,
         r.min_stock,
@@ -1637,6 +1690,10 @@ router.post(
              i.live_stock_qty,
              COALESCE(req.allocated_qty, 0) AS allocated_stock,
              GREATEST(0, i.live_stock_qty - COALESCE(req.allocated_qty, 0)) AS available_stock,
+             COALESCE(qc.qc_pending_only_qty, 0) AS qc_pending_qty,
+             COALESCE(qc.qc_hold_qty, 0) AS qc_hold_qty,
+             COALESCE(qc.qc_rework_qty, 0) AS qc_rework_qty,
+             COALESCE(qc.qc_rejected_qty, 0) AS qc_rejected_qty,
              COALESCE(i.min_stock, 0) AS min_stock,
              i.max_stock,
              COALESCE(i.reorder_level, 0) AS reorder_level,
@@ -1649,11 +1706,17 @@ router.post(
         LEFT JOIN lookups cc ON cc.id = i.cost_centre_id
         ${REQUISITION_ALLOCATION_JOIN}
         LEFT JOIN (
-          SELECT item_id, SUM(pending_qty) AS pending_indent_qty
-            FROM v_indent_line_balance
-           WHERE indent_status IN ('APPROVED', 'PENDING_APPROVAL')
-           GROUP BY item_id
-        ) ind ON ind.item_id = i.id
+          SELECT qi.item_id,
+                 SUM(CASE WHEN qi.status IN ('PENDING_QC', 'QC_IN_PROGRESS') THEN qi.received_qty ELSE 0 END) AS qc_pending_only_qty,
+                 SUM(CASE WHEN qi.status = 'ON_HOLD' THEN CASE WHEN COALESCE(qi.hold_qty, 0) > 0 THEN qi.hold_qty ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.rework_qty, 0)) END ELSE 0 END) AS qc_hold_qty,
+                 SUM(CASE WHEN qi.status = 'REWORK' THEN CASE WHEN COALESCE(qi.rework_qty, 0) > 0 THEN qi.rework_qty ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.hold_qty, 0)) END ELSE 0 END) AS qc_rework_qty,
+                 SUM(CASE WHEN qi.status = 'QC_FAILED' THEN COALESCE(NULLIF(qi.rejected_qty, 0), qi.received_qty) WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION', 'ON_HOLD', 'REWORK') THEN COALESCE(qi.rejected_qty, 0) ELSE 0 END) AS qc_rejected_qty
+            FROM qc_inspections qi
+            JOIN grn_headers gh ON gh.id = qi.grn_id AND gh.status = 'POSTED'
+            LEFT JOIN grn_lines gl ON gl.id = qi.grn_line_id
+           WHERE gl.voided_at IS NULL
+           GROUP BY qi.item_id
+        ) qc ON qc.item_id = i.id
         -- Drafts included, as in the register: a draft PO holds its indents' quantity, so
         -- without it that supply would be suggested again.
         LEFT JOIN (
@@ -2458,7 +2521,11 @@ router.get(
         ii.live_weight_kg,
         ii.allocated_qty,
         ii.available_qty,
-        ii.qc_hold_qty,
+        COALESCE(ii.qc_hold_qty, 0) AS qc_hold_qty,
+        COALESCE(ii.qc_excluded_qty, 0) AS qc_excluded_qty,
+        COALESCE(ii.qc_rejected_qty, 0) AS qc_rejected_qty,
+        COALESCE(ii.qc_rework_qty, 0) AS qc_rework_qty,
+        COALESCE(ii.qc_pending_qty, 0) AS qc_pending_qty,
         ii.min_stock_level,
         ii.reorder_point,
         ii.rack_id,
@@ -2524,6 +2591,11 @@ router.get(
         COALESCE(SUM(CASE WHEN source_row_index IS NOT NULL THEN sheet_live_stock_qty ELSE 0 END), 0)::numeric(18, 4) AS sheet_stock_qty,
         COALESCE(SUM(erp_pending_qty), 0)::numeric(18, 4) AS erp_pending_qty,
         COUNT(CASE WHEN erp_pending_qty <> 0 THEN 1 END)::int AS erp_pending_items,
+        COALESCE(SUM(COALESCE(qc_excluded_qty, 0)), 0)::numeric(18, 4) AS qc_excluded_qty,
+        COALESCE(SUM(COALESCE(qc_rejected_qty, 0)), 0)::numeric(18, 4) AS qc_rejected_qty,
+        COALESCE(SUM(COALESCE(qc_hold_qty, 0)), 0)::numeric(18, 4) AS qc_hold_qty,
+        COALESCE(SUM(COALESCE(qc_rework_qty, 0)), 0)::numeric(18, 4) AS qc_rework_qty,
+        COALESCE(SUM(COALESCE(qc_pending_qty, 0)), 0)::numeric(18, 4) AS qc_pending_qty,
         COALESCE(SUM(live_weight_kg), 0)::numeric(18, 4) AS total_weight_kg,
         COALESCE(SUM(live_stock_qty * COALESCE(unit_price, 0)), 0)::numeric(18, 2) AS total_valuation,
         COUNT(CASE WHEN live_stock_qty = 0 THEN 1 END)::int AS zero_stock_count,
@@ -2562,7 +2634,9 @@ router.get(
     const txnStats = await queryOne<any>(
       `SELECT
          COUNT(*) FILTER (WHERE direction = 'IN'  AND txn_type <> 'SHEET_ADJUSTMENT')::int AS inward_count,
-         COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'  AND txn_type <> 'SHEET_ADJUSTMENT'), 0)::numeric(18, 4) AS inward_qty,
+         COALESCE(SUM(GREATEST(0, quantity - COALESCE(qc_excluded_qty, 0))) FILTER (WHERE direction = 'IN'  AND txn_type <> 'SHEET_ADJUSTMENT'), 0)::numeric(18, 4) AS inward_qty,
+         COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'  AND txn_type <> 'SHEET_ADJUSTMENT'), 0)::numeric(18, 4) AS physical_inward_qty,
+         COALESCE(SUM(COALESCE(qc_excluded_qty, 0)) FILTER (WHERE direction = 'IN'  AND txn_type <> 'SHEET_ADJUSTMENT'), 0)::numeric(18, 4) AS inward_qc_excluded_qty,
          COUNT(*) FILTER (WHERE direction = 'OUT' AND txn_type <> 'SHEET_ADJUSTMENT')::int AS outward_count,
          COALESCE(SUM(quantity) FILTER (WHERE direction = 'OUT' AND txn_type <> 'SHEET_ADJUSTMENT'), 0)::numeric(18, 4) AS outward_qty,
          COUNT(*) FILTER (WHERE direction = 'IN'  AND origin = 'SHEET' AND txn_type <> 'SHEET_ADJUSTMENT')::int AS sheet_inward_count,
@@ -2624,6 +2698,13 @@ router.get(
         quarantinedCount: Number(quarantineCount?.count || 0),
         inwardTxnCount: txnStats?.inward_count || 0,
         inwardTxnQty: Number(txnStats?.inward_qty || 0),
+        physicalInwardTxnQty: Number(txnStats?.physical_inward_qty || 0),
+        inwardQcExcludedQty: Number(txnStats?.inward_qc_excluded_qty || 0),
+        qcExcludedQty: Number(stats?.qc_excluded_qty || 0),
+        qcRejectedQty: Number(stats?.qc_rejected_qty || 0),
+        qcHoldQty: Number(stats?.qc_hold_qty || 0),
+        qcReworkQty: Number(stats?.qc_rework_qty || 0),
+        qcPendingQty: Number(stats?.qc_pending_qty || 0),
         outwardTxnCount: txnStats?.outward_count || 0,
         outwardTxnQty: Number(txnStats?.outward_qty || 0),
         sheetInwardTxnCount: txnStats?.sheet_inward_count || 0,
@@ -2675,6 +2756,11 @@ router.get(
          ii.live_stock_qty,
          ii.sheet_live_stock_qty,
          ii.erp_pending_qty,
+         COALESCE(ii.qc_excluded_qty, 0) AS qc_excluded_qty,
+         COALESCE(ii.qc_rejected_qty, 0) AS qc_rejected_qty,
+         COALESCE(ii.qc_hold_qty, 0) AS qc_hold_qty,
+         COALESCE(ii.qc_rework_qty, 0) AS qc_rework_qty,
+         COALESCE(ii.qc_pending_qty, 0) AS qc_pending_qty,
          ii.live_weight_kg,
          ii.weight_per_1000pc_kg,
          ii.unit_price,
@@ -2692,9 +2778,10 @@ router.get(
 
     const headers = [
       'Item Code', 'Description', 'Main Group', 'UOM', 'Rack ID',
-      'Live Stock Qty', 'Live Weight (Kg)', '1000pc Wt (Kg)', 'Unit Rate (Rs)',
+      'Live Stock Qty (Usable)', 'QC Rejected Qty', 'QC Hold Qty', 'Rework Qty', 'Pending QC Qty', 'QC Excluded From Sheet Qty',
+      'Live Weight (Kg)', '1000pc Wt (Kg)', 'Unit Rate (Rs)',
       'Valuation (Rs)', 'Stock Status', 'Data Source', 'Source Tab', 'Source Row', 'Last Sync At',
-      // p7-inv: Live Stock Qty = the sheet's figure + the ERP movements the sheet does not show yet.
+      // p7-inv: Live Stock Qty = the sheet's figure minus QC-excluded sheet inflows + ERP movements not on sheet yet.
       'Sheet Live Stock Qty', 'ERP Movements Not On Sheet',
     ];
 
@@ -2707,6 +2794,11 @@ router.get(
         csvText(r.primary_uom),
         csvText(r.rack_id),
         r.live_stock_qty ?? 0,
+        r.qc_rejected_qty ?? 0,
+        r.qc_hold_qty ?? 0,
+        r.qc_rework_qty ?? 0,
+        r.qc_pending_qty ?? 0,
+        r.qc_excluded_qty ?? 0,
         r.live_weight_kg ?? '',
         r.weight_per_1000pc_kg ?? '',
         r.unit_price ?? 0,
@@ -2917,7 +3009,9 @@ router.get(
 
     // p3-invsync: the totals of everything the filters match, with the count, in one query.
     const countSql = `SELECT COUNT(*)::int AS count,
-        COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'), 0)::numeric(18, 4) AS in_qty,
+        COALESCE(SUM(GREATEST(0, quantity - COALESCE(qc_excluded_qty, 0))) FILTER (WHERE direction = 'IN'), 0)::numeric(18, 4) AS in_qty,
+        COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'), 0)::numeric(18, 4) AS physical_in_qty,
+        COALESCE(SUM(COALESCE(qc_excluded_qty, 0)) FILTER (WHERE direction = 'IN'), 0)::numeric(18, 4) AS qc_excluded_qty,
         COALESCE(SUM(quantity) FILTER (WHERE direction = 'OUT'), 0)::numeric(18, 4) AS out_qty,
         COALESCE(SUM(quantity), 0)::numeric(18, 4) AS total_qty,
         COALESCE(SUM(weight_kg), 0)::numeric(18, 4) AS total_weight,
@@ -2926,7 +3020,8 @@ router.get(
         MIN(uom) AS one_uom
       FROM inventory_transactions WHERE ${whereClause}`;
     const totalRow = await queryOne<{
-      count: number; in_qty: string; out_qty: string; total_qty: string; total_weight: string; total_amount: string;
+      count: number; in_qty: string; physical_in_qty: string; qc_excluded_qty: string;
+      out_qty: string; total_qty: string; total_weight: string; total_amount: string;
       uom_count: number; one_uom: string | null;
     }>(countSql, b.params);
     const total = totalRow?.count || 0;
@@ -2937,7 +3032,10 @@ router.get(
     const rowsSql = `
       SELECT
         id, txn_no, category, item_id, item_code, txn_type, direction,
-        quantity, weight_kg, uom, rate, amount,
+        quantity, COALESCE(qc_excluded_qty, 0) AS qc_excluded_qty,
+        CASE WHEN direction = 'IN' THEN GREATEST(0, quantity - COALESCE(qc_excluded_qty, 0)) ELSE quantity END AS usable_qty,
+        qc_status_ref, qc_inspection_id,
+        weight_kg, uom, rate, amount,
         balance_qty_after, balance_weight_after,
         reference_doc_type, reference_doc_no,
         from_location, to_location, department,
@@ -2954,6 +3052,8 @@ router.get(
       summary: {
         movements: total,
         inQty: Number(totalRow?.in_qty ?? 0),
+        physicalInQty: Number(totalRow?.physical_in_qty ?? 0),
+        qcExcludedQty: Number(totalRow?.qc_excluded_qty ?? 0),
         outQty: Number(totalRow?.out_qty ?? 0),
         totalQty: Number(totalRow?.total_qty ?? 0),
         totalWeightKg: Number(totalRow?.total_weight ?? 0),
@@ -2995,15 +3095,22 @@ router.get(
     const category = parseCategory(req.params.category);
     const q = categoryTxnSchema.parse(req.query);
     const { b, whereClause } = categoryTxnFilter(category, q);
-    const counted = await queryOne<{ n: number; in_qty: string; out_qty: string; weight: string; amount: string }>(
-      `SELECT COUNT(*)::int AS n, COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'), 0) AS in_qty,
+    const counted = await queryOne<{ n: number; in_qty: string; physical_in_qty: string; qc_excluded_qty: string; out_qty: string; weight: string; amount: string }>(
+      `SELECT COUNT(*)::int AS n,
+              COALESCE(SUM(GREATEST(0, quantity - COALESCE(qc_excluded_qty, 0))) FILTER (WHERE direction = 'IN'), 0) AS in_qty,
+              COALESCE(SUM(quantity) FILTER (WHERE direction = 'IN'), 0) AS physical_in_qty,
+              COALESCE(SUM(COALESCE(qc_excluded_qty, 0)) FILTER (WHERE direction = 'IN'), 0) AS qc_excluded_qty,
               COALESCE(SUM(quantity) FILTER (WHERE direction = 'OUT'), 0) AS out_qty,
               COALESCE(SUM(weight_kg), 0) AS weight, COALESCE(SUM(amount), 0) AS amount
          FROM inventory_transactions WHERE ${whereClause}`, b.params,
     );
     const lim = b.push(XLSX_TABLE_CAP);
     const rows = await query<Record<string, unknown>>(
-      `SELECT txn_date, txn_no, txn_type, direction, item_code, quantity, uom, weight_kg, rate, amount, balance_qty_after,
+      `SELECT txn_date, txn_no, txn_type, direction, item_code, quantity,
+              COALESCE(qc_excluded_qty, 0) AS qc_excluded_qty,
+              CASE WHEN direction = 'IN' THEN GREATEST(0, quantity - COALESCE(qc_excluded_qty, 0)) ELSE NULL END AS usable_in_qty,
+              qc_status_ref,
+              uom, weight_kg, rate, amount, balance_qty_after,
               reference_doc_no, from_location, to_location, department, notes, origin, status, created_by_name, source_tab
          FROM inventory_transactions WHERE ${whereClause}
         ORDER BY txn_date DESC, source_row_index DESC NULLS FIRST, id DESC LIMIT ${lim}`,
@@ -3023,7 +3130,10 @@ router.get(
         { key: 'reference_doc_no', label: 'Document No', width: 18 },
         { key: 'txn_type', label: 'Type', width: 20 },
         { key: 'item_code', label: 'Item Code', width: 16 },
-        { key: 'in_qty', label: 'Inward Qty', type: 'qty', width: 12 },
+        { key: 'in_qty', label: 'Physical Inward Qty', type: 'qty', width: 14 },
+        { key: 'qc_excluded_qty', label: 'QC Excluded Qty', type: 'qty', width: 14 },
+        { key: 'usable_in_qty', label: 'Accepted Usable Inward Qty', type: 'qty', width: 16 },
+        { key: 'qc_status_ref', label: 'QC Status', width: 16 },
         { key: 'out_qty', label: 'Outward Qty', type: 'qty', width: 12 },
         { key: 'uom', label: 'UOM', width: 8 },
         { key: 'weight_kg', label: 'Weight (Kg)', type: 'qty', width: 12 },
@@ -3039,7 +3149,10 @@ router.get(
         { key: 'txn_no', label: 'Txn No', width: 22 },
       ],
       totals: {
-        in_qty: Number(counted?.in_qty ?? 0), out_qty: Number(counted?.out_qty ?? 0),
+        in_qty: Number(counted?.physical_in_qty ?? 0),
+        qc_excluded_qty: Number(counted?.qc_excluded_qty ?? 0),
+        usable_in_qty: Number(counted?.in_qty ?? 0),
+        out_qty: Number(counted?.out_qty ?? 0),
         weight_kg: Number(counted?.weight ?? 0), amount: Number(counted?.amount ?? 0),
       },
     });

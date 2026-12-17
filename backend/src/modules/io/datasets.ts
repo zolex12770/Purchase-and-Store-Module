@@ -557,10 +557,14 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'uom_code', header: 'Unit', width: 8 },
       { key: 'indent_qty', header: 'Indent Qty (Required)', type: 'number', width: 14 },
       { key: 'po_qty', header: 'PO Qty', type: 'number', width: 12 },
-      { key: 'grn_qty', header: 'GRN Qty', type: 'number', width: 12 },
-      { key: 'accepted_qty', header: 'Accepted Qty', type: 'number', width: 12 },
-      { key: 'rejected_qty', header: 'Rejected Qty', type: 'number', width: 12 },
-      { key: 'pending_grn_qty', header: 'Pending GRN Qty', type: 'number', width: 16 },
+      { key: 'grn_qty', header: 'Physical GRN Qty', type: 'number', width: 14 },
+      { key: 'accepted_qty', header: 'QC Accepted Qty', type: 'number', width: 14 },
+      { key: 'rejected_qty', header: 'QC Rejected Qty', type: 'number', width: 14 },
+      { key: 'hold_qty', header: 'QC Hold Qty', type: 'number', width: 12 },
+      { key: 'rework_qty', header: 'Rework Qty', type: 'number', width: 12 },
+      { key: 'pending_qc_qty', header: 'Pending QC Qty', type: 'number', width: 14 },
+      { key: 'usable_qty', header: 'Usable Inward Qty', type: 'number', width: 15 },
+      { key: 'pending_grn_qty', header: 'Pending PO Qty', type: 'number', width: 15 },
       { key: 'rate', header: 'Rate', type: 'money', width: 13 },
       { key: 'taxable_value', header: 'Taxable Value', type: 'money', width: 14 },
       { key: 'gst_pct', header: 'GST %', type: 'number', width: 8 },
@@ -589,7 +593,44 @@ export const DATASETS: Record<string, DatasetDef> = {
                      src.indent_nos, src.indent_dates,
                      COALESCE(src.indent_types, pit.name, git.name, pt.name) AS po_type_name,
                      gl.line_no, gl.item_code, COALESCE(NULLIF(btrim(it.item_name), ''), gl.item_description) AS item_name, gl.item_description, u.code AS uom_code,
-                     src.indent_qty, bal.po_qty, gl.grn_qty, gl.accepted_qty, gl.rejected_qty, bal.open_pending_qty AS pending_grn_qty,
+                     src.indent_qty, bal.po_qty, gl.grn_qty,
+                     CASE
+                       WHEN g.status <> 'POSTED' THEN 0
+                       WHEN COALESCE(gl.qc_required, FALSE) = FALSE AND qi.id IS NULL THEN gl.grn_qty
+                       WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(gl.accepted_qty, qi.accepted_qty, 0)
+                       ELSE 0
+                     END AS accepted_qty,
+                     CASE
+                       WHEN g.status <> 'POSTED' THEN 0
+                       WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(gl.rejected_qty, qi.rejected_qty, 0)
+                       WHEN qi.status = 'QC_FAILED' THEN COALESCE(NULLIF(gl.rejected_qty, 0), NULLIF(qi.rejected_qty, 0), gl.grn_qty)
+                       WHEN qi.status IN ('REWORK', 'ON_HOLD') THEN COALESCE(qi.rejected_qty, 0)
+                       ELSE 0
+                     END AS rejected_qty,
+                     CASE
+                       WHEN g.status = 'POSTED' AND qi.status = 'ON_HOLD'
+                       THEN CASE WHEN COALESCE(qi.hold_qty, 0) > 0 THEN qi.hold_qty ELSE GREATEST(0, gl.grn_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.rework_qty, 0)) END
+                       ELSE 0
+                     END AS hold_qty,
+                     CASE
+                       WHEN g.status = 'POSTED' AND qi.status = 'REWORK'
+                       THEN CASE WHEN COALESCE(qi.rework_qty, 0) > 0 THEN qi.rework_qty ELSE GREATEST(0, gl.grn_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.hold_qty, 0)) END
+                       ELSE 0
+                     END AS rework_qty,
+                     CASE
+                       WHEN g.status = 'POSTED'
+                        AND (COALESCE(gl.qc_required, FALSE) = TRUE OR qi.id IS NOT NULL)
+                        AND COALESCE(qi.status, 'PENDING_QC') IN ('PENDING_QC', 'QC_IN_PROGRESS')
+                       THEN gl.grn_qty
+                       ELSE 0
+                     END AS pending_qc_qty,
+                     CASE
+                       WHEN g.status <> 'POSTED' THEN 0
+                       WHEN COALESCE(gl.qc_required, FALSE) = FALSE AND qi.id IS NULL THEN gl.grn_qty
+                       WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(gl.accepted_qty, qi.accepted_qty, 0)
+                       ELSE 0
+                     END AS usable_qty,
+                     bal.open_pending_qty AS pending_grn_qty,
                      ${grnEffectiveRateSql('gl', 'pol')} AS rate,
                      ${grnLineSubtotalSql('gl', 'pol')} AS taxable_value,
                      COALESCE(pol.gst_pct, 0) AS gst_pct,
@@ -608,6 +649,10 @@ export const DATASETS: Record<string, DatasetDef> = {
                 LEFT JOIN lookups u  ON u.id  = gl.uom_id
                 LEFT JOIN users rb ON rb.id = g.received_by_user_id
                 LEFT JOIN v_po_line_balance bal ON bal.po_line_id = gl.po_line_id
+                LEFT JOIN LATERAL (
+                  SELECT q.id, q.status, q.accepted_qty, q.rejected_qty, q.hold_qty, q.rework_qty
+                    FROM qc_inspections q WHERE q.grn_line_id = gl.id ORDER BY q.id DESC LIMIT 1
+                ) qi ON TRUE
                 LEFT JOIN LATERAL ${grnLineIndentSourcesSql('gl', 'p.financial_year')} src ON TRUE
                 LEFT JOIN (SELECT gl2.grn_id, SUM(${grnLineTotalSql('gl2', 'pol2')}) AS grn_total_value
                              FROM grn_lines gl2

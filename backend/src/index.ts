@@ -8,10 +8,11 @@
 import { env, ensureStorageDirs, paths } from './config/env.js';
 import { logger } from './core/logger.js';
 import { createApp } from './app.js';
-import { getDatabase, closeDatabase, databaseLabel } from './db/index.js';
+import { getDatabase, closeDatabase, databaseLabel, withTransaction } from './db/index.js';
 import { runMigrations } from './db/migrate.js';
 import { ensurePlannerStatistics } from './db/statistics.js';
 import { seedSystem, seedDemoData } from './db/seed.js';
+import { reconcileAndCorrectQcStock } from './domain/stock-integrity.js';
 import { startSyncScheduler, stopSyncScheduler } from './modules/google-sync/scheduler.js';
 import { startReplicaScheduler, stopReplicaScheduler } from './modules/google-db/scheduler.js';
 import { startBackupScheduler, stopBackupScheduler } from './modules/admin/backup-scheduler.js';
@@ -67,6 +68,18 @@ async function bootstrap(): Promise<void> {
   const stats = await ensurePlannerStatistics();
   if (stats.tables.length > 0) {
     logger.info(`Statistics   : ${stats.tables.join(', ')} had none; ${stats.analysed ? 'database analysed' : 'ANALYZE failed'}`);
+  }
+
+  try {
+    const qcRecon = await withTransaction((tx) =>
+      reconcileAndCorrectQcStock(tx, { reason: 'Startup QC stock integrity reconciliation' }),
+    );
+    logger.info(
+      `QC Stock Integrity: txns=${qcRecon.updatedTxnAnnotations}, invItems=${qcRecon.updatedInventoryItems}, corrected=${qcRecon.correctedItemsCount}` +
+      (qcRecon.corrections.length > 0 ? ` (${qcRecon.corrections.map((c) => `${c.itemCode}: ${c.beforeLiveStock}->${c.afterLiveStock}`).join(', ')})` : ''),
+    );
+  } catch (err) {
+    logger.warn('Startup QC stock integrity check skipped/failed', { error: err instanceof Error ? err.message : String(err) });
   }
 
   const app = createApp();

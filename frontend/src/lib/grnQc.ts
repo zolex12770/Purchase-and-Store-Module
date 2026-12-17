@@ -11,13 +11,14 @@
  */
 
 /** Waiting for a decision: held out of stock (backend OPEN_QC_STATUSES). */
-export const OPEN_QC_STATUSES: readonly string[] = ['PENDING_QC', 'QC_IN_PROGRESS', 'ON_HOLD'];
+export const OPEN_QC_STATUSES: readonly string[] = ['PENDING_QC', 'QC_IN_PROGRESS', 'ON_HOLD', 'REWORK'];
 export const isQcOpen = (status: string | null | undefined): boolean => OPEN_QC_STATUSES.includes(status ?? '');
 
 const QC_BADGE: Record<string, string> = {
   PENDING_QC: 'QC pending',
   QC_IN_PROGRESS: 'QC in progress',
   ON_HOLD: 'QC on hold',
+  REWORK: 'Rework',
   QC_PASSED: 'QC passed',
   ACCEPTED_WITH_DEVIATION: 'QC passed with deviation',
   QC_FAILED: 'QC failed',
@@ -220,6 +221,9 @@ export const QC_PASS_NOTHING_ACCEPTED = 'A pass accepts some of the lot. Enter t
  */
 export function qcDecisionProblem(status: string, form: QcFormSplit, received: string): string | null {
   if (QC_PASS_DECISIONS.includes(status) && units(form.accepted) <= 0) return QC_PASS_NOTHING_ACCEPTED;
+  if ((status === 'ON_HOLD' || status === 'REWORK' || status === 'QC_FAILED') && units(form.accepted) > 0) {
+    return `${QC_BADGE[status] ?? status} cannot release accepted stock yet. Set Accepted Qty to 0 or choose QC Passed / Accepted with Deviation.`;
+  }
   return qcSplitProblem(form.accepted, form.rejected, received, QC_FINAL_DECISIONS.includes(status));
 }
 

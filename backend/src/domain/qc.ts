@@ -9,7 +9,7 @@
 import { txQuery, type Queryable } from '../db/index.js';
 
 /** Waiting for a decision: the material is still held out of stock. */
-export const OPEN_QC_STATUSES = ['PENDING_QC', 'QC_IN_PROGRESS', 'ON_HOLD'] as const;
+export const OPEN_QC_STATUSES = ['PENDING_QC', 'QC_IN_PROGRESS', 'ON_HOLD', 'REWORK'] as const;
 
 /** Released into stock (all or part of what was received). */
 export const PASSED_QC_STATUSES = ['QC_PASSED', 'ACCEPTED_WITH_DEVIATION'] as const;
@@ -24,6 +24,7 @@ const QC_LABELS: Record<string, string> = {
   PENDING_QC: 'awaiting inspection',
   QC_IN_PROGRESS: 'under testing',
   ON_HOLD: 'on hold',
+  REWORK: 'rework',
   QC_PASSED: 'passed',
   ACCEPTED_WITH_DEVIATION: 'accepted with deviation',
   QC_FAILED: 'failed',
@@ -43,7 +44,7 @@ export function overallQcStatus(statuses: readonly string[]): string {
   if (statuses.length === 0) return 'NOT_APPLICABLE';
   const live = statuses.filter((s) => s !== CLOSED_QC_STATUS);
   if (live.length === 0) return CLOSED_QC_STATUS;
-  for (const status of ['PENDING_QC', 'QC_IN_PROGRESS', 'ON_HOLD', 'QC_FAILED']) {
+  for (const status of ['PENDING_QC', 'QC_IN_PROGRESS', 'ON_HOLD', 'REWORK', 'QC_FAILED']) {
     if (live.includes(status)) return status;
   }
   return 'QC_PASSED';

@@ -291,7 +291,15 @@ router.get(
               u.employee_name AS received_by_name,
               g.requester_user_id,
               COALESCE(u_req.employee_name, g.requester_name) AS requester_name,
-              agg.line_count, agg.total_qty, agg.total_amount, agg.items_summary,
+              agg.line_count, agg.total_qty,
+              COALESCE(agg.total_qty, 0) AS physical_qty,
+              COALESCE(agg.accepted_qty, 0) AS accepted_qty,
+              COALESCE(agg.rejected_qty, 0) AS rejected_qty,
+              COALESCE(agg.hold_qty, 0) AS hold_qty,
+              COALESCE(agg.rework_qty, 0) AS rework_qty,
+              COALESCE(agg.pending_qc_qty, 0) AS pending_qc_qty,
+              COALESCE(agg.usable_qty, 0) AS usable_qty,
+              agg.total_amount, agg.items_summary,
               (EXISTS (SELECT 1 FROM grn_lines l WHERE l.grn_id = g.id AND l.po_line_id IS NOT NULL)) AS is_po_based,
               -- p8: a PO of another FY than the GRN's carries its FY, so two POs with one number stay two.
               (SELECT string_agg(DISTINCT poh.po_no || CASE WHEN poh.financial_year <> g.financial_year
@@ -305,9 +313,63 @@ router.get(
          LEFT JOIN users uc ON uc.id = g.cancelled_by
          LEFT JOIN (
            SELECT gl.grn_id, COUNT(*)::int AS line_count,
-                  SUM(gl.grn_qty) AS total_qty, SUM(${grnLineTotalSql('gl', 'pol')}) AS total_amount,
+                  SUM(gl.grn_qty) AS total_qty,
+                  SUM(
+                    CASE
+                      WHEN gh_inner.status <> 'POSTED' THEN 0
+                      WHEN COALESCE(gl.qc_required, FALSE) = FALSE AND qi.id IS NULL THEN gl.grn_qty
+                      WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(gl.accepted_qty, qi.accepted_qty, 0)
+                      ELSE 0
+                    END
+                  ) AS accepted_qty,
+                  SUM(
+                    CASE
+                      WHEN gh_inner.status <> 'POSTED' THEN 0
+                      WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(gl.rejected_qty, qi.rejected_qty, 0)
+                      WHEN qi.status = 'QC_FAILED' THEN COALESCE(NULLIF(gl.rejected_qty, 0), NULLIF(qi.rejected_qty, 0), gl.grn_qty)
+                      WHEN qi.status IN ('REWORK', 'ON_HOLD') THEN COALESCE(qi.rejected_qty, 0)
+                      ELSE 0
+                    END
+                  ) AS rejected_qty,
+                  SUM(
+                    CASE
+                      WHEN gh_inner.status = 'POSTED' AND qi.status = 'ON_HOLD'
+                      THEN CASE WHEN COALESCE(qi.hold_qty, 0) > 0 THEN qi.hold_qty ELSE GREATEST(0, gl.grn_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.rework_qty, 0)) END
+                      ELSE 0
+                    END
+                  ) AS hold_qty,
+                  SUM(
+                    CASE
+                      WHEN gh_inner.status = 'POSTED' AND qi.status = 'REWORK'
+                      THEN CASE WHEN COALESCE(qi.rework_qty, 0) > 0 THEN qi.rework_qty ELSE GREATEST(0, gl.grn_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.hold_qty, 0)) END
+                      ELSE 0
+                    END
+                  ) AS rework_qty,
+                  SUM(
+                    CASE
+                      WHEN gh_inner.status = 'POSTED'
+                       AND (COALESCE(gl.qc_required, FALSE) = TRUE OR qi.id IS NOT NULL)
+                       AND COALESCE(qi.status, 'PENDING_QC') IN ('PENDING_QC', 'QC_IN_PROGRESS')
+                      THEN gl.grn_qty
+                      ELSE 0
+                    END
+                  ) AS pending_qc_qty,
+                  SUM(
+                    CASE
+                      WHEN gh_inner.status <> 'POSTED' THEN 0
+                      WHEN COALESCE(gl.qc_required, FALSE) = FALSE AND qi.id IS NULL THEN gl.grn_qty
+                      WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(gl.accepted_qty, qi.accepted_qty, 0)
+                      ELSE 0
+                    END
+                  ) AS usable_qty,
+                  SUM(${grnLineTotalSql('gl', 'pol')}) AS total_amount,
                   string_agg(gl.item_code || ' — ' || gl.item_description || ' (' || ROUND(gl.grn_qty, 4)::text || COALESCE(' ' || lu.code, '') || ')', '; ' ORDER BY gl.line_no, gl.id) AS items_summary
              FROM grn_lines gl
+             JOIN grn_headers gh_inner ON gh_inner.id = gl.grn_id
+             LEFT JOIN LATERAL (
+               SELECT q.id, q.status, q.accepted_qty, q.rejected_qty, q.hold_qty, q.rework_qty
+                 FROM qc_inspections q WHERE q.grn_line_id = gl.id ORDER BY q.id DESC LIMIT 1
+             ) qi ON TRUE
              LEFT JOIN purchase_order_lines pol ON pol.id = gl.po_line_id
              LEFT JOIN lookups lu ON lu.id = gl.uom_id
             WHERE gl.voided_at IS NULL
@@ -1004,6 +1066,15 @@ router.get(
               -- line is held out of stock and has no lot yet (receiveLines), which the GRN
               -- screen must say instead of 'added to stock' (2026-10-17 E2E run, S3-D1).
               qi.status AS qc_inspection_status,
+              COALESCE(qi.hold_qty, 0) AS hold_qty,
+              COALESCE(qi.rework_qty, 0) AS rework_qty,
+              COALESCE(qi.returned_to_vendor_qty, 0) AS returned_to_vendor_qty,
+              CASE
+                WHEN gl.voided_at IS NOT NULL THEN 0
+                WHEN COALESCE(gl.qc_required, FALSE) = FALSE AND qi.id IS NULL THEN gl.grn_qty
+                WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION') THEN COALESCE(gl.accepted_qty, qi.accepted_qty, 0)
+                ELSE 0
+              END AS usable_qty,
               (SELECT string_agg(DISTINCT ih.indent_no, ', ' ORDER BY ih.indent_no)
                  FROM po_indent_sources pis JOIN purchase_indent_headers ih ON ih.id = pis.indent_id
                 WHERE pis.po_line_id = gl.po_line_id) AS indent_no,
@@ -1036,7 +1107,8 @@ router.get(
          LEFT JOIN purchase_order_headers poh ON poh.id = b.po_id
          LEFT JOIN grn_line_mlns m ON m.grn_line_id = gl.id
          LEFT JOIN LATERAL (
-           SELECT q.status FROM qc_inspections q WHERE q.grn_line_id = gl.id ORDER BY q.id DESC LIMIT 1
+           SELECT q.id, q.status, q.hold_qty, q.rework_qty, q.returned_to_vendor_qty, q.accepted_qty
+             FROM qc_inspections q WHERE q.grn_line_id = gl.id ORDER BY q.id DESC LIMIT 1
          ) qi ON TRUE
          LEFT JOIN LATERAL ${grnLineIndentSourcesSql('gl', 'poh.financial_year')} src ON TRUE
         WHERE gl.grn_id = $1

@@ -65,6 +65,10 @@ interface GrnLine {
   uom_code: string | null;
   accepted_qty: string | null;
   rejected_qty: string | null;
+  hold_qty?: string | null;
+  rework_qty?: string | null;
+  returned_to_vendor_qty?: string | null;
+  usable_qty?: string | null;
   receipt_location: string | null;
   batch_no: string | null;
   package_count: string | null;
@@ -581,13 +585,14 @@ function GrnDetailView() {
                         {q.kind === 'held' ? (
                           <>
                             <StatusBadge status={q.status} label={qcBadgeLabel(q.status) ?? undefined} />
-                            <div className="cell-muted" style={{ marginTop: 2 }}>Held: not in stock</div>
+                            <div className="cell-muted" style={{ marginTop: 2 }}>Held / Rework: 0 usable</div>
                           </>
                         ) : q.kind === 'decided' ? (
                           <>
                             <StatusBadge status={q.status} label={qcBadgeLabel(q.status) ?? undefined} />
                             <div className="num" style={{ marginTop: 2 }}>
-                              Accepted {qty(q.accepted)} · Rejected {qty(q.rejected)}
+                              Usable {qty(q.accepted)} · Rejected {qty(q.rejected)}
+                              {Number(l.returned_to_vendor_qty ?? 0) > 0 && ` (${qty(l.returned_to_vendor_qty)} RTV)`}
                             </div>
                           </>
                         ) : q.kind === 'closed' ? (

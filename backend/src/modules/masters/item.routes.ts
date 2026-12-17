@@ -78,6 +78,10 @@ const ITEM_SELECT = `
          COALESCE(i.imported_status, 'NO') AS imported_status,
          COALESCE(i.imported_notes, '') AS imported_notes,
          COALESCE((SELECT SUM(plb.open_pending_qty) FROM v_po_line_balance plb WHERE plb.item_id = i.id), 0) AS pending_grn_qty,
+         COALESCE(qc_s.qc_rejected_qty, 0) AS qc_rejected_qty,
+         COALESCE(qc_s.qc_hold_qty, 0) AS qc_hold_qty,
+         COALESCE(qc_s.qc_rework_qty, 0) AS qc_rework_qty,
+         COALESCE(qc_s.qc_pending_qty, 0) AS qc_pending_qty,
          i.is_active, i.created_at, i.updated_at,
          i.item_type_id,      it.name  AS item_type_name,
          i.department_id,     d.name   AS department_name,
@@ -93,7 +97,19 @@ const ITEM_SELECT = `
     LEFT JOIN lookups mg  ON mg.id  = i.main_group_id
     LEFT JOIN lookups smg ON smg.id = i.sub_main_group_id
     LEFT JOIN lookups ind ON ind.id = i.indent_type_id
-    LEFT JOIN lookups u   ON u.id   = i.uom_id`;
+    LEFT JOIN lookups u   ON u.id   = i.uom_id
+    LEFT JOIN (
+      SELECT qi.item_id,
+             SUM(CASE WHEN qi.status = 'QC_FAILED' THEN COALESCE(NULLIF(qi.rejected_qty, 0), qi.received_qty) WHEN qi.status IN ('QC_PASSED', 'ACCEPTED_WITH_DEVIATION', 'ON_HOLD', 'REWORK') THEN COALESCE(qi.rejected_qty, 0) ELSE 0 END) AS qc_rejected_qty,
+             SUM(CASE WHEN qi.status = 'ON_HOLD' THEN CASE WHEN COALESCE(qi.hold_qty, 0) > 0 THEN qi.hold_qty ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.rework_qty, 0)) END ELSE 0 END) AS qc_hold_qty,
+             SUM(CASE WHEN qi.status = 'REWORK' THEN CASE WHEN COALESCE(qi.rework_qty, 0) > 0 THEN qi.rework_qty ELSE GREATEST(0, qi.received_qty - COALESCE(qi.rejected_qty, 0) - COALESCE(qi.hold_qty, 0)) END ELSE 0 END) AS qc_rework_qty,
+             SUM(CASE WHEN qi.status IN ('PENDING_QC', 'QC_IN_PROGRESS') THEN qi.received_qty ELSE 0 END) AS qc_pending_qty
+        FROM qc_inspections qi
+        JOIN grn_headers gh ON gh.id = qi.grn_id AND gh.status = 'POSTED'
+        LEFT JOIN grn_lines gl ON gl.id = qi.grn_line_id
+       WHERE gl.voided_at IS NULL
+       GROUP BY qi.item_id
+    ) qc_s ON qc_s.item_id = i.id`;
 
 /**
  * Purchase rates and values — an item's purchase value, its average, range and history of rates,
@@ -429,11 +445,11 @@ const reconciliationSchema = listQuerySchema.extend({
  */
 export const RECONCILIATION_COLUMNS = [
   { key: 'grn_inward', outward: false, types: ['GRN_INWARD'] },
-  { key: 'grn_reversal', outward: true, types: ['GRN_REVERSAL'] },
+  { key: 'grn_reversal', outward: true, types: ['GRN_REVERSAL', 'SUPPLIER_RETURN'] },
   { key: 'requisition_issue', outward: true, types: ['REQUISITION_ISSUE'] },
   { key: 'requisition_reversal', outward: false, types: ['REQUISITION_REVERSAL'] },
   { key: 'direct_issue_net', outward: false, types: ['DIRECT_ISSUE', 'DIRECT_ISSUE_REVERSAL'] },
-  { key: 'adjustment_net', outward: false, types: ['STOCK_ADJUSTMENT', 'STOCK_ADJUSTMENT_REVERSAL'] },
+  { key: 'adjustment_net', outward: false, types: ['STOCK_ADJUSTMENT', 'STOCK_ADJUSTMENT_REVERSAL', 'NRGP_OUTWARD', 'NRGP_REVERSAL', 'LOSS_DESTRUCTION', 'LOSS_DESTRUCTION_REVERSAL', 'QC_REJECTION_CORRECTION'] },
   { key: 'inventory_net', outward: false, types: ['INVENTORY_IN', 'INVENTORY_OUT', 'INVENTORY_ADJUST', 'INVENTORY_REVERSAL'] },
   { key: 'sheet_sync_net', outward: false, types: ['SHEET_SYNC'] },
   { key: 'alignment_net', outward: false, types: ['STOCK_ALIGNMENT'] },

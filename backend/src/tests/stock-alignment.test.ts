@@ -536,7 +536,7 @@ describe('Stock reconciliation columns', () => {
       `SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'chk_stock_ledger_type'`,
     ))[0].def;
     const allowed = [...def.matchAll(/'([A-Z_]+)'/g)].map((m) => m[1]).sort();
-    expect(allowed).toHaveLength(14);
+    expect(allowed).toHaveLength(20);
     // Equal as sorted lists: every allowed type is mapped, none twice, nothing unknown.
     expect(RECONCILIATION_COLUMNS.flatMap((c) => [...c.types]).sort()).toEqual(allowed);
   });

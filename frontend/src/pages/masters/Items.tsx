@@ -46,6 +46,10 @@ interface Item {
   max_stock: string | null;
   reorder_qty: string | null;
   live_stock_qty: string;
+  qc_rejected_qty?: string;
+  qc_hold_qty?: string;
+  qc_rework_qty?: string;
+  qc_pending_qty?: string;
   gst_rate: string | null;
   is_active: boolean;
   /** p3-items (migration 068): the sheet's own Item Name and Rack ID, the item's lead time in days. */
@@ -419,11 +423,25 @@ export default function Items() {
     { key: 'leadTime', header: 'Lead Time', align: 'right', optional: true, render: (i) => (i.lead_time_days != null ? <span className="num">{leadTime(i.lead_time_days)}</span> : <span className="cell-faint">—</span>) },
     {
       key: 'liveStock', header: 'Live Stock', align: 'right',
-      render: (i) => (
-        <span className="num cell-strong" onClick={(e) => { e.stopPropagation(); navigate(`/masters/stock-reconciliation?search=${encodeURIComponent(i.item_code)}`); }}>
-          {qty(i.live_stock_qty)}
-        </span>
-      ),
+      render: (i) => {
+        const rej = Number(i.qc_rejected_qty ?? 0);
+        const hold = Number(i.qc_hold_qty ?? 0);
+        const rw = Number(i.qc_rework_qty ?? 0);
+        const pend = Number(i.qc_pending_qty ?? 0);
+        return (
+          <div onClick={(e) => { e.stopPropagation(); navigate(`/masters/stock-reconciliation?search=${encodeURIComponent(i.item_code)}`); }}>
+            <span className="num cell-strong">{qty(i.live_stock_qty)}</span>
+            {(rej > 0 || hold > 0 || rw > 0 || pend > 0) && (
+              <div style={{ fontSize: '10px', color: 'var(--danger-600)' }}>
+                {rej > 0 && `Rej ${qty(rej)} `}
+                {hold > 0 && `Hold ${qty(hold)} `}
+                {rw > 0 && `Rework ${qty(rw)} `}
+                {pend > 0 && `PendQC ${qty(pend)}`}
+              </div>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: 'minStock', header: 'Min Stock', align: 'right', optional: true,

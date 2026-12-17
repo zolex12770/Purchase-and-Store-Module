@@ -29,6 +29,7 @@ import { fyFilter } from '../../domain/list-filters.js';
 import { totalsByUom } from '../../domain/pending.js';
 import { syncQcDecisionToLogbookAndFms } from './logbook-fms-sync.js';
 import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
+import { reconcileAndCorrectQcStock } from '../../domain/stock-integrity.js';
 import logbookFmsRoutes from './logbook-fms.routes.js';
 
 const router = Router();
@@ -113,6 +114,7 @@ router.get(
       passed: (byStatus.QC_PASSED ?? 0) + (byStatus.ACCEPTED_WITH_DEVIATION ?? 0),
       failed: byStatus.QC_FAILED ?? 0,
       onHold: byStatus.ON_HOLD ?? 0,
+      rework: byStatus.REWORK ?? 0,
       // Closed without a decision because their GRN was cancelled (migration 029).
       closed: byStatus[CLOSED_QC_STATUS] ?? 0,
     });
@@ -236,6 +238,8 @@ router.get(
               qi.item_name, qi.supplier_id, qi.supplier_name, qi.received_qty,
               qi.accepted_qty, qi.rejected_qty, COALESCE(qi.hold_qty, 0) AS hold_qty,
               COALESCE(qi.rework_qty, 0) AS rework_qty,
+              COALESCE(qi.returned_to_vendor_qty, 0) AS returned_to_vendor_qty,
+              qi.rtv_at, COALESCE(qi.rtv_reference, '') AS rtv_reference, COALESCE(qi.rtv_notes, '') AS rtv_notes,
               COALESCE(qi.inspection_report_url, '') AS inspection_report_url,
               COALESCE(qi.issue_description, '') AS issue_description,
               COALESCE(qi.abnormality_notes, '') AS abnormality_notes,
@@ -291,9 +295,10 @@ router.get(
 /* ── POST /qc/inspections/:id/decide ────────────────────────────────────────── */
 
 const decisionSchema = z.object({
-  status: z.enum(['QC_PASSED', 'QC_FAILED', 'ACCEPTED_WITH_DEVIATION', 'ON_HOLD', 'QC_IN_PROGRESS']),
+  status: z.enum(['QC_PASSED', 'QC_FAILED', 'ACCEPTED_WITH_DEVIATION', 'ON_HOLD', 'REWORK', 'QC_IN_PROGRESS']),
   acceptedQty: z.coerce.number().min(0, 'Accepted quantity cannot be negative.').default(0),
   rejectedQty: z.coerce.number().min(0, 'Rejected quantity cannot be negative.').default(0),
+  holdQty: z.coerce.number().min(0).optional(),
   reworkQty: z.coerce.number().min(0).default(0),
   remarks: z.string().trim().max(1000).default(''),
   rejectionReason: z.string().trim().max(500).default(''),
@@ -361,26 +366,19 @@ router.post(
 
       const isPass = body.status === 'QC_PASSED' || body.status === 'ACCEPTED_WITH_DEVIATION';
       const isFail = body.status === 'QC_FAILED';
+      const isRework = body.status === 'REWORK';
+      const isHold = body.status === 'ON_HOLD';
       const isFinal = isPass || isFail;
 
-      // QC Failed is 'Full Rejection / RTV' on the QC screen: the whole lot is rejected.
-      // A failed decision with an accepted quantity was recorded as it came, so the GRN
-      // line read 2 accepted of a failed lot that put nothing into stock, and the toast
-      // said nothing was accepted (T3 review follow-up). Accepting part of a lot is a
-      // deviation pass, which releases what it accepts. With nothing accepted, the
-      // final-split rule below makes the rejected quantity all that was received.
-      if (isFail && dec(accepted).greaterThan(0)) {
+      if ((isFail || isRework || isHold) && dec(accepted).greaterThan(0)) {
         throw ValidationError(
-          'A failed inspection rejects the whole lot; record a partial acceptance as Accepted with deviation.',
-          [{ field: 'acceptedQty', message: 'A failed inspection accepts nothing.' }],
+          isFail
+            ? 'A failed inspection rejects the whole lot; record a partial acceptance as Accepted with deviation.'
+            : 'Material under Hold or Rework cannot release accepted stock until re-inspection passes.',
+          [{ field: 'acceptedQty', message: 'Interim Hold/Rework and Failed decisions accept 0 usable stock.' }],
         );
       }
 
-      // The other way round, a pass releases what it accepts, so it accepts something.
-      // QC Passed or Accepted with deviation of 0 accepted and all rejected was recorded
-      // as a pass that released nothing: the GRN read QC_PASSED, the QC tiles counted
-      // it as passed, and a pass is never decided again, so the rejected lot could not
-      // be put right (T3 follow-up review). The amount is checked as stored: 0.00001 is 0.
       if (isPass && !dec(accepted).greaterThan(0)) {
         throw ValidationError(
           'A pass accepts some of the lot; to reject the whole lot, record QC Failed.',
@@ -395,11 +393,6 @@ router.post(
         );
       }
 
-      // A final decision accounts for the whole received quantity: what QC does
-      // not accept, it rejects. The GRN line keeps that split, and its CHECK
-      // (chk_grn_accepted_rejected, migration 007) wants the two to add up to
-      // the received quantity, so a short split used to fail as a bare
-      // "violate a data rule" error, and so did every interim decision.
       if (isFinal && !split.equals(dec(received))) {
         throw ValidationError(
           `A final QC decision must account for the whole received quantity: accepted (${shown(accepted)}) ` +
@@ -408,9 +401,23 @@ router.post(
         );
       }
 
-      // Update inspection record
-      const holdQtyVal = body.status === 'ON_HOLD' ? toQty(dec(received).minus(split)) : toQty(0);
-      const reworkQtyVal = toQty(body.reworkQty ?? 0);
+      // Compute hold / rework quarantine buckets cleanly; never exceed received qty.
+      let holdQtyVal = toQty(body.holdQty ?? 0);
+      let reworkQtyVal = toQty(body.reworkQty ?? 0);
+      if (isRework) {
+        if (dec(reworkQtyVal).isZero()) {
+          reworkQtyVal = toQty(dec(received).minus(dec(rejected)).minus(dec(holdQtyVal)));
+        }
+        if (!dec(reworkQtyVal).greaterThan(0)) {
+          throw ValidationError('Rework quantity must be greater than 0.', [{ field: 'reworkQty', message: 'Rework qty must exceed 0.' }]);
+        }
+      } else if (isHold && dec(holdQtyVal).isZero()) {
+        holdQtyVal = toQty(dec(received).minus(split).minus(dec(reworkQtyVal)));
+      }
+      if (dec(accepted).plus(dec(rejected)).plus(dec(holdQtyVal)).plus(dec(reworkQtyVal)).greaterThan(dec(received))) {
+        throw ValidationError('Sum of Accepted + Rejected + Hold + Rework cannot exceed received quantity.');
+      }
+
       await tx.query(
         `UPDATE qc_inspections
             SET status = $2,
@@ -423,7 +430,7 @@ router.post(
                 inspection_date = now(),
                 remarks = $7,
                 rejection_reason = $8,
-                next_action = $9,
+                next_action = CASE WHEN $9 = '' AND $2 = 'REWORK' THEN 'REWORK' ELSE $9 END,
                 inspection_report_url = CASE WHEN $12 = '' THEN inspection_report_url ELSE $12 END,
                 issue_description = CASE WHEN $13 = '' THEN issue_description ELSE $13 END,
                 abnormality_notes = CASE WHEN $14 = '' THEN abnormality_notes ELSE $14 END,
@@ -438,8 +445,16 @@ router.post(
         ],
       );
 
+      const grnLine = await txQueryOne<{
+        id: number; line_no: number; item_id: number; po_line_id: number | null; grn_qty: string;
+        uom_id: number | null; batch_no: string; receipt_location: string;
+      }>(
+        tx, 'SELECT id, line_no, item_id, po_line_id, grn_qty, uom_id, batch_no, receipt_location FROM grn_lines WHERE id = $1',
+        [qi.grn_line_id],
+      );
+
       // The GRN line carries the split of a final decision only; while QC is
-      // still testing or holding, its figures stay on the inspection and the
+      // still testing, on hold, or in rework, its figures stay on the inspection and the
       // line reads "not split yet".
       await tx.query(
         `UPDATE grn_lines
@@ -451,14 +466,6 @@ router.post(
       // If passed / accepted with deviation and acceptedQty > 0, release into usable stock!
       let stockMoved = false;
       if (isPass && dec(accepted).greaterThan(0)) {
-        const grnLine = await txQueryOne<{
-          id: number; line_no: number; item_id: number; po_line_id: number | null; grn_qty: string;
-          uom_id: number | null; batch_no: string; receipt_location: string;
-        }>(
-          tx, 'SELECT id, line_no, item_id, po_line_id, grn_qty, uom_id, batch_no, receipt_location FROM grn_lines WHERE id = $1',
-          [qi.grn_line_id],
-        );
-
         if (grnLine) {
           const lineForStock: GrnLineForStock = {
             id: grnLine.id,
@@ -513,6 +520,8 @@ router.post(
       }
 
       await syncQcDecisionToLogbookAndFms(tx, id, { id: req.user!.id, employeeName: req.user!.employeeName });
+      await tx.query('SELECT fms_writeback_enqueue($1, $2)', ['GRN', qi.grn_id]);
+      await reconcileAndCorrectQcStock(tx, { userId: req.user!.id, reason: `QC decision ${body.status} on ${qi.grn_no}` });
 
       await auditIn(tx, {
         actor: actorFrom(req),
@@ -607,11 +616,17 @@ router.post(
       const shown = (v: string) => dec(v).toString();
       const isPass = body.status === 'QC_PASSED' || body.status === 'ACCEPTED_WITH_DEVIATION';
       const isFail = body.status === 'QC_FAILED';
+      const isRework = body.status === 'REWORK';
+      const isHold = body.status === 'ON_HOLD';
       const isFinal = isPass || isFail;
       // The same rules as a first decision (POST /decide).
-      if (isFail && dec(accepted).greaterThan(0)) {
-        throw ValidationError('A failed inspection rejects the whole lot; record a partial acceptance as Accepted with deviation.',
-          [{ field: 'acceptedQty', message: 'A failed inspection accepts nothing.' }]);
+      if ((isFail || isRework || isHold) && dec(accepted).greaterThan(0)) {
+        throw ValidationError(
+          isFail
+            ? 'A failed inspection rejects the whole lot; record a partial acceptance as Accepted with deviation.'
+            : 'Material under Hold or Rework accepts 0 usable stock until re-inspection passes.',
+          [{ field: 'acceptedQty', message: 'Interim Hold/Rework and Failed decisions accept 0 usable stock.' }],
+        );
       }
       if (isPass && !dec(accepted).greaterThan(0)) {
         throw ValidationError('A pass accepts some of the lot; to reject the whole lot, record QC Failed.',
@@ -626,7 +641,23 @@ router.post(
           `A final QC decision must account for the whole received quantity: accepted (${shown(accepted)}) + rejected (${shown(rejected)}) must equal received (${shown(received)}).`,
           [{ field: 'acceptedQty', message: 'Accepted + Rejected must equal the received quantity.' }]);
       }
-      if (body.status === qi.status && dec(accepted).equals(dec(qi.accepted_qty)) && dec(rejected).equals(dec(qi.rejected_qty))) {
+      let holdQtyVal2 = toQty(body.holdQty ?? 0);
+      let reworkQtyVal2 = toQty(body.reworkQty ?? 0);
+      if (isRework) {
+        if (dec(reworkQtyVal2).isZero()) {
+          reworkQtyVal2 = toQty(dec(received).minus(dec(rejected)).minus(dec(holdQtyVal2)));
+        }
+        if (!dec(reworkQtyVal2).greaterThan(0)) {
+          throw ValidationError('Rework quantity must be greater than 0.');
+        }
+      } else if (isHold && dec(holdQtyVal2).isZero()) {
+        holdQtyVal2 = toQty(dec(received).minus(split).minus(dec(reworkQtyVal2)));
+      }
+      if (dec(accepted).plus(dec(rejected)).plus(dec(holdQtyVal2)).plus(dec(reworkQtyVal2)).greaterThan(dec(received))) {
+        throw ValidationError('Sum of Accepted + Rejected + Hold + Rework cannot exceed received quantity.');
+      }
+      const sameQuantities = dec(accepted).equals(dec(qi.accepted_qty)) && dec(rejected).equals(dec(qi.rejected_qty));
+      if (body.status === qi.status && sameQuantities && !isRework && !isHold) {
         throw BusinessRuleError('This is the decision already recorded: nothing changes.');
       }
 
@@ -684,17 +715,16 @@ router.post(
         stockMoved = true;
       }
 
-      const holdQtyVal2 = body.status === 'ON_HOLD' ? toQty(dec(received).minus(split)) : toQty(0);
       await tx.query(
         `UPDATE qc_inspections
-            SET status = $2, accepted_qty = $3, rejected_qty = $4, hold_qty = $11,
+            SET status = $2, accepted_qty = $3, rejected_qty = $4, hold_qty = $11, rework_qty = $12,
                 remarks = CASE WHEN $5 = '' THEN remarks ELSE $5 END,
                 rejection_reason = $6, next_action = CASE WHEN $7 = '' THEN next_action ELSE $7 END,
                 decision_changed_at = now(), decision_changed_by = $8, decision_changed_by_name = $9,
                 decision_change_reason = $10, decision_change_count = decision_change_count + 1, updated_at = now()
           WHERE id = $1`,
         [id, body.status, accepted, rejected, body.remarks, body.rejectionReason, body.nextAction,
-          req.user!.id, req.user!.employeeName, body.reason, holdQtyVal2],
+          req.user!.id, req.user!.employeeName, body.reason, holdQtyVal2, reworkQtyVal2],
       );
       await tx.query('UPDATE grn_lines SET accepted_qty = $2, rejected_qty = $3, updated_at = now() WHERE id = $1',
         [qi.grn_line_id, isFinal ? accepted : null, isFinal ? rejected : null]);
@@ -707,6 +737,8 @@ router.post(
         }
       }
       await syncQcDecisionToLogbookAndFms(tx, id, { id: req.user!.id, employeeName: req.user!.employeeName });
+      await tx.query('SELECT fms_writeback_enqueue($1, $2)', ['GRN', qi.grn_id]);
+      await reconcileAndCorrectQcStock(tx, { userId: req.user!.id, reason: `QC decision change to ${body.status} on ${qi.grn_no}` });
       const after = (await stockReceivedByGrnLine(tx, qi.grn_id)).get(Number(qi.grn_line_id)) ?? '0';
 
       await auditIn(tx, {
@@ -733,6 +765,131 @@ router.post(
       ...result,
       message: `QC decision for ${result.itemCode} changed from ${result.previousStatus.replace(/_/g, ' ')} to ${result.status.replace(/_/g, ' ')}.`,
     });
+  }),
+);
+
+/* ── POST /qc/inspections/:id/return-to-vendor ────────────────────────────── */
+
+const rtvSchema = z.object({
+  returnQty: z.coerce.number().positive('Return quantity must be greater than zero.'),
+  rtvReference: z.string().trim().max(120).optional().default(''),
+  notes: z.string().trim().max(500).optional().default(''),
+});
+
+router.post(
+  '/inspections/:id/return-to-vendor',
+  requireAnyPermission('qc.inspect', 'qc.approve', 'qc.adjust'),
+  idempotent(),
+  validateBody(rtvSchema),
+  asyncHandler(async (req, res) => {
+    const id = idParam(req);
+    const body = req.body as z.infer<typeof rtvSchema>;
+    const result = await withTransaction(async (tx) => {
+      const qi = await txQueryOne<{
+        id: number; grn_id: number; grn_line_id: number; grn_no: string; item_id: number;
+        item_code: string; rejected_qty: string; returned_to_vendor_qty: string; uom_id: number | null; status: string;
+      }>(
+        tx,
+        `SELECT id, grn_id, grn_line_id, grn_no, item_id, item_code, rejected_qty,
+                COALESCE(returned_to_vendor_qty, 0) AS returned_to_vendor_qty, uom_id, status
+           FROM qc_inspections WHERE id = $1 FOR UPDATE`,
+        [id],
+      );
+      if (!qi) throw NotFoundError('QC Inspection');
+      const rejected = dec(qi.rejected_qty || 0);
+      const alreadyRtv = dec(qi.returned_to_vendor_qty || 0);
+      const maxReturnable = rejected.minus(alreadyRtv);
+      const reqQty = dec(toQty(body.returnQty));
+      if (!rejected.greaterThan(0)) {
+        throw BusinessRuleError('This inspection has no rejected quantity to return to vendor.');
+      }
+      if (reqQty.greaterThan(maxReturnable)) {
+        throw ValidationError(
+          `Return quantity (${reqQty.toString()}) exceeds remaining rejected quantity (${maxReturnable.toString()}).`,
+          [{ field: 'returnQty', message: 'Exceeds returnable rejected quantity.' }],
+        );
+      }
+
+      const newRtv = toQty(alreadyRtv.plus(reqQty));
+      await tx.query(
+        `UPDATE qc_inspections
+            SET returned_to_vendor_qty = $2,
+                rtv_at = now(),
+                rtv_by = $3,
+                rtv_reference = CASE WHEN $4 = '' THEN rtv_reference ELSE $4 END,
+                rtv_notes = CASE WHEN $5 = '' THEN rtv_notes ELSE $5 END,
+                next_action = CASE WHEN next_action = '' THEN 'RETURN_TO_VENDOR' ELSE next_action END,
+                updated_at = now()
+          WHERE id = $1`,
+        [id, newRtv, req.user!.id, body.rtvReference, body.notes],
+      );
+
+      const curItem = await txQueryOne<{ live_stock_qty: string }>(
+        tx, 'SELECT live_stock_qty FROM items WHERE id = $1', [qi.item_id],
+      );
+      await tx.query(
+        `INSERT INTO stock_ledger (
+           item_id, txn_type, reference_type, reference_id, reference_no, grn_line_id,
+           inward_qty, outward_qty, balance_qty, uom_id, txn_date, remarks, created_by
+         ) VALUES ($1, 'SUPPLIER_RETURN', 'QC_RTV', $2, $3, $4, 0, 0, $5, $6, CURRENT_DATE, $7, $8)`,
+        [
+          qi.item_id, id, body.rtvReference || qi.grn_no, qi.grn_line_id,
+          toQty(curItem?.live_stock_qty ?? 0), qi.uom_id,
+          `Supplier Return (RTV) of QC-rejected ${toQty(reqQty)} ${qi.item_code} on GRN ${qi.grn_no}${body.notes ? ` — ${body.notes}` : ''} (usable stock unchanged)`,
+          req.user!.id,
+        ],
+      );
+
+      await auditIn(tx, {
+        actor: actorFrom(req),
+        action: 'UPDATE',
+        entity: 'qc_inspection',
+        entityId: id,
+        entityLabel: `${qi.grn_no} - ${qi.item_code}`,
+        before: { returnedToVendorQty: toQty(alreadyRtv) },
+        after: { returnedToVendorQty: newRtv, rtvReference: body.rtvReference },
+        message: `Returned ${toQty(reqQty)} QC-rejected ${qi.item_code} (GRN ${qi.grn_no}) to vendor without altering usable stock.`,
+      });
+
+      return {
+        inspectionId: id,
+        grnNo: qi.grn_no,
+        itemCode: qi.item_code,
+        returnedQty: toQty(reqQty),
+        totalReturnedToVendorQty: newRtv,
+        remainingRejectedQty: toQty(rejected.minus(dec(newRtv))),
+        usableLiveStockQty: toQty(curItem?.live_stock_qty ?? 0),
+      };
+    });
+    sendOk(res, result);
+  }),
+);
+
+/* ── GET/POST /qc/stock-reconciliation ─────────────────────────────────────── */
+
+router.get(
+  '/stock-reconciliation',
+  requireAnyPermission('qc.view', 'inventory.view'),
+  asyncHandler(async (_req, res) => {
+    const logs = await query(
+      `SELECT l.*, u.employee_name AS created_by_name
+         FROM qc_stock_reconciliation_log l
+         LEFT JOIN users u ON u.id = l.created_by
+        ORDER BY l.id DESC
+        LIMIT 200`,
+    );
+    sendOk(res, { logs });
+  }),
+);
+
+router.post(
+  '/stock-reconciliation/run',
+  requirePermission('qc.adjust'),
+  asyncHandler(async (req, res) => {
+    const report = await withTransaction(async (tx) =>
+      reconcileAndCorrectQcStock(tx, { userId: req.user!.id, reason: 'Manual QC stock reconciliation' }),
+    );
+    sendOk(res, report);
   }),
 );
 
