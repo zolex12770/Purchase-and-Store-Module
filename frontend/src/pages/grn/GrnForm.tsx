@@ -56,8 +56,8 @@ import {
 } from '../../components/simple';
 import { ItemSelect, SupplierSelect, RequesterSelect } from '../../components/MasterSelect';
 import { useLookupOptions, useItemMasterIndentTypes, fetchItemProfile, type SupplierOption } from '../../lib/masters';
-import { qty, money, today, text, formatDate, count, isIntegerUom, toShortUom } from '../../lib/format';
-import { QTY_PATTERN, checkLineQuantities, compareQty, minusQty, sumQty } from '../../lib/quantity';
+import { qty, money, today, text, formatDate, count, toShortUom } from '../../lib/format';
+import { QTY_PATTERN, checkLineQuantities, compareQty, minusQty, plainQty, sumQty } from '../../lib/quantity';
 import { useEditLoad, isStaleEdit } from '../../lib/editForm';
 import {
   groupRows, groupState, toggleOne, toggleGroup, clearSelection,
@@ -237,7 +237,7 @@ const draftFromPoRow = (r: PoItemRow): LineDraft => ({
   indentNo: r.indent_no, poNo: r.po_no, poFinancialYear: docFyOf(r), poTypeName: r.po_type_name,
   supplierId: r.supplier_id, supplierName: r.supplier_name,
   orderQty: r.po_qty, previouslyReceivedQty: r.received_qty, pendingGrnQty: r.pending_grn_qty,
-  invoiceQty: '', grnQty: r.pending_grn_qty, rate: r.final_rate,
+  invoiceQty: '', grnQty: plainQty(r.pending_grn_qty), rate: r.final_rate,
   discountPct: r.discount_pct ?? '0', gstPct: r.gst_pct ?? '0',
   uomId: r.uom_id, uomCode: r.uom_code, itemUnit: r.item_uom_code ?? '',
   batchNo: '', packageCount: '', packingType: '', expiryDate: '', labelCount: '', labelQty: '',
@@ -560,14 +560,14 @@ function GrnFormView() {
           : String(ownQtyCounted ? Number(l.received_qty) - Number(l.grn_qty as string) : Number(l.received_qty)),
         pendingGrnQty: l.pending_grn_qty == null
           ? null
-          : String(ownQtyCounted ? Number(l.pending_grn_qty) + Number(l.grn_qty as string) : Number(l.pending_grn_qty)),
-        invoiceQty: l.invoice_qty == null ? '' : String(l.invoice_qty),
-        grnQty: String(l.grn_qty), rate: String(l.rate),
+          : (ownQtyCounted ? plainQty(sumQty([l.pending_grn_qty as string, l.grn_qty as string])) : plainQty(l.pending_grn_qty as string)),
+        invoiceQty: l.invoice_qty == null ? '' : plainQty(String(l.invoice_qty)),
+        grnQty: plainQty(String(l.grn_qty)), rate: String(l.rate),
         discountPct: l.discount_pct == null ? '0' : String(l.discount_pct),
         gstPct: l.gst_pct == null ? '0' : String(l.gst_pct),
         uomId: l.uom_id as number | null, uomCode: (l.uom_code as string | null) ?? null,
         itemUnit: String(l.item_uom_code ?? ''),
-        savedGrnQty: String(l.grn_qty),
+        savedGrnQty: plainQty(String(l.grn_qty)),
         batchNo: String(l.batch_no ?? ''), packageCount: l.package_count == null ? '' : String(l.package_count),
         packingType: String(l.packing_type ?? ''), expiryDate: l.expiry_date ? String(l.expiry_date).slice(0, 10) : '',
         labelCount: l.label_count == null ? '' : String(l.label_count),
@@ -898,7 +898,6 @@ function GrnFormView() {
     // numbers for an item counted in whole units — what the server refuses, named before saving.
     const qtyCheck = checkLineQuantities(lines.map((l) => ({
       key: l.uid, itemId: l.itemId ?? 0, itemCode: l.itemCode, qty: l.grnQty,
-      wholeUnits: isIntegerUom(l.itemUnit) && !(l.savedGrnQty != null && compareQty(l.grnQty, l.savedGrnQty) === 0),
       unitLabel: toShortUom(l.itemUnit),
     })));
     if (qtyCheck.message) issues.lines = `${qtyCheck.message} If an item did not arrive, remove it from this GRN.`;
@@ -1851,7 +1850,6 @@ function GrnFormView() {
                           <QtyInput
                             className="input-sm" value={l.grnQty} placeholder="0"
                             invalid={Boolean(errors[`lines.${idx}.grnQty`])}
-                            integerOnly={isIntegerUom(l.itemUnit)}
                             disabled={l.qtyLocked && !mayAdjustPosted}
                             aria-label={`Received quantity for ${l.itemCode}`}
                             title={l.qtyLocked && mayAdjustPosted

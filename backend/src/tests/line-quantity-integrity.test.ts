@@ -195,25 +195,103 @@ describe('one quantity rule for every line', () => {
     expect(e?.status).toBe(422);
   });
 
-  it('an item counted in whole units takes whole numbers on indent, requisition and GRN', async () => {
+  it('allows decimal quantities (2.5, 7.25, 10.5) and whole numbers across Indent, PO, and GRN regardless of UOM while preserving precision on reopen, partial receipt & exports', async () => {
+    // 1. Indent with decimal 7.25 on a discrete UOM (Nos) + whole number 5
     const indent = await request(app).post(api('/indents')).set(auth()).send(indentBody([
-      { itemId: kg[0], indentQty: '2.5' }, { itemId: nosItem, indentQty: '2.5' },
-    ]));
-    expect(indent.status).toBe(422);
-    expect(indent.body.error.issues).toEqual([expect.objectContaining({ field: 'lines.1.indentQty' })]);
-    expect(indent.body.error.message).toMatch(/Line 2 .*whole number/);
-    const ok = await request(app).post(api('/indents')).set(auth()).send(indentBody([{ itemId: nosItem, indentQty: '3' }]));
-    expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+      { itemId: kg[0], indentQty: '5' },
+      { itemId: nosItem, indentQty: '7.25' },
+    ], { submit: true }));
+    expect(indent.status, JSON.stringify(indent.body)).toBe(201);
+    const indentId = Number(indent.body.data.id);
+    const indentDetail = await request(app).get(api(`/indents/${indentId}`)).set(auth());
+    expect(indentDetail.status).toBe(200);
+    expect(Number(indentDetail.body.data.lines[0].indent_qty)).toBe(5);
+    expect(Number(indentDetail.body.data.lines[1].indent_qty)).toBe(7.25);
 
+    const ap = await request(app).post(api('/indents/lines/approve')).set(auth()).send({
+      lines: [
+        { indentLineId: indentDetail.body.data.lines[0].indent_line_id },
+        { indentLineId: indentDetail.body.data.lines[1].indent_line_id },
+      ],
+    });
+    expect(ap.status, JSON.stringify(ap.body)).toBe(200);
+
+    // 2. PO with decimal 10.5 on Nos item (even > indent 7.25 with excess confirmed)
+    const poRes = await request(app).post(api('/purchase-orders')).set(auth()).send({
+      supplierId,
+      deliveryDate: REQUIRED_BY,
+      issue: true,
+      excessConfirmed: true,
+      excessReason: 'Standard mill pack',
+      lines: [{
+        itemId: nosItem,
+        poQty: '10.5',
+        rate: '100',
+        discountPct: '0',
+        gstPct: '18',
+        sources: [{ indentLineId: indentDetail.body.data.lines[1].indent_line_id, consumedQty: '10.5' }],
+      }],
+    });
+    expect(poRes.status, JSON.stringify(poRes.body)).toBe(201);
+    const poId = Number(poRes.body.data.id);
+    const poDetail = await request(app).get(api(`/purchase-orders/${poId}`)).set(auth());
+    expect(poDetail.status).toBe(200);
+    expect(Number(poDetail.body.data.lines[0].po_qty)).toBe(10.5);
+    const poLineId = Number(poDetail.body.data.lines[0].po_line_id);
+
+    // 3. GRN against PO receiving 2.5 -> pending becomes 8.0, save -> reopen shows 2.5
+    const grnRes = await request(app).post(api('/grn')).set(auth()).send({
+      mode: 'PO',
+      supplierId,
+      post: true,
+      lines: [{ itemId: nosItem, poLineId, grnQty: '2.5', invoiceQty: '2.5', rate: '100' }],
+    });
+    expect(grnRes.status, JSON.stringify(grnRes.body)).toBe(201);
+    const grnId = Number(grnRes.body.data.id);
+
+    let grnDetail = await request(app).get(api(`/grn/${grnId}`)).set(auth());
+    expect(grnDetail.status).toBe(200);
+    expect(Number(grnDetail.body.data.lines[0].grn_qty)).toBe(2.5);
+    expect(Number(grnDetail.body.data.lines[0].invoice_qty)).toBe(2.5);
+    expect(Number(grnDetail.body.data.lines[0].pending_grn_qty)).toBe(8);
+
+    // Edit posted GRN from 2.5 -> 3.75 and reopen -> 3.75 received, 6.75 pending
+    const grnLineId = Number(grnDetail.body.data.lines[0].id);
+    const editGrn = await request(app).put(api(`/grn/${grnId}`)).set(auth()).send({
+      mode: 'PO',
+      supplierId,
+      post: true,
+      amendReason: 'Updated decimal receipt check',
+      expectedUpdatedAt: grnDetail.body.data.updated_at,
+      lines: [{ id: grnLineId, itemId: nosItem, poLineId, grnQty: '3.75', invoiceQty: '3.75', rate: '100' }],
+    });
+    expect(editGrn.status, JSON.stringify(editGrn.body)).toBe(200);
+    grnDetail = await request(app).get(api(`/grn/${grnId}`)).set(auth());
+    expect(Number(grnDetail.body.data.lines[0].grn_qty)).toBe(3.75);
+    expect(Number(grnDetail.body.data.lines[0].pending_grn_qty)).toBe(6.75);
+
+    const poAfter = await request(app).get(api(`/purchase-orders/${poId}`)).set(auth());
+    expect(Number(poAfter.body.data.lines[0].received_qty)).toBe(3.75);
+    expect(Number(poAfter.body.data.lines[0].pending_grn_qty)).toBe(6.75);
+
+    // 4. Draft GRN with acceptedQty/rejectedQty decimals & exports
+    const draftGrn = await request(app).post(api('/grn')).set(auth()).send({
+      mode: 'DIRECT', supplierId, post: false,
+      lines: [{ itemId: nosItem, grnQty: '2.5', acceptedQty: '1.75', rejectedQty: '0.75', rate: '10' }],
+    });
+    expect(draftGrn.status, JSON.stringify(draftGrn.body)).toBe(201);
+    const draftDetail = await request(app).get(api(`/grn/${draftGrn.body.data.id}`)).set(auth());
+    expect(Number(draftDetail.body.data.lines[0].grn_qty)).toBe(2.5);
+    expect(Number(draftDetail.body.data.lines[0].accepted_qty)).toBe(1.75);
+    expect(Number(draftDetail.body.data.lines[0].rejected_qty)).toBe(0.75);
+
+    const exp = await request(app).get(api('/io/export/grn-lines?format=xlsx')).set(auth());
+    expect(exp.status).toBe(200);
+
+    // 5. Requisition whole-unit enforcement stays untouched per strict scope
     const req = await request(app).post(api('/requisitions')).set(auth()).send({ lines: [{ itemId: nosItem, requestedQty: '1.5' }] });
     expect(req.status).toBe(422);
     expect(req.body.error.issues.map((i: Json) => i.field)).toEqual(['lines.0.requestedQty']);
-
-    const grn = await request(app).post(api('/grn')).set(auth()).send({
-      mode: 'DIRECT', supplierId, post: false, lines: [{ itemId: nosItem, grnQty: '0.5', rate: '10' }],
-    });
-    expect(grn.status).toBe(422);
-    expect(grn.body.error.issues.map((i: Json) => i.field)).toEqual(['lines.0.grnQty']);
   });
 });
 

@@ -58,7 +58,7 @@ import {
   grnEffectiveRateSql, grnLineSubtotalSql, grnLineGstAmountSql, grnLineTotalSql,
 } from '../../domain/grn-value.js';
 import { grnLineIndentSourcesSql } from '../../domain/grn-indent-sources.js';
-import { lineQtySchema, optionalQtySchema, itemUnitCodes, assertWholeUnitQuantities } from '../../domain/quantity-input.js';
+import { lineQtySchema, optionalQtySchema } from '../../domain/quantity-input.js';
 import { expectedUpdatedAtSchema, assertUnchangedSince } from '../../domain/edit-version.js';
 import {
   inwardGrnLine, reverseGrnLine, adjustGrnLineStock, hasRequisitionConsumption, usableQtyOf,
@@ -1550,19 +1550,6 @@ async function resolveGrnLines(
     }
   }
 
-  // Whole-number units are received in whole numbers (domain/quantity-input.ts, lines F15): the
-  // item's own unit decides, never the PO line's copy (the sheet import set NOS on every line).
-  const units = await itemUnitCodes(tx, resolved.map((r) => r.itemSnapshot.id));
-  assertWholeUnitQuantities(resolved.map((r) => {
-    const at = Math.max(0, allLines.indexOf(r.line));
-    return {
-      field: `lines.${at}.grnQty`, lineNo: at + 1, itemCode: r.itemSnapshot.item_code,
-      qty: r.line.grnQty, unitCode: units.get(Number(r.itemSnapshot.id)),
-    };
-  }));
-
-  // A GRN never mixes suppliers — production-safe behaviour per the reference
-  // spec: refuse rather than silently merging or guessing an attribution.
   let supplierId: number;
   if (mode === 'DIRECT') {
     supplierId = 0; // filled by the caller from body.supplierId — DIRECT has no per-line supplier to check
@@ -2310,14 +2297,6 @@ async function updatePostedGrn(
       const newUsable = usableQtyOf({ grn_qty: newGrnQty, accepted_qty: newAccepted });
       const receivedChanged = dec(newGrnQty).minus(dec(existing.grn_qty)).abs().greaterThan(0.00005);
       const qtyChanged = receivedChanged || (!underQc && dec(newUsable).minus(dec(oldUsable)).abs().greaterThan(0.00005));
-      if (receivedChanged) {
-        // A corrected received quantity follows the whole-number rule too (lines F15).
-        const at = body.lines.indexOf(line);
-        assertWholeUnitQuantities([{
-          field: `lines.${at}.grnQty`, lineNo: at + 1, itemCode: existing.item_code, qty: line.grnQty,
-          unitCode: (await itemUnitCodes(tx, [existing.item_id])).get(Number(existing.item_id)),
-        }]);
-      }
 
       if (qtyChanged) {
         if (underQc) {

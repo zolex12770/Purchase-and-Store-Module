@@ -70,10 +70,10 @@ export function fmtDateTime(v: unknown): string {
   return `${fmtDate(p.date)}, ${p.time}`;
 }
 
-/** A quantity as the screens show it: Indian grouping, up to 3 decimals, no trailing zeros. */
+/** A quantity as the screens show it: Indian grouping, up to 4 decimals, no trailing zeros. */
 export function fmtQty(v: unknown): string {
   if (blank(v) || Number.isNaN(Number(v))) return '—';
-  return formatIndian(String(v), 3).replace(/\.?0+$/, '');
+  return formatIndian(String(v), 4).replace(/\.?0+$/, '');
 }
 
 export function fmtMoney(v: unknown): string {

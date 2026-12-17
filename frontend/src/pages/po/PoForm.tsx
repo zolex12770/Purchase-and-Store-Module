@@ -56,7 +56,7 @@ import { StatTile } from '../../components/KpiCard';
 import {
   ChoiceCards, StepBar, HelpStrip, SelectionBar, ReviewGrid, TriCheck, useDebounced,
 } from '../../components/simple';
-import { money, qty, today, text, count, formatDate, isIntegerUom, toShortUom } from '../../lib/format';
+import { money, qty, today, text, count, formatDate, toShortUom } from '../../lib/format';
 import {
   type Charge, type ChargeMode, type LineGstSource, emptyCharge, chargePercentOf, computePoTotals, lineGstAmount,
   defaultGstPctOf, lineGstFor,
@@ -963,7 +963,7 @@ export default function PoForm() {
         itemSpecification: String(l.item_specification ?? ''),
         hsnCode: String(l.hsn_code ?? ''),
         indentQty: indentQtyOfSources((l.sources ?? []) as unknown as SavedSource[]),
-        poQty: String(l.po_qty ?? ''),
+        poQty: l.po_qty == null ? '' : plainQty(String(l.po_qty)),
         uomId: l.uom_id ? Number(l.uom_id) : null,
         uomCode: l.uom_code ? String(l.uom_code) : null,
         rate: String(l.rate ?? ''),
@@ -985,14 +985,14 @@ export default function PoForm() {
           indentId: Number(s.indent_id),
           indentNo: String(s.indent_no ?? ''),
           indentLineNo: Number(s.indent_line_no ?? 0),
-          consumedQty: String(s.consumed_qty ?? ''),
+          consumedQty: s.consumed_qty == null ? '' : plainQty(String(s.consumed_qty)),
         })),
         fullSources: (l.sources ?? []).map((s) => ({
           indentLineId: Number(s.indent_line_id),
           indentId: Number(s.indent_id),
           indentNo: String(s.indent_no ?? ''),
           indentLineNo: Number(s.indent_line_no ?? 0),
-          consumedQty: String(s.consumed_qty ?? ''),
+          consumedQty: s.consumed_qty == null ? '' : plainQty(String(s.consumed_qty)),
         })),
         // Machine and URS (migration 148): a Direct line's own; a line from indents shows its indents' machines.
         ...lineUrs,
@@ -1105,7 +1105,7 @@ export default function PoForm() {
   const waitingOf = (l: PoLineDraft) => sumQty(l.fullSources.map((x) => x.consumedQty));
   const qtyCheck = checkLineQuantities(lines.map((l) => ({
     key: l.uid, itemId: l.itemId, itemCode: l.itemCode, qty: l.poQty, otherInput: l.remarks,
-    wholeUnits: isIntegerUom(l.itemUnit), unitLabel: toShortUom(l.itemUnit),
+    unitLabel: toShortUom(l.itemUnit),
   })));
   // By indent id: two indents of different financial years can share a number.
   const distinctIndentMap = new Map(lines.flatMap((l) => l.sources.map((s) => [s.indentId, s.indentNo] as const)));
@@ -2170,7 +2170,6 @@ export default function PoForm() {
                             className="input-sm"
                             value={l.poQty}
                             onChange={(e) => updateLine(l.uid, { poQty: e.target.value })}
-                            integerOnly={isIntegerUom(l.itemUnit)}
                             invalid={
                               Boolean(lineProblem(l.uid))
                               || (l.itemId != null && qtyCheck.problems.has(l.uid))

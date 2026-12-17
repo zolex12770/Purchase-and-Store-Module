@@ -25,7 +25,7 @@ import {
   assertIndentTransition, assertIndentEditable, assertNotAlready, type IndentStatus,
 } from '../../domain/status.js';
 import { dec, toQty, toRate } from '../../domain/money.js';
-import { lineQtySchema, itemUnitCodes, assertWholeUnitQuantities, assertDocumentTotalsFit } from '../../domain/quantity-input.js';
+import { lineQtySchema, assertDocumentTotalsFit } from '../../domain/quantity-input.js';
 import { expectedUpdatedAtSchema, assertUnchangedSince } from '../../domain/edit-version.js';
 import { itemLineScope } from '../../domain/item-scope.js';
 import { docTotalsByUom, totalsByUom, type UomTotal } from '../../domain/pending.js';
@@ -781,16 +781,6 @@ const indentSchema = z.object({
 
 type IndentBody = z.infer<typeof indentSchema>;
 
-/** Whole-number units take whole quantities when indented (domain/quantity-input.ts, lines F15). */
-async function assertIndentUnits(
-  tx: Parameters<typeof txQuery>[0], lines: IndentBody['lines'], itemCodeOf: (itemId: number) => string,
-): Promise<void> {
-  const units = await itemUnitCodes(tx, lines.map((l) => l.itemId));
-  assertWholeUnitQuantities(lines.map((l, i) => ({
-    field: `lines.${i}.indentQty`, lineNo: i + 1, itemCode: itemCodeOf(l.itemId), qty: l.indentQty, unitCode: units.get(l.itemId),
-  })));
-}
-
 interface LineDecisionState {
   approval_status: string | null; is_closed: boolean; ordered: boolean;
 }
@@ -1099,7 +1089,6 @@ router.post(
 
     const { id, warnings } = await withTransaction(async (tx) => {
       const itemMap = await resolveLineItems(tx, body.lines);
-      await assertIndentUnits(tx, body.lines, (itemId) => itemMap.get(itemId)!.item_code);
 
       // Indent Type item validation (domain/indent-item-type.ts): items mapped to another type
       // are refused, unclassified ones follow indent.item_type_rule (owner rule 4).
@@ -1387,7 +1376,6 @@ router.put(
         fromStatus = 'PENDING_APPROVAL';
       }
       const itemMap = await resolveLineItems(tx, body.lines);
-      await assertIndentUnits(tx, body.lines, (itemId) => itemMap.get(itemId)!.item_code);
 
       // Owner rule 3: an edit that does not send the type keeps the stored one (it used to clear it).
       const storedTypeId = before.indent_type_id == null ? null : Number(before.indent_type_id);

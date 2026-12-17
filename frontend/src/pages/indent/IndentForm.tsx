@@ -38,9 +38,9 @@ import {
 import { ItemHistoryModal } from '../../components/ItemHistoryModal';
 import { SpecCell } from '../../components/SpecModal';
 import { EditConflictNotice } from '../../components/EditConflictNotice';
-import { qty, todayIst, text, isIntegerUom, toShortUom } from '../../lib/format';
+import { qty, todayIst, text, toShortUom } from '../../lib/format';
 import { newLineUid } from '../../lib/lineUid';
-import { checkLineQuantities, isBlankLine } from '../../lib/quantity';
+import { checkLineQuantities, isBlankLine, plainQty } from '../../lib/quantity';
 import { useEditLoad, isStaleEdit } from '../../lib/editForm';
 import {
   noLineUrs, keepLineUrs, lineUrsFromServer, lineUrsPayload, lineIssue, isUrsOrMachineIssue, linesMissingUrs,
@@ -247,7 +247,7 @@ export default function IndentForm() {
         itemId: Number(l.item_id),
         itemCode: String(l.item_code ?? ''),
         itemDescription: String(l.item_description ?? ''),
-        indentQty: String(l.indent_qty ?? ''),
+        indentQty: l.indent_qty == null ? '' : plainQty(String(l.indent_qty)),
         uomId: l.uom_id ? Number(l.uom_id) : null,
         uomCode: String(l.uom_code ?? ''),
         itemSpecification: String(l.item_specification ?? ''),
@@ -486,7 +486,7 @@ export default function IndentForm() {
   const itemLines = lines.filter((l) => l.itemId != null);
   const qtyCheck = checkLineQuantities(lines.map((l) => ({
     key: l.uid, itemId: l.itemId, itemCode: l.itemCode, qty: l.indentQty, otherInput: l.remarks,
-    wholeUnits: isIntegerUom(l.itemUnit), unitLabel: toShortUom(l.itemUnit),
+    unitLabel: toShortUom(l.itemUnit),
   })));
   /** What is wrong with a line: the server's word on the last save, else the form's own check once a save was tried. */
   const lineProblem = (uid: string): string | undefined => {
@@ -909,7 +909,6 @@ export default function IndentForm() {
                           value={l.indentQty}
                           onChange={(e) => updateLine(l.uid, { indentQty: e.target.value })}
                           placeholder="0"
-                          integerOnly={isIntegerUom(l.itemUnit)}
                           disabled={Boolean(l.lockReason)}
                           invalid={Boolean(problem) || (l.itemId != null && qtyCheck.problems.has(l.uid))}
                           aria-label={`Indent quantity for ${l.itemCode || `line ${i + 1}`}`}

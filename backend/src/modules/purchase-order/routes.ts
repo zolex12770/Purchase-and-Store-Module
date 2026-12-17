@@ -45,7 +45,7 @@ import {
 } from '../../domain/numbering.js';
 import { isItemMasterIndentType } from '../../domain/item-master-indent-types.js';
 import {
-  lineQtySchema, splitQtySchema, itemUnitCodes, assertWholeUnitQuantities, assertDocumentTotalsFit,
+  lineQtySchema, splitQtySchema, assertDocumentTotalsFit,
 } from '../../domain/quantity-input.js';
 import { expectedUpdatedAtSchema, assertUnchangedSince } from '../../domain/edit-version.js';
 import { assertPoTransition, assertPoEditable, assertNotAlready, statusLabel, type PoStatus } from '../../domain/status.js';
@@ -1045,12 +1045,6 @@ async function writePoLines(
   if (inactive.length > 0) {
     throw BusinessRuleError(`These items are inactive and cannot be ordered: ${inactive.join(', ')}.`);
   }
-  // Whole-number units take whole quantities when ordered (domain/quantity-input.ts, lines F15).
-  const units = await itemUnitCodes(tx, itemIds);
-  assertWholeUnitQuantities(lines.map((l, i) => ({
-    field: `lines.${i}.poQty`, lineNo: i + 1, itemCode: itemMap.get(l.itemId)!.item_code, qty: l.poQty, unitCode: units.get(l.itemId),
-  })));
-
   const touchedIndents = new Set<number>();
   let total = dec(0);
   // Owner rule 3-Dec-2026: what this save draws from each indent line, and the draws above Pending PO Qty.
