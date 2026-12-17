@@ -53,6 +53,9 @@ interface Item {
   rack_id?: string;
   qc_required?: boolean;
   urs_require?: boolean;
+  is_imported?: boolean;
+  imported_status?: 'YES' | 'NO' | 'VERIFICATION_REQUIRED' | null;
+  imported_notes?: string | null;
   lead_time_days?: number | null;
   /** Where the Indent Type came from: SHEET (Item Master tab), MANUAL (set in the ERP) or null (not recorded). */
   indent_type_source?: 'SHEET' | 'MANUAL' | null;
@@ -218,6 +221,8 @@ export default function Items() {
         lead_time_days: p.leadTimeDays ?? null,
         qc_required: Boolean(p.qcRequired),
         urs_require: Boolean(p.ursRequire),
+        is_imported: Boolean(p.isImported),
+        imported_status: p.importedStatus ?? (p.isImported ? 'YES' : 'NO'),
         is_active: true,
       });
     } catch (err) {
@@ -284,6 +289,7 @@ export default function Items() {
     departmentId: filters.departmentId, costCentreId: filters.costCentreId,
     mainGroupId: filters.mainGroupId, itemTypeId: filters.itemTypeId,
     indentTypeId: filters.indentTypeId, hodId: filters.hodId,
+    importedStatus: filters.importedStatus,
   });
 
   const list = useQuery({
@@ -294,6 +300,8 @@ export default function Items() {
         activeItems: number;
         inactiveItems: number;
         qcRequiredItems: number;
+        importedItems?: number;
+        ambiguousImportedItems?: number;
       };
     }>(`/items${query}`),
   });
@@ -330,6 +338,7 @@ export default function Items() {
         // switched QC off on every edit. Both are sent now.
         qcRequired: b.qc_required ?? false,
         ursRequire: b.urs_require ?? false,
+        isImported: b.is_imported ?? false,
         leadTimeDays: b.lead_time_days === undefined || b.lead_time_days === null || String(b.lead_time_days) === ''
           ? null : Number(b.lead_time_days),
       };
@@ -398,6 +407,15 @@ export default function Items() {
     { key: 'gst', header: 'GST %', align: 'right', optional: true, render: (i) => (i.gst_rate != null ? <span className="num">{Number(i.gst_rate)}%</span> : <span className="cell-faint">—</span>) },
     { key: 'qc', header: 'QC Required', align: 'center', optional: true, render: (i) => (i.qc_required ? <Badge tone="info">QC</Badge> : <span className="cell-faint">No</span>) },
     { key: 'urs', header: 'URS Require', align: 'center', optional: true, render: (i) => (i.urs_require ? <Badge tone="warning">Yes</Badge> : <span className="cell-faint">No</span>) },
+    {
+      key: 'imported', header: 'Imported Items', align: 'center',
+      render: (i) =>
+        i.imported_status === 'VERIFICATION_REQUIRED'
+          ? <Badge tone="warning" title={i.imported_notes ?? 'Needs verification — INR order to foreign supplier'}>Verify</Badge>
+          : i.is_imported
+            ? <Badge tone="info" title={i.imported_notes ?? 'Confirmed Imported Item (Col X = YES)'}>YES</Badge>
+            : <span className="cell-faint">NO</span>,
+    },
     { key: 'leadTime', header: 'Lead Time', align: 'right', optional: true, render: (i) => (i.lead_time_days != null ? <span className="num">{leadTime(i.lead_time_days)}</span> : <span className="cell-faint">—</span>) },
     {
       key: 'liveStock', header: 'Live Stock', align: 'right',
@@ -478,6 +496,17 @@ export default function Items() {
           <StatTile label="Active Items" value={count(list.data.meta.totals?.activeItems ?? 0)} tone="success" />
           <StatTile label="Inactive Items" value={count(list.data.meta.totals?.inactiveItems ?? 0)} tone="default" />
           <StatTile label="QC Required Items" value={count(list.data.meta.totals?.qcRequiredItems ?? 0)} tone="info" />
+          <StatTile
+            label="Imported Items"
+            value={count(list.data.meta.totals?.importedItems ?? 0)}
+            sub={
+              (list.data.meta.totals?.ambiguousImportedItems ?? 0) > 0
+                ? `${count(list.data.meta.totals?.ambiguousImportedItems ?? 0)} verify`
+                : 'Col X: YES'
+            }
+            tone="warning"
+            onClick={() => setFilters({ importedStatus: filters.importedStatus === 'YES' ? undefined : 'YES' })}
+          />
         </div>
       )}
 
@@ -497,6 +526,19 @@ export default function Items() {
         <FilterBar
           filters={filters} setFilters={setFilters} clearFilters={clearFilters} activeCount={activeCount}
           show={['department', 'costCentre', 'hod', 'mainGroup', 'itemType', 'indentType']}
+          extra={
+            <Select
+              aria-label="Filter by Imported Items status"
+              value={(filters.importedStatus as string) ?? ''}
+              onChange={(e) => setFilters({ importedStatus: e.target.value || undefined })}
+              style={{ width: 170, height: 32, fontSize: 'var(--text-xs)' }}
+            >
+              <option value="">Imported: All</option>
+              <option value="YES">Imported: YES</option>
+              <option value="NO">Imported: NO</option>
+              <option value="VERIFICATION_REQUIRED">Imported: Needs Verify</option>
+            </Select>
+          }
         />
       </div>
 
@@ -673,6 +715,16 @@ export default function Items() {
                 <DetailItem label="GST %">{detail.data.gst_rate != null ? `${Number(detail.data.gst_rate)}%` : '—'}</DetailItem>
                 <DetailItem label="QC required">{detail.data.qc_required ? 'Yes — the GRN line is ticked for QC' : 'No'}</DetailItem>
                 <DetailItem label="URS Require">{detail.data.urs_require ? 'Yes — URS form required across all departments' : 'No'}</DetailItem>
+                <DetailItem label="Imported Items (Col X)">
+                  {detail.data.imported_status === 'VERIFICATION_REQUIRED'
+                    ? 'Verification Required'
+                    : detail.data.is_imported ? 'YES (Imported)' : 'NO (Domestic)'}
+                  {detail.data.imported_notes && (
+                    <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)', marginTop: 2 }}>
+                      {detail.data.imported_notes}
+                    </div>
+                  )}
+                </DetailItem>
                 <DetailItem label="Lead time">{leadTime(detail.data.lead_time_days)}</DetailItem>
                 <DetailItem label="Indent type source">{text(indentSource(detail.data))}</DetailItem>
                 {detail.data.summary.avg_rate !== undefined && (
@@ -1206,6 +1258,11 @@ export default function Items() {
               <Checkbox label="URS Require — enable and require URS form for this item across all departments (Item Master Col V)"
                         checked={editing.urs_require ?? false}
                         onChange={(v) => setEditing({ ...editing, urs_require: v })} />
+            </div>
+            <div className="field-span-full">
+              <Checkbox label="Imported Items — Yes (checked) / No (unchecked) (Item Master Col X)"
+                        checked={editing.is_imported ?? false}
+                        onChange={(v) => setEditing({ ...editing, is_imported: v })} />
             </div>
           </div>
           </div>

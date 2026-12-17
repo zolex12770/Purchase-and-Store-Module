@@ -27,6 +27,7 @@ import { sendPrintDocument } from '../../core/html.js';
 import { renderDirectIssueSlipHtml } from './direct-issue-document.js';
 import { tableXlsx, XLSX_TABLE_CAP } from '../../core/xlsx-table.js';
 import { kickImportedItemsSync } from '../imported-items/sync.js';
+import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
 
 const router = Router();
 const dateStr = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
@@ -401,6 +402,7 @@ router.post(
     });
 
     kickImportedItemsSync();
+    kickReorderIndentCheck('MATERIAL_ISSUE', undefined, userId);
     sendCreated(res, {
       ...result,
       message: `Direct Store Issue ${result.issueNo} successfully posted. Stock deducted from ledger.`,
@@ -470,6 +472,7 @@ router.post(
       });
       return { issueNo: h.issue_no, returnedLines: lines.length, totalQty: Number(h.total_qty) };
     });
+    kickReorderIndentCheck('MATERIAL_ISSUE_REVERSAL', undefined, req.user?.id);
     sendOk(res, { ...result, message: `Direct issue ${result.issueNo} cancelled; ${result.returnedLines} line(s) returned to stock.` });
   }),
 );

@@ -103,6 +103,8 @@ export const listSchema = listQuerySchema.extend({
   uomId: csvIdArray,
   /** p17: indents with a line still pending past its target date (v_indent_line_balance.overdue). */
   overdue: z.enum(['true', 'false']).optional(),
+  /** Source indicator: MANUAL indent vs AUTO_REORDER indent. */
+  indentSource: z.enum(['MANUAL', 'AUTO_REORDER']).optional(),
 });
 
 /** The list's filters (paging and sort aside): what the indent KPIs count by, too. */
@@ -164,6 +166,7 @@ export function buildIndentFilter(q: IndentListFilter, currentUserId?: number): 
     b.addRaw(`(h.approved_by = ANY(${p}) OR EXISTS (SELECT 1 FROM lookups d WHERE d.id = h.department_id AND (d.extra->>'hodUserId')::bigint = ANY(${p})))`);
   }
   if (q.pendingOnly === 'true') b.addRaw("h.status = 'PENDING_APPROVAL'");
+  if (q.indentSource) b.add('h.indent_source = ?', q.indentSource);
   addContains(b, 'h.indent_no', q.docNo);
   addFyFilter(b, 'h.financial_year', q.fy);
   if (q.approvalStatus) {
@@ -275,6 +278,7 @@ router.get(
 
     const rows = await query(
       `SELECT h.id, h.indent_no, h.financial_year, h.indent_date, h.indent_time, h.status, h.remarks,
+              COALESCE(h.indent_source, 'MANUAL') AS indent_source, COALESCE(h.auto_trigger_event, '') AS auto_trigger_event,
               h.required_by_date, h.submitted_at, h.approved_at, h.rejected_at, h.rejection_reason,
               h.expected_date_required,
               h.indent_type_id, it.name AS indent_type_name,
@@ -594,6 +598,8 @@ export async function getIndentDocument(
             d.name AS department_name, cc.name AS cost_centre_name,
             l.remarks, l.closed_reason, l.closed_at, cb.employee_name AS closed_by_name,
             l.approval_reason, l.approval_decided_at, l.approval_authority, l.approval_source,
+            COALESCE(l.line_source, 'MANUAL') AS line_source,
+            l.trigger_available_stock, l.trigger_reorder_level, l.trigger_max_stock, l.trigger_pipeline_qty, l.trigger_reason, l.auto_generated_at,
             ad.employee_name AS approval_decided_by_name,
             -- lines F4/F15: what the edit form needs to keep a decided line read-only and to
             -- take whole numbers for an item counted in whole units (its Item Master unit).

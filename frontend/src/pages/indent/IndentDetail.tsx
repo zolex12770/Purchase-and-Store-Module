@@ -84,6 +84,12 @@ interface IndentLine {
   urs_applies?: boolean;
   /** The line's own HOD decision (approval_state also says REJECTED for every line of a rejected indent). */
   line_approval_status?: string | null;
+  line_source?: string | null;
+  trigger_available_stock?: string | number | null;
+  trigger_reorder_level?: string | number | null;
+  trigger_max_stock?: string | number | null;
+  trigger_pipeline_qty?: string | number | null;
+  trigger_reason?: string | null;
 }
 
 interface IndentDoc {
@@ -139,6 +145,9 @@ interface IndentDoc {
   /** Purchase orders drawing on it: issued ones block its unapproval; drafts do not. */
   issued_po_nos?: string[];
   draft_po_nos?: string[];
+  indent_source?: 'MANUAL' | 'AUTO_REORDER' | string | null;
+  auto_trigger_event?: string | null;
+  auto_generated_at?: string | null;
   lines: IndentLine[];
   approvals: { id: number; action: string; reason: string | null; from_status: string; to_status: string; created_at: string; actor_name: string | null; actor_code: string | null }[];
   /** p3-flow (migration 067): every line-level act - HOD approve / reject, marked pending, short-close, reopen. */
@@ -529,6 +538,16 @@ export default function IndentDetail() {
             <DetailItem label="Expected date">{data.required_by_date ? formatDate(data.required_by_date) : '—'}</DetailItem>
             <DetailItem label="Time" mono>{text(data.indent_time)}</DetailItem>
             <DetailItem label="Indent type">{text(data.indent_type_name)}</DetailItem>
+            <DetailItem label="Source">
+              {data.indent_source === 'AUTO_REORDER'
+                ? <Badge tone="info">AUTO REORDER INDENT</Badge>
+                : <Badge tone="neutral">MANUAL INDENT</Badge>}
+              {data.auto_trigger_event && (
+                <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)', marginTop: 2 }}>
+                  Trigger: {data.auto_trigger_event}
+                </div>
+              )}
+            </DetailItem>
             <DetailItem label="Department">{text(data.department_name)}</DetailItem>
             <DetailItem label="Cost centre">{text(data.cost_centre_name)}</DetailItem>
             <DetailItem label="Requested by">
@@ -600,6 +619,13 @@ export default function IndentDetail() {
                       <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)', marginTop: 2 }}>
                         {[l.department_name, l.cost_centre_name].filter(Boolean).join(' · ')}
                       </div>
+                      {l.line_source === 'AUTO_REORDER' && l.trigger_reorder_level != null && (
+                        <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--info-700, var(--ink-700))', marginTop: 2 }}>
+                          Auto Reorder: Avail {qty(l.trigger_available_stock ?? 0)} ≤ ROL {qty(l.trigger_reorder_level)}
+                          {l.trigger_max_stock != null && Number(l.trigger_max_stock) > 0 ? ` · Max ${qty(l.trigger_max_stock)}` : ''}
+                          {l.trigger_pipeline_qty != null && Number(l.trigger_pipeline_qty) > 0 ? ` · Pipeline ${qty(l.trigger_pipeline_qty)}` : ''}
+                        </div>
+                      )}
                     </td>
                     <td className="cell-muted" title={l.machine_department_name ?? undefined}>{l.machine_no || '—'}</td>
                     {/* The URS: its number opens it; a new item without one says so (the row itself opens the item). */}

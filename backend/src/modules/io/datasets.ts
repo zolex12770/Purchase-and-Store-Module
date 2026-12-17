@@ -110,6 +110,8 @@ export const DATASETS: Record<string, DatasetDef> = {
       { key: 'lead_time_days', header: 'Lead Time (days)', width: 14 },
       { key: 'item_specification', header: 'Item Specification', width: 45 },
       { key: 'standard_rate', header: 'Standard Rate', type: 'money', width: 14 },
+      { key: 'reorder_level', header: 'Reorder Level', type: 'number', width: 14 },
+      { key: 'imported_status', header: 'Imported Items', width: 18 },
       { key: 'is_active', header: 'Active', width: 8 },
     ],
     schema: itemListSchema.extend({ ids: csvIdArray }),
@@ -128,7 +130,9 @@ export const DATASETS: Record<string, DatasetDef> = {
                      u.code AS uom_code, i.rack_id, i.gst_rate,
                      CASE WHEN i.qc_required THEN 'Yes' ELSE 'No' END AS qc_required,
                      i.lead_time_days,
-                     i.item_specification, i.standard_rate, i.is_active
+                     i.item_specification, i.standard_rate, i.reorder_level,
+                     COALESCE(i.imported_status, CASE WHEN COALESCE(i.is_imported, FALSE) THEN 'YES' ELSE 'NO' END) AS imported_status,
+                     i.is_active
                 FROM items i
                 LEFT JOIN lookups it  ON it.id  = i.item_type_id
                 LEFT JOIN lookups d   ON d.id   = i.department_id
@@ -186,6 +190,7 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'indent.export',
     columns: [
       { key: 'indent_no', header: 'Indent No', width: 20 },
+      { key: 'indent_source_label', header: 'Source', width: 18 },
       { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'indent_date', header: 'Date', type: 'date', width: 12 },
       { key: 'indent_time', header: 'Time', width: 10 },
@@ -217,7 +222,9 @@ export const DATASETS: Record<string, DatasetDef> = {
       b.addIn('h.id', q.ids);
       const scope = indentLineScope(q, b, 'v');
       return {
-        sql: `SELECT v.indent_no, h.financial_year, v.indent_date, h.indent_time, it.name AS indent_type_name,
+        sql: `SELECT v.indent_no,
+                     CASE WHEN COALESCE(h.indent_source, 'MANUAL') = 'AUTO_REORDER' THEN 'AUTO REORDER INDENT' ELSE 'MANUAL INDENT' END AS indent_source_label,
+                     h.financial_year, v.indent_date, h.indent_time, it.name AS indent_type_name,
                      d.name AS department_name, cc.name AS cost_centre_name, v.indent_status AS status,
                      u.employee_name AS requested_by_name, ap.employee_name AS approved_by_name,
                      v.line_no, v.item_code,
@@ -254,6 +261,7 @@ export const DATASETS: Record<string, DatasetDef> = {
     permission: 'indent.export',
     columns: [
       { key: 'indent_no', header: 'Indent No', width: 20 },
+      { key: 'indent_source_label', header: 'Source', width: 18 },
       { key: 'financial_year', header: 'Financial Year', width: 12 },
       { key: 'indent_date', header: 'Date', type: 'date', width: 12 },
       { key: 'indent_status', header: 'Status', width: 18 },

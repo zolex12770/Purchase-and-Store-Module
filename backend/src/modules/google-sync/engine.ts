@@ -41,6 +41,7 @@ import {
   type ColumnLAlignment, type ColumnLRun,
 } from '../../domain/item-master-indent-types.js';
 import { syncTermsRow, reconcileTermsMaster } from '../terms/sheet-sync.js';
+import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
 import { propagateItemToOpenDocuments } from '../../domain/item-propagation.js';
 import { linkSubMainGroupParent } from '../../domain/item-groups.js';
 import {
@@ -56,6 +57,10 @@ import { chooseIndentFy, fyBusinessKey, fyKey, planFinancialYears, type FyPlan }
  * google_sheet_mappings) lists them yet. Reading them never writes to the sheet.
  */
 export const IMPLICIT_COLUMNS: Record<string, { field: string; headers: string[] }[]> = {
+  items: [
+    { field: 'reorder_level', headers: ['Reorder Level'] },
+    { field: 'is_imported', headers: ['Imported Items', 'Imported Item', 'Imported'] },
+  ],
   purchase_indents: [
     { field: 'requested_by', headers: ['Requested By'] },
     { field: 'indent_approval', headers: ['Indent Approval'] },
@@ -1572,6 +1577,17 @@ export async function syncItemRow(rowCtx: RowContext): Promise<void> {
     : (ursRaw === 'YES' || ursRaw === 'Y' || ursRaw === 'TRUE' || ursRaw === '1'
         ? true
         : (ursRaw === 'NO' || ursRaw === 'N' || ursRaw === 'FALSE' || ursRaw === '0' ? false : null));
+  const impRaw = (ctx.values.is_imported ?? '').trim().toUpperCase();
+  const isImported: boolean | null = !has('is_imported') || impRaw === ''
+    ? null
+    : (impRaw === 'YES' || impRaw === 'Y' || impRaw === 'TRUE' || impRaw === '1'
+        ? true
+        : (impRaw === 'NO' || impRaw === 'N' || impRaw === 'FALSE' || impRaw === '0' ? false : null));
+  const importedStatusIn: string | null = isImported === true
+    ? 'YES'
+    : isImported === false
+      ? 'NO'
+      : (impRaw === 'VERIFY' || impRaw === 'VERIFICATION_REQUIRED' || impRaw === 'UNKNOWN' ? 'VERIFICATION_REQUIRED' : null);
 
   const isTradingItem = Boolean(
     /\bTRADING\b/i.test(ctx.values.item_type ?? '') ||
@@ -1607,12 +1623,19 @@ export async function syncItemRow(rowCtx: RowContext): Promise<void> {
               urs_require_source = CASE WHEN urs_require_source = 'MANUAL' AND $23::boolean IS DISTINCT FROM TRUE THEN urs_require_source
                                         WHEN $23::boolean IS NOT NULL THEN 'SHEET' ELSE urs_require_source END,
               inventory_category = CASE WHEN $24::boolean THEN 'TRADING' ELSE inventory_category END,
+              is_imported = CASE WHEN imported_source = 'MANUAL' THEN is_imported
+                                 WHEN $25::boolean IS NULL THEN is_imported ELSE $25::boolean END,
+              imported_status = CASE WHEN imported_source = 'MANUAL' THEN imported_status
+                                     WHEN $26::text IS NULL THEN imported_status ELSE $26::text END,
+              imported_source = CASE WHEN imported_source = 'MANUAL' THEN imported_source
+                                     WHEN $26::text IS NOT NULL THEN 'SHEET' ELSE imported_source END,
               updated_at = now()
         WHERE id = $1
           AND (item_description, item_type_id, department_id, cost_centre_id, main_group_id,
                sub_main_group_id, indent_type_id, uom_id, hsn_code, item_specification,
                min_stock, max_stock, reorder_level, reorder_qty, standard_rate, gst_rate, is_active, qc_required,
-               item_name, rack_id, lead_time_days, indent_type_source, urs_require, urs_require_source, inventory_category)
+               item_name, rack_id, lead_time_days, indent_type_source, urs_require, urs_require_source, inventory_category,
+               is_imported, imported_status, imported_source)
               IS DISTINCT FROM
               ($2::text, COALESCE($3::bigint, item_type_id), COALESCE($4::bigint, department_id),
                COALESCE($5::bigint, cost_centre_id), COALESCE($6::bigint, main_group_id),
@@ -1633,9 +1656,15 @@ export async function syncItemRow(rowCtx: RowContext): Promise<void> {
                     WHEN $23::boolean IS NULL THEN urs_require ELSE $23::boolean END,
                CASE WHEN urs_require_source = 'MANUAL' AND $23::boolean IS DISTINCT FROM TRUE THEN urs_require_source
                     WHEN $23::boolean IS NOT NULL THEN 'SHEET' ELSE urs_require_source END,
-               CASE WHEN $24::boolean THEN 'TRADING' ELSE inventory_category END)
+               CASE WHEN $24::boolean THEN 'TRADING' ELSE inventory_category END,
+               CASE WHEN imported_source = 'MANUAL' THEN is_imported
+                    WHEN $25::boolean IS NULL THEN is_imported ELSE $25::boolean END,
+               CASE WHEN imported_source = 'MANUAL' THEN imported_status
+                    WHEN $26::text IS NULL THEN imported_status ELSE $26::text END,
+               CASE WHEN imported_source = 'MANUAL' THEN imported_source
+                    WHEN $26::text IS NOT NULL THEN 'SHEET' ELSE imported_source END)
         RETURNING id, main_group_id, sub_main_group_id`,
-      [existing.id, ...params, isActive, qcRequired, itemName, rackId, leadTimeDays, ursRequire, isTradingItem],
+      [existing.id, ...params, isActive, qcRequired, itemName, rackId, leadTimeDays, ursRequire, isTradingItem, isImported, importedStatusIn],
     );
     if (changed.length > 0) {
       ctx.outcome.updated += 1;
@@ -1663,13 +1692,15 @@ export async function syncItemRow(rowCtx: RowContext): Promise<void> {
                           main_group_id, sub_main_group_id, indent_type_id, uom_id, hsn_code,
                           item_specification, min_stock, max_stock, reorder_level, reorder_qty,
                           standard_rate, gst_rate, is_active, source_date, source_time, qc_required,
-                          item_name, rack_id, indent_type_source, lead_time_days, urs_require, inventory_category)
+                          item_name, rack_id, indent_type_source, lead_time_days, urs_require, inventory_category,
+                          is_imported, imported_status, imported_source)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,
-               CASE WHEN $27::boolean THEN 'TRADING' ELSE 'GENERAL' END)`,
+               CASE WHEN $27::boolean THEN 'TRADING' ELSE 'GENERAL' END, $28, $29, $30)`,
       [code, ...params, isActive ?? true,
        ctx.values.source_date && /^\d{4}-\d{2}-\d{2}$/.test(ctx.values.source_date) ? ctx.values.source_date : null,
        ctx.values.source_time ?? '', qcRequired ?? false,
-       itemName, rackId, indentType === null ? null : 'SHEET', leadTimeDays, ursRequire ?? false, isTradingItem],
+       itemName, rackId, indentType === null ? null : 'SHEET', leadTimeDays, ursRequire ?? false, isTradingItem,
+       isImported ?? false, importedStatusIn ?? 'NO', importedStatusIn ? 'SHEET' : null],
     );
     ctx.outcome.inserted += 1;
     if (await linkSubMainGroupParent(ctx.tx, mainGroup, subGroup)) {
@@ -5830,6 +5861,7 @@ async function runSyncLocked(options: SyncOptions, cfg: SyncConfig): Promise<Syn
   if (!options.dryRun && (totals.inserted > 0 || totals.updated > 0)) {
     await analyseStaleTables(`after sync job #${jobId}`);
     invalidateAllMasters();
+    kickReorderIndentCheck('SHEET_SYNC');
   }
 
   return { jobId, status, durationMs, sheets: outcomes, totals, message };

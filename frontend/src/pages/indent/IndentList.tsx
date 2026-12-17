@@ -18,7 +18,7 @@ import { useToast } from '../../components/Toast';
 import { PageHeader } from '../../layout/AppShell';
 import { FilterBar } from '../../components/FilterBar';
 import { DataTable, type Column } from '../../components/DataTable';
-import { Button, Tabs, StatusBadge, ConfirmDialog } from '../../components/ui';
+import { Button, Tabs, Badge, StatusBadge, ConfirmDialog, Select } from '../../components/ui';
 import { DocumentQuickViewModal } from '../../components/DocumentQuickViewModal';
 import { DocumentSoftCopyModal } from '../../components/DocumentSoftCopyModal';
 import { IndentSubRow } from '../../components/DocumentSubRows';
@@ -56,6 +56,8 @@ interface IndentRow {
   pending_grn_qty?: string | null;
   stock_uom_code?: string | null;
   uom_totals?: UomTotalRow[];
+  indent_source?: 'MANUAL' | 'AUTO_REORDER' | string | null;
+  auto_trigger_event?: string | null;
 }
 
 /** The indent's HOD line-approval roll-up (backend v_indent_header_balance.approval_state). */
@@ -111,6 +113,7 @@ export default function IndentList() {
     docNo: filters.docNo, approvalStatus: filters.approvalStatus,
     // p8: financial year(s).
     fy: filters.fy,
+    indentSource: filters.indentSource,
   });
 
   const list = useQuery({
@@ -150,12 +153,19 @@ export default function IndentList() {
     {
       key: 'no', header: 'Indent No', sortKey: 'indentNo', width: '160px',
       render: (r) => (
-        <span
-          className="cell-code cell-link"
-          onClick={(e) => { e.stopPropagation(); setQuickViewId(r.id); }}
-        >
-          {r.indent_no}
-        </span>
+        <div>
+          <span
+            className="cell-code cell-link"
+            onClick={(e) => { e.stopPropagation(); setQuickViewId(r.id); }}
+          >
+            {r.indent_no}
+          </span>
+          <div style={{ marginTop: 2 }}>
+            {r.indent_source === 'AUTO_REORDER'
+              ? <Badge tone="info" plain title={r.auto_trigger_event ? `Trigger: ${r.auto_trigger_event}` : 'Automatically generated on Reorder Level'}>AUTO REORDER INDENT</Badge>
+              : <span style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>MANUAL INDENT</span>}
+          </div>
+        </div>
       ),
     },
     {
@@ -306,6 +316,18 @@ export default function IndentList() {
         approvalStatusOptions={APPROVAL_OPTIONS}
         financialYearOptions={financialYears.options}
         toggles={[{ param: 'eligibleOnly', label: 'Pending for PO', title: 'Indents with approved quantity still waiting for a purchase order' }]}
+        extra={
+          <Select
+            aria-label="Filter by Indent source"
+            value={(filters.indentSource as string) ?? ''}
+            onChange={(e) => setFilters({ indentSource: e.target.value || undefined })}
+            style={{ width: 185, height: 32, fontSize: 'var(--text-xs)' }}
+          >
+            <option value="">Source: All Indents</option>
+            <option value="MANUAL">MANUAL INDENT</option>
+            <option value="AUTO_REORDER">AUTO REORDER INDENT</option>
+          </Select>
+        }
       />
 
       <DataTable

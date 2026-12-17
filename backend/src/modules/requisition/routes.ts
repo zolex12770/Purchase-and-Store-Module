@@ -35,6 +35,7 @@ import { issueRequisitionLine, reverseRequisitionIssueLine, ensureMlnIssueColumn
 import { sendDocumentHtml, sendDocumentPdf, sendDocumentXlsx } from '../documents/routes.js'; // p2-docs
 import { kickWriteback } from '../sheet-writeback/worker.js';
 import { kickImportedItemsSync } from '../imported-items/sync.js';
+import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
 import { assertRequisitionStock, itemAvailability, zeroStockRestrictionOn, ZERO_STOCK_MESSAGE } from '../../domain/requisition-stock.js';
 import {
   approverBasis, approvalScope, decisionRefusal, deciderScope, maySelfDecide, isOwnRequisition, viewerMayDecideSql,
@@ -1516,6 +1517,7 @@ router.post(
 
     triggerRequisitionSheetSync(actorFrom(req));
     kickImportedItemsSync();
+    kickReorderIndentCheck('MATERIAL_ISSUE', undefined, userId);
     sendCreated(res, { ...result, message: `Issue slip ${result.issueSlipNo} created against ${result.requisitionNo}.` });
   }),
 );
@@ -1614,6 +1616,7 @@ router.post(
     });
 
     triggerRequisitionSheetSync(actorFrom(req));
+    kickReorderIndentCheck('MATERIAL_ISSUE_REVERSAL', undefined, userId);
     sendOk(res, {
       ...result,
       message: `Issue slip ${result.issueSlipNo} reversed; ${result.returnedLines} line(s) returned to stock. ` +

@@ -35,6 +35,7 @@ import { requireAnyPermission, requirePermission, hasPermission } from '../../au
 import { audit, auditIn, actorFrom } from '../../core/audit.js';
 import { syncGrnPostToLogbookAndFms } from '../qc/logbook-fms-sync.js';
 import { kickImportedItemsSync } from '../imported-items/sync.js';
+import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
 import { setHistoryReason } from '../../core/actor-context.js';
 import { amendReasonProblem, diffFields, diffLines } from '../../core/line-diff.js';
 import {
@@ -1955,6 +1956,7 @@ router.post(
     });
 
     kickImportedItemsSync();
+    kickReorderIndentCheck('GRN_COMPLETE', undefined, req.user?.id);
     sendCreated(res, await queryOne('SELECT * FROM grn_headers WHERE id = $1', [id]));
   }),
 );
@@ -2644,6 +2646,7 @@ router.post(
     });
 
     kickImportedItemsSync();
+    kickReorderIndentCheck('GRN_COMPLETE', undefined, req.user?.id);
     sendOk(res, {
       ...result,
       message: (result.poStatuses.length > 0
@@ -2768,6 +2771,10 @@ router.post(
         grnNo: grn.grn_no, poStatuses, poCount: poIdsTouched.size, wasPosted, linesReversed: toReverse.length, qcInspectionsClosed,
       };
     });
+
+    if (result.wasPosted) {
+      kickReorderIndentCheck('GRN_CANCEL', undefined, req.user?.id);
+    }
 
     const qcNote = result.qcInspectionsClosed > 0
       ? ` ${result.qcInspectionsClosed} open quality inspection(s) were closed.`

@@ -239,7 +239,20 @@ interface AutoIndentRow {
   cost_centre_id: number | null;
   cost_centre_name: string;
   reason: string;
-  status: 'PENDING_APPROVAL' | 'STORE_APPROVED' | 'PURCHASE_APPROVED' | 'APPROVED' | 'CONVERTED' | 'REJECTED';
+  config_issue?: string;
+  indent_type_id?: number | null;
+  indent_type_name?: string;
+  resolved_indent_type_name?: string;
+  current_live_stock?: string;
+  allocated_stock_qty?: string;
+  current_available_stock?: string;
+  item_reorder_qty?: string | null;
+  resolved_max_stock?: string | null;
+  is_imported?: boolean;
+  imported_status?: string;
+  pending_po_qty?: string;
+  open_indent_qty?: string;
+  status: 'PENDING_APPROVAL' | 'STORE_APPROVED' | 'PURCHASE_APPROVED' | 'APPROVED' | 'CONVERTED' | 'REJECTED' | 'NEEDS_CONFIG';
   approver_id: number | null;
   approver_name: string | null;
   approved_at: string | null;
@@ -271,7 +284,58 @@ interface AutoIndentStats {
   approved: number;
   converted: number;
   rejected: number;
+  needsConfig?: number;
+  autoReorderIndents?: number;
+  autoReorderLines?: number;
   total: number;
+}
+
+interface ReorderIndentLine {
+  indent_line_id: number;
+  line_no: number;
+  item_id: number;
+  item_code: string;
+  item_name: string;
+  item_description: string;
+  item_specification: string;
+  uom_code: string;
+  indent_qty: string;
+  ordered_qty: string;
+  pending_qty: string;
+  line_status: string;
+  line_source: string;
+  trigger_available_stock: string | null;
+  trigger_reorder_level: string | null;
+  trigger_max_stock: string | null;
+  trigger_pipeline_qty: string | null;
+  trigger_reason: string;
+  auto_generated_at: string | null;
+  current_live_stock: string;
+  reorder_level: string | null;
+  max_stock: string | null;
+  reorder_qty: string | null;
+  is_imported: boolean;
+  imported_status: string;
+}
+
+interface ReorderIndentHeader {
+  id: number;
+  indent_no: string;
+  indent_date: string;
+  indent_time: string;
+  status: string;
+  indent_source: string;
+  auto_trigger_event: string;
+  indent_type_id: number | null;
+  indent_type_name: string;
+  department_name: string;
+  cost_centre_name: string;
+  line_count: number;
+  total_indent_qty: string;
+  total_ordered_qty: string;
+  total_pending_qty: string;
+  created_at: string;
+  lines: ReorderIndentLine[];
 }
 
 const CATEGORY_NAMES: Record<string, string> = {
@@ -680,6 +744,16 @@ export default function InventoryStockPage() {
     queryFn: () => api.get<AutoIndentStats>('/inventory/auto-indents/stats'),
   });
 
+  const { data: reorderIndentsData, isLoading: reorderIndentsLoading } = useQuery({
+    queryKey: ['reorder-indents', indentSearch],
+    queryFn: () =>
+      api.getWithMeta<ReorderIndentHeader[], PageMeta>(
+        `/inventory/reorder-indents${qs({ page: 1, pageSize: 25, search: indentSearch || undefined })}`,
+      ),
+    enabled: currentTab === 'auto-indent',
+  });
+  const [expandedReorderIds, setExpandedReorderIds] = useState<Record<number, boolean>>({});
+
   /* ── Mutations ──────────────────────────────────────────────────────────── */
 
   // Stock Adjustment Submit. Posted once per count: a double click sends nothing more, and
@@ -735,6 +809,27 @@ export default function InventoryStockPage() {
       void qc.invalidateQueries({ queryKey: ['inventory-overview'] });
     },
     onError: (err) => toast.fromError(err, 'Failed to reverse the adjustment'),
+  });
+
+  // Reorder Auto-Indent Check (Priority 1 — generates/updates merged Indent Type indents)
+  const reorderRunMutation = useMutation({
+    mutationFn: () =>
+      api.post<{
+        evaluated: number;
+        indentsCreated: number;
+        indentsUpdated: number;
+        flaggedNeedsConfig: number;
+        message: string;
+      }>('/inventory/reorder-indents/run'),
+    onSuccess: (res) => {
+      toast.success(res.message);
+      void qc.invalidateQueries({ queryKey: ['inventory-stock'] });
+      void qc.invalidateQueries({ queryKey: ['auto-indents'] });
+      void qc.invalidateQueries({ queryKey: ['auto-indents-stats'] });
+      void qc.invalidateQueries({ queryKey: ['reorder-indents'] });
+      void qc.invalidateQueries({ queryKey: ['indents'] });
+    },
+    onError: (err) => toast.fromError(err, 'Failed to run Reorder Level indent check'),
   });
 
   // Auto Indent Scan
@@ -1321,47 +1416,94 @@ export default function InventoryStockPage() {
     },
   ];
 
-  // 5. Auto Indents Columns
+  // 5. Auto Indents Columns (enriched with full stock thresholds, Indent Type, pipeline & Imported status)
   const indentColumns: Column<AutoIndentRow>[] = [
     {
       key: 'item_code',
       header: 'Item',
       render: (r) => (
-        <div>
-          <span className="cell-code font-medium">{r.item_code}</span>
-          <div className="cell-strong">{r.item_name}</div>
+        <div style={{ minWidth: 210, maxWidth: 320 }}>
+          <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Link to={`/masters/items/${r.item_id}`} className="cell-code font-medium">{r.item_code}</Link>
+            {(r.resolved_indent_type_name || r.indent_type_name) && (
+              <Badge tone="neutral" plain>{r.resolved_indent_type_name || r.indent_type_name}</Badge>
+            )}
+            {r.imported_status === 'VERIFICATION_REQUIRED'
+              ? <Badge tone="warning" plain>Imported: Verify</Badge>
+              : r.is_imported
+                ? <Badge tone="info" plain>Imported: YES</Badge>
+                : null}
+          </div>
+          <div className="cell-strong cell-wrap">{r.item_name}</div>
           <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>
-            {[r.department_name, r.cost_centre_name].filter(Boolean).join(' • ')}
+            {[r.department_name, r.cost_centre_name].filter(Boolean).join(' • ') || '—'}
           </div>
         </div>
       ),
     },
     {
       key: 'reason',
-      header: 'Trigger Reason',
-      render: (r) => <span className="cell-muted">{r.reason}</span>,
+      header: 'Trigger / Config Issue',
+      render: (r) => (
+        <div style={{ minWidth: 160, maxWidth: 250 }}>
+          <div className="cell-muted cell-wrap">{r.reason}</div>
+          {r.config_issue && (
+            <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--warning-700)', fontWeight: 600, marginTop: 2 }}>
+              {r.config_issue}
+            </div>
+          )}
+        </div>
+      ),
     },
     {
       key: 'eligible_stock',
-      header: 'Live Stock',
+      header: 'Stock & Thresholds',
       align: 'right',
-      render: (r) => (
-        <div className="num">
-          <div style={{ color: Number(r.eligible_stock) <= 0 ? 'var(--danger-600)' : 'inherit', fontWeight: 600 }}>
-            {qty(r.eligible_stock)} {toShortUom(r.uom_code)}
+      render: (r) => {
+        const uom = toShortUom(r.uom_code);
+        const curAvail = r.current_available_stock ?? r.eligible_stock;
+        const maxVal = r.resolved_max_stock ?? r.max_stock;
+        return (
+          <div className="num" style={{ minWidth: 145 }}>
+            <div style={{ color: Number(curAvail) <= 0 ? 'var(--danger-600)' : 'inherit', fontWeight: 600 }}>
+              Avail: {qty(curAvail)} {uom}
+            </div>
+            <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>
+              ROL: {qty(r.reorder_level)} · Min: {qty(r.min_stock)} · Max: {maxVal != null ? qty(maxVal) : '—'}
+              {r.item_reorder_qty != null && Number(r.item_reorder_qty) > 0 ? ` · ReorderQty: ${qty(r.item_reorder_qty)}` : ''}
+            </div>
           </div>
-          <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>Reorder: {qty(r.reorder_level)}</div>
-        </div>
-      ),
+        );
+      },
+    },
+    {
+      key: 'pipeline',
+      header: 'Open Pipeline',
+      align: 'right',
+      render: (r) => {
+        const uom = toShortUom(r.uom_code);
+        const poQty = Number(r.pending_po_qty ?? 0);
+        const indQty = Number(r.open_indent_qty ?? 0);
+        return (
+          <div className="num" style={{ fontSize: 'var(--text-xs)' }}>
+            <div>PO: <span style={{ fontWeight: poQty > 0 ? 600 : 400 }}>{qty(poQty)} {uom}</span></div>
+            <div style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>Indent: {qty(indQty)} {uom}</div>
+          </div>
+        );
+      },
     },
     {
       key: 'suggested_qty',
       header: 'Suggested Qty',
       align: 'right',
       render: (r) => (
-        <span className="num cell-strong" style={{ fontSize: 'var(--text-md)', color: 'var(--brand-700)' }}>
-          {qty(r.suggested_qty)} <span style={{ fontSize: 'var(--text-xs)' }}>{toShortUom(r.uom_code)}</span>
-        </span>
+        Number(r.suggested_qty) > 0 ? (
+          <span className="num cell-strong" style={{ fontSize: 'var(--text-md)', color: 'var(--brand-700)' }}>
+            {qty(r.suggested_qty)} <span style={{ fontSize: 'var(--text-xs)' }}>{toShortUom(r.uom_code)}</span>
+          </span>
+        ) : (
+          <span className="cell-faint" style={{ fontSize: 'var(--text-xs)' }}>Configure Max/Qty</span>
+        )
       ),
     },
     {
@@ -1431,6 +1573,30 @@ export default function InventoryStockPage() {
           return (
             <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
               <span className="cell-muted" style={{ fontSize: 'var(--text-xs)' }}>Closed</span>
+              {permanentDelete}
+            </div>
+          );
+        }
+
+        if (r.status === 'NEEDS_CONFIG') {
+          return (
+            <div className="row" style={{ gap: 4, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <Link to={`/masters/items/${r.item_id}`} className="btn btn-secondary btn-sm">
+                Configure Item
+              </Link>
+              {r.can_reject && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={<XCircle size={13} />}
+                  onClick={() => {
+                    setRejectingItem(r);
+                    setRejectionReason('');
+                  }}
+                >
+                  Dismiss
+                </Button>
+              )}
               {permanentDelete}
             </div>
           );
@@ -1640,15 +1806,27 @@ export default function InventoryStockPage() {
             )}
 
             {currentTab === 'auto-indent' && can('auto_indent.config') && (
-              <Button
-                variant="primary"
-                size="sm"
-                icon={<Zap size={14} />}
-                loading={generateMutation.isPending}
-                onClick={() => generateMutation.mutate()}
-              >
-                Run Stock Scan
-              </Button>
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Zap size={14} />}
+                  loading={reorderRunMutation.isPending}
+                  onClick={() => reorderRunMutation.mutate()}
+                  title="Run Priority-1 Reorder Level check & generate Indent Type-merged Auto Reorder Indents"
+                >
+                  Run Reorder Indent Check
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon={<Zap size={14} />}
+                  loading={generateMutation.isPending}
+                  onClick={() => generateMutation.mutate()}
+                >
+                  Run Stock Scan
+                </Button>
+              </>
             )}
           </div>
         }
@@ -2644,27 +2822,30 @@ export default function InventoryStockPage() {
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
               gap: 'var(--sp-3)',
               marginBottom: 'var(--sp-4)',
             }}
           >
             <StatTile
-              label="Total Generated"
-              value={count(autoIndentStats?.total ?? 0)}
-              onClick={() => setIndentStatusFilter('')}
+              label="Merged Auto Indents"
+              value={count(autoIndentStats?.autoReorderIndents ?? reorderIndentsData?.data?.length ?? 0)}
+              sub={`${count(autoIndentStats?.autoReorderLines ?? 0)} item line(s)`}
+              tone="info"
+              onClick={() => navigate('/indents?indentSource=AUTO_REORDER')}
+            />
+            <StatTile
+              label="Needs Config (ROL ≤ Stock)"
+              value={count(autoIndentStats?.needsConfig ?? 0)}
+              sub="Missing Max Stock / Type"
+              tone={(autoIndentStats?.needsConfig ?? 0) > 0 ? 'warning' : 'default'}
+              onClick={() => setIndentStatusFilter('NEEDS_CONFIG')}
             />
             <StatTile
               label="Pending Review"
               value={count(autoIndentStats?.pending ?? 0)}
               tone="warning"
               onClick={() => setIndentStatusFilter('PENDING_APPROVAL')}
-            />
-            <StatTile
-              label="Store Approved"
-              value={count(autoIndentStats?.storeApproved ?? 0)}
-              tone="info"
-              onClick={() => setIndentStatusFilter('STORE_APPROVED')}
             />
             <StatTile
               label="Ready for Purchase"
@@ -2678,7 +2859,131 @@ export default function InventoryStockPage() {
               tone="default"
               onClick={() => setIndentStatusFilter('CONVERTED')}
             />
+            <StatTile
+              label="Total Queue Flags"
+              value={count(autoIndentStats?.total ?? 0)}
+              onClick={() => setIndentStatusFilter('')}
+            />
           </div>
+
+          {/* Section A: Indent-Type Merged Auto Reorder Indents */}
+          <Card style={{ marginBottom: 'var(--sp-4)' }}>
+            <CardHeader
+              title="Auto Reorder Indents (Merged by Indent Type)"
+              subtitle="Automatically raised Indents when Available Stock <= Reorder Level — grouped into one Indent per Indent Type (never auto-approved or converted to PO)"
+              actions={
+                <Link to="/indents?indentSource=AUTO_REORDER" className="btn btn-secondary btn-sm">
+                  Open in Indent Register →
+                </Link>
+              }
+            />
+            <CardBody flush>
+              {reorderIndentsLoading ? (
+                <div style={{ padding: 'var(--sp-5)', textAlign: 'center', color: 'var(--text-muted)' }}>Loading auto reorder indents…</div>
+              ) : (reorderIndentsData?.data ?? []).length === 0 ? (
+                <div style={{ padding: 'var(--sp-5)', color: 'var(--text-muted)', fontSize: 'var(--text-sm)' }}>
+                  No Auto Reorder Indents generated yet. Any item with Available Stock &le; Reorder Level and a configured Max Stock / Reorder Qty appears here; items missing Max Stock / Indent Type appear in the Reorder Exceptions queue below.
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--sp-3)', padding: 'var(--sp-3)' }}>
+                  {(reorderIndentsData?.data ?? []).map((ri) => {
+                    const isOpen = expandedReorderIds[ri.id] ?? ((reorderIndentsData?.data ?? []).length <= 5);
+                    return (
+                      <div key={ri.id} style={{ border: '1px solid var(--border)', borderRadius: 'var(--radius-sm)', overflow: 'hidden' }}>
+                        <div
+                          className="row"
+                          style={{
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            padding: '10px 14px',
+                            background: 'var(--surface-subtle, var(--bg-subtle))',
+                            gap: 10,
+                            flexWrap: 'wrap',
+                            cursor: 'pointer',
+                          }}
+                          onClick={() => setExpandedReorderIds((p) => ({ ...p, [ri.id]: !isOpen }))}
+                        >
+                          <div className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                            <Link to={`/indents/${ri.id}`} className="cell-code cell-strong" onClick={(e) => e.stopPropagation()}>
+                              {ri.indent_no}
+                            </Link>
+                            <Badge tone="info">AUTO REORDER INDENT</Badge>
+                            {ri.indent_type_name && <Badge tone="neutral" plain>{ri.indent_type_name}</Badge>}
+                            <StatusBadge status={ri.status} />
+                            {ri.auto_trigger_event && (
+                              <span style={{ fontSize: 'var(--text-2xs)', color: 'var(--text-faint)' }}>
+                                Trigger: {ri.auto_trigger_event}
+                              </span>
+                            )}
+                          </div>
+                          <div className="row" style={{ gap: 12, alignItems: 'center', fontSize: 'var(--text-xs)' }}>
+                            <span>Date: <strong>{formatDate(ri.indent_date)}</strong> {ri.indent_time}</span>
+                            <span>Lines: <strong>{count(ri.line_count)}</strong></span>
+                            <span>Suggested Qty: <strong>{qty(ri.total_indent_qty)}</strong></span>
+                            <span>Ordered: <strong>{qty(ri.total_ordered_qty)}</strong></span>
+                            <span>Pending PO: <strong>{qty(ri.total_pending_qty)}</strong></span>
+                            <Link to={`/indents/${ri.id}`} className="btn btn-secondary btn-xs" onClick={(e) => e.stopPropagation()}>
+                              View / Approve →
+                            </Link>
+                          </div>
+                        </div>
+
+                        {isOpen && ri.lines.length > 0 && (
+                          <div className="table-wrap">
+                            <table className="table table-compact">
+                              <thead>
+                                <tr>
+                                  <th>#</th>
+                                  <th>Item Code & Name</th>
+                                  <th className="center">Imported</th>
+                                  <th className="right">Avail @ Trigger</th>
+                                  <th className="right">Reorder Level</th>
+                                  <th className="right">Max Stock</th>
+                                  <th className="right">Pipeline @ Trigger</th>
+                                  <th className="right">Live Stock Now</th>
+                                  <th className="right">Suggested Qty</th>
+                                  <th className="right">Ordered</th>
+                                  <th className="right">Pending</th>
+                                  <th>Generated At</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {ri.lines.map((ln) => (
+                                  <tr key={ln.indent_line_id}>
+                                    <td className="num cell-faint">{ln.line_no}</td>
+                                    <td>
+                                      <Link to={`/masters/items/${ln.item_id}`} className="cell-code font-medium">{ln.item_code}</Link>
+                                      <div className="cell-wrap" style={{ fontSize: 'var(--text-xs)', maxWidth: 260 }}>{ln.item_name}</div>
+                                    </td>
+                                    <td className="center">
+                                      {ln.imported_status === 'VERIFICATION_REQUIRED'
+                                        ? <Badge tone="warning" plain>Verify</Badge>
+                                        : ln.is_imported ? <Badge tone="info" plain>YES</Badge> : <span className="cell-faint">NO</span>}
+                                    </td>
+                                    <td className="right num">{ln.trigger_available_stock != null ? qty(ln.trigger_available_stock) : '—'}</td>
+                                    <td className="right num">{ln.trigger_reorder_level != null ? qty(ln.trigger_reorder_level) : (ln.reorder_level != null ? qty(ln.reorder_level) : '—')}</td>
+                                    <td className="right num">{ln.trigger_max_stock != null ? qty(ln.trigger_max_stock) : (ln.max_stock != null ? qty(ln.max_stock) : '—')}</td>
+                                    <td className="right num">{ln.trigger_pipeline_qty != null ? qty(ln.trigger_pipeline_qty) : '0'}</td>
+                                    <td className="right num cell-strong">{qty(ln.current_live_stock)} {ln.uom_code}</td>
+                                    <td className="right num cell-strong" style={{ color: 'var(--brand-700)' }}>{qty(ln.indent_qty)} {ln.uom_code}</td>
+                                    <td className="right num">{qty(ln.ordered_qty)}</td>
+                                    <td className="right num" style={{ color: Number(ln.pending_qty) > 0 ? 'var(--warning-600)' : 'var(--text-faint)' }}>{qty(ln.pending_qty)}</td>
+                                    <td className="cell-muted" style={{ fontSize: 'var(--text-2xs)' }}>
+                                      {ln.auto_generated_at ? formatDateTime(ln.auto_generated_at) : formatDateTime(ri.created_at)}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </CardBody>
+          </Card>
 
           <div style={{ marginBottom: 'var(--sp-4)' }}>
             <FilterBar
@@ -2692,8 +2997,8 @@ export default function InventoryStockPage() {
 
           <Card>
             <CardHeader
-              title="Auto Indent Queue"
-              subtitle="Automatically computed suggestions awaiting verification and conversion to Purchase Indents"
+              title="Reorder Exceptions & Auto Indent Queue"
+              subtitle="Items flagged for missing Max Stock / Indent Type configuration, plus legacy replenishment suggestions awaiting review"
               actions={
                 <Select
                   value={indentStatusFilter}
@@ -2701,14 +3006,15 @@ export default function InventoryStockPage() {
                     setIndentStatusFilter(e.target.value);
                     setIndentPage(1);
                   }}
-                  style={{ width: 180 }}
+                  style={{ width: 200 }}
                 >
                   <option value="">All Statuses</option>
+                  <option value="NEEDS_CONFIG">Needs Configuration (ROL Flag)</option>
                   <option value="PENDING_APPROVAL">{statusMeta('PENDING_APPROVAL').label}</option>
                   <option value="STORE_APPROVED">Store Approved</option>
                   <option value="PURCHASE_APPROVED,APPROVED">Purchase Approved</option>
                   <option value="CONVERTED">Converted to Indent</option>
-                  <option value="REJECTED">Rejected</option>
+                  <option value="REJECTED">Rejected / Dismissed</option>
                 </Select>
               }
             />

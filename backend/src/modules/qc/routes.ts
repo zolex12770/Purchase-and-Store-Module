@@ -28,6 +28,7 @@ import { recomputePoStatus, recomputePoClosure } from '../../domain/quantities.j
 import { fyFilter } from '../../domain/list-filters.js';
 import { totalsByUom } from '../../domain/pending.js';
 import { syncQcDecisionToLogbookAndFms } from './logbook-fms-sync.js';
+import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
 import logbookFmsRoutes from './logbook-fms.routes.js';
 
 const router = Router();
@@ -540,6 +541,9 @@ router.post(
       };
     });
 
+    if (result.stockMoved) {
+      kickReorderIndentCheck('GRN_COMPLETE', undefined, req.user?.id);
+    }
     sendOk(res, {
       ...result,
       message: `Quality inspection for ${result.itemCode} recorded as ${result.status.replace(/_/g, ' ')}.`,
@@ -722,6 +726,9 @@ router.post(
       };
     });
 
+    if (result.stockMoved) {
+      kickReorderIndentCheck('GRN_COMPLETE', undefined, req.user?.id);
+    }
     sendOk(res, {
       ...result,
       message: `QC decision for ${result.itemCode} changed from ${result.previousStatus.replace(/_/g, ' ')} to ${result.status.replace(/_/g, ' ')}.`,

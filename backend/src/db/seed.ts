@@ -343,6 +343,8 @@ const SHEET_MAPPINGS = [
       { field: 'lead_time_days', headers: ['Lead Time', 'Lead Time (Days)', 'Lead Time Days', 'Lead Time (in days)'] },
       // Item Master Column V: YES enables URS form for this item across all departments.
       { field: 'urs_require', headers: ['URS Require', 'URS Required', 'URS'] },
+      // Item Master Column X: YES / NO for Imported Items.
+      { field: 'is_imported', headers: ['Imported Items', 'Imported Item', 'Imported'] },
     ],
   },
   {

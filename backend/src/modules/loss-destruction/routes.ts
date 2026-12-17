@@ -18,6 +18,7 @@ import { renderLossDestructionHtml, type LossPrintData } from './loss-document.j
 import { printHtmlToPdf } from '../documents/render.js';
 import { tableXlsx, XLSX_TABLE_CAP } from '../../core/xlsx-table.js';
 import { kickImportedItemsSync } from '../imported-items/sync.js';
+import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
 import {
   kickLossDestroySheetSync,
   runLossDestroySheetSyncOnce,
@@ -525,6 +526,7 @@ router.post(
     if (directComplete) {
       kickLossDestroySheetSync();
       kickImportedItemsSync();
+      kickReorderIndentCheck('LOSS_DESTROY', undefined, req.user?.id);
     }
     sendCreated(res, await loadLossFull(created.id));
   }),
@@ -622,6 +624,7 @@ router.post(
     await postAndDeductLossEntry(id, 'COMPLETED', req.user!.id, actorFrom(req), reason);
     kickLossDestroySheetSync();
     kickImportedItemsSync();
+    kickReorderIndentCheck('LOSS_DESTROY', undefined, req.user?.id);
     sendOk(res, await loadLossFull(id));
   }),
 );
@@ -637,6 +640,7 @@ router.post(
     await postAndDeductLossEntry(id, 'APPROVED', req.user!.id, actorFrom(req), reason);
     kickLossDestroySheetSync();
     kickImportedItemsSync();
+    kickReorderIndentCheck('LOSS_DESTROY', undefined, req.user?.id);
     sendOk(res, await loadLossFull(id));
   }),
 );
@@ -722,6 +726,7 @@ router.post(
     if (shouldSyncSheet) {
       kickLossDestroySheetSync();
       kickImportedItemsSync();
+      kickReorderIndentCheck('LOSS_DESTROY_REVERSAL', undefined, req.user?.id);
     }
     sendOk(res, await loadLossFull(id));
   }),

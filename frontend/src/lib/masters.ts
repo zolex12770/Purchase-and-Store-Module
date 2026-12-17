@@ -386,6 +386,8 @@ export interface ItemProfile {
   isActive: boolean;
   qcRequired?: boolean;
   ursRequire?: boolean;
+  isImported?: boolean;
+  importedStatus?: 'YES' | 'NO' | 'VERIFICATION_REQUIRED' | null;
   live: {
     openIndentQty: string;
     pendingGrnQty: string;

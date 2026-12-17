@@ -208,6 +208,8 @@ const ITEM_FIELDS: FieldSpec<ItemRow>[] = [
   { field: 'gst_rate', headers: ['GST% By HSN Code', 'GST %', 'GST Rate'], render: (r) => percent(r.gst_rate as string) },
   { field: 'lead_time_days', headers: ['Lead Time', 'Lead Time (days)'], render: (r) => num(r.lead_time_days as number) },
   { field: 'urs_require', headers: ['URS Require', 'URS Required'], render: (r) => text(r.urs_require ? 'YES' : 'NO') },
+  { field: 'reorder_level', headers: ['Reorder Level'], render: (r) => num(r.reorder_level as string) },
+  { field: 'is_imported', headers: ['Imported Items', 'Imported Item', 'Imported'], render: (r) => text(r.is_imported ? 'YES' : 'NO') },
 ];
 const ITEM_ID_FIELDS = ['main_group_id', 'sub_main_group_id', 'uom_id', 'department_id', 'cost_centre_id'];
 

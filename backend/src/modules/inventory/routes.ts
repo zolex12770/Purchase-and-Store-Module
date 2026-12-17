@@ -36,6 +36,7 @@ import { erpPendingByListing, liveInventoryItemsSql, describeListingPending } fr
 import { tableXlsx, XLSX_TABLE_CAP } from '../../core/xlsx-table.js';
 import { movementDecisionRouter } from './movement-decision.routes.js';
 import { totalsByUom } from '../../domain/pending.js';
+import { runReorderIndentCheck, kickReorderIndentCheck } from '../../domain/reorder-indent.js';
 
 const router = Router();
 router.use('/direct-issues', directIssueRoutes);
@@ -1296,8 +1297,9 @@ router.post(
         before: { stock: r.previousBalance }, after: { stock: r.newBalance, reason },
         message: `Adjustment ${adj.adjustment_no} (${adj.item_code}, ${adj.adjustment_qty}) reversed: ${r.previousBalance} -> ${r.newBalance}. Reason: ${reason}`,
       });
-      return { adjustmentNo: adj.adjustment_no, itemCode: adj.item_code, ...r };
+      return { adjustmentNo: adj.adjustment_no, itemCode: adj.item_code, itemId: adj.item_id, ...r };
     });
+    kickReorderIndentCheck('STOCK_ADJUSTMENT', [Number(result.itemId)], req.user!.id);
     sendOk(res, { ...result, message: `Adjustment ${result.adjustmentNo} reversed. ${result.itemCode} stock is now ${result.newBalance}.` });
   }),
 );
@@ -1485,6 +1487,7 @@ router.post(
       ...result,
       message: `Stock adjustment ${result.adjustmentNo} posted successfully for ${result.itemCode}.`,
     });
+    kickReorderIndentCheck('STOCK_ADJUSTMENT', undefined, req.user!.id);
   }),
 );
 
@@ -1593,7 +1596,7 @@ router.get(
     shortage next to the approved one, and both could become indents (E2E S5-13b). */
 const CLOSED_AUTO_INDENT_STATUSES = ['CONVERTED', 'ORDERED', 'REJECTED'];
 /** The statuses the reject route takes a suggestion from, and the convert route. */
-const REJECTABLE_AUTO_INDENT_STATUSES = ['SUGGESTED', 'PENDING_APPROVAL', 'STORE_APPROVED', 'PURCHASE_APPROVED', 'APPROVED'];
+const REJECTABLE_AUTO_INDENT_STATUSES = ['SUGGESTED', 'PENDING_APPROVAL', 'STORE_APPROVED', 'PURCHASE_APPROVED', 'APPROVED', 'NEEDS_CONFIG'];
 const CONVERTIBLE_AUTO_INDENT_STATUSES = ['APPROVED', 'PURCHASE_APPROVED'];
 
 /** Another open suggestion for the same item, if any. Scans before the open-status fix above
@@ -1758,6 +1761,134 @@ router.post(
   }),
 );
 
+router.post(
+  '/reorder-indents/run',
+  requireAnyPermission('auto_indent.generate', 'indent.create', 'inventory.adjust'),
+  asyncHandler(async (req, res) => {
+    const result = await runReorderIndentCheck({
+      triggerEvent: 'MANUAL_RECONCILIATION',
+      triggeredByUserId: req.user!.id,
+    });
+    const indentsCreated = result.createdIndents.length;
+    const indentsUpdated = result.updatedLinesCount;
+    const flaggedNeedsConfig = result.flaggedCount;
+    const evaluated = result.evaluatedCount;
+    sendOk(res, {
+      ...result,
+      indentsCreated,
+      indentsUpdated,
+      flaggedNeedsConfig,
+      evaluated,
+      message:
+        indentsCreated > 0 || indentsUpdated > 0
+          ? `Reorder check complete: processed ${indentsCreated} merged indent group(s), updated ${indentsUpdated} line(s), flagged ${flaggedNeedsConfig} for configuration.`
+          : `Reorder check complete across ${evaluated} item(s): ${flaggedNeedsConfig} flagged for configuration.`,
+    });
+  }),
+);
+
+/* ── GET /inventory/reorder-indents — Auto Reorder Indents & all item details ─ */
+
+router.get(
+  '/reorder-indents',
+  requirePermission('auto_indent.view'),
+  validateQuery(listQuerySchema.extend({
+    status: z.string().optional(),
+    indentTypeId: csvIdArray,
+  })),
+  asyncHandler(async (req, res) => {
+    const q = parsedQuery<z.infer<typeof listQuerySchema> & { status?: string; indentTypeId?: number[] }>(res);
+    const b = new SqlBuilder();
+    b.addRaw(`h.indent_source = 'AUTO_REORDER'`);
+    if (q.status) b.add('h.status = ?', q.status);
+    b.addIn('h.indent_type_id', q.indentTypeId);
+    if (q.search) {
+      const p = b.push(`%${q.search.toLowerCase()}%`);
+      b.addRaw(
+        `(lower(h.indent_no) LIKE ${p} OR lower(COALESCE(it.name, '')) LIKE ${p} OR lower(COALESCE(d.name, '')) LIKE ${p} OR EXISTS (
+           SELECT 1 FROM purchase_indent_lines pl
+            WHERE pl.indent_id = h.id AND (lower(pl.item_code) LIKE ${p} OR lower(pl.item_description) LIKE ${p})
+         ))`,
+      );
+    }
+
+    const totalRow = await queryOne<{ n: string }>(
+      `SELECT COUNT(*)::int AS n
+         FROM purchase_indent_headers h
+         LEFT JOIN lookups it ON it.id = h.indent_type_id
+         LEFT JOIN lookups d  ON d.id  = h.department_id
+       ${b.where()}`,
+      b.params,
+    );
+    const total = Number(totalRow?.n ?? 0);
+
+    const limit = b.push(q.pageSize);
+    const offset = b.push(offsetOf(q));
+    const headers = await query<Record<string, unknown>>(
+      `SELECT h.id, h.indent_no, h.indent_date, h.indent_time, h.financial_year,
+              h.status, h.indent_source, h.auto_trigger_event, h.remarks, h.created_at,
+              h.indent_type_id, COALESCE(it.name, '') AS indent_type_name,
+              h.department_id, COALESCE(d.name, '') AS department_name,
+              h.cost_centre_id, COALESCE(cc.name, '') AS cost_centre_name,
+              COALESCE(hb.line_count, 0) AS line_count,
+              COALESCE(hb.total_indent_qty, 0) AS total_indent_qty,
+              COALESCE(hb.total_ordered_qty, 0) AS total_ordered_qty,
+              COALESCE(hb.total_pending_po_qty, hb.total_pending_qty, 0) AS total_pending_qty
+         FROM purchase_indent_headers h
+         LEFT JOIN lookups it ON it.id = h.indent_type_id
+         LEFT JOIN lookups d  ON d.id  = h.department_id
+         LEFT JOIN lookups cc ON cc.id = h.cost_centre_id
+         LEFT JOIN v_indent_header_balance hb ON hb.indent_id = h.id
+        ${b.where()}
+        ORDER BY h.created_at DESC, h.id DESC
+        LIMIT ${limit} OFFSET ${offset}`,
+      b.params,
+    );
+
+    const ids = headers.map((h) => Number(h.id));
+    const linesByIndent = new Map<number, Record<string, unknown>[]>();
+    if (ids.length > 0) {
+      const lineRows = await query<Record<string, unknown>>(
+        `SELECT l.id AS indent_line_id, l.indent_id, l.line_no, l.item_id, l.item_code,
+                COALESCE(NULLIF(i.item_name, ''), l.item_description) AS item_name,
+                l.item_description, COALESCE(l.item_specification, i.item_specification, '') AS item_specification,
+                COALESCE(u.code, '') AS uom_code,
+                l.indent_qty,
+                COALESCE(vb.ordered_qty, 0) AS ordered_qty,
+                COALESCE(vb.pending_po_qty, vb.pending_qty, l.indent_qty) AS pending_qty,
+                vb.line_status,
+                l.line_source, l.trigger_available_stock, l.trigger_reorder_level,
+                l.trigger_max_stock, l.trigger_pipeline_qty, l.trigger_reason, l.auto_generated_at,
+                COALESCE(i.live_stock_qty, 0) AS current_live_stock,
+                i.reorder_level, i.max_stock, i.reorder_qty, i.min_stock,
+                COALESCE(i.is_imported, FALSE) AS is_imported,
+                COALESCE(i.imported_status, 'NO') AS imported_status
+           FROM purchase_indent_lines l
+           JOIN items i ON i.id = l.item_id
+           LEFT JOIN lookups u ON u.id = COALESCE(l.uom_id, i.uom_id)
+           LEFT JOIN v_indent_line_balance vb ON vb.indent_line_id = l.id
+          WHERE l.indent_id = ANY($1::bigint[])
+          ORDER BY l.indent_id, l.line_no ASC`,
+        [ids],
+      );
+      for (const r of lineRows) {
+        const key = Number(r.indent_id);
+        const list = linesByIndent.get(key) ?? [];
+        list.push({ ...r, uom_code: toShortUom(String(r.uom_code ?? '')) });
+        linesByIndent.set(key, list);
+      }
+    }
+
+    sendPage(
+      res,
+      headers.map((h) => ({ ...h, lines: linesByIndent.get(Number(h.id)) ?? [] })),
+      total,
+      q.page,
+      q.pageSize,
+    );
+  }),
+);
+
 /* ── GET /inventory/auto-indents ────────────────────────────────────────────── */
 
 /** A store user approves a suggestion for the store (to STORE_APPROVED); a Purchase Head or
@@ -1848,9 +1979,38 @@ router.get(
 
     // The other open suggestion for the row's item, if any (otherOpenSuggestion): approve and
     // convert refuse both rows of such a pair, reject takes either.
-    const rows = await query<{ status: string; open_duplicate_id: number | null }>(
-      `SELECT ai.*, dup.id AS open_duplicate_id, dup.status AS open_duplicate_status
+    const rows = await query<{ status: string; open_duplicate_id: number | null; uom_code: string | null }>(
+      `SELECT ai.*,
+              COALESCE(NULLIF(ai.uom_code, ''), u.code, '') AS uom_code,
+              COALESCE(it.name, ai.indent_type_name, '') AS resolved_indent_type_name,
+              COALESCE(i.live_stock_qty, 0) AS current_live_stock,
+              COALESCE(req.allocated_qty, 0) AS allocated_stock_qty,
+              GREATEST(0, COALESCE(i.live_stock_qty, 0) - COALESCE(req.allocated_qty, 0)) AS current_available_stock,
+              i.reorder_qty AS item_reorder_qty,
+              COALESCE(i.max_stock, ai.max_stock) AS resolved_max_stock,
+              COALESCE(i.is_imported, FALSE) AS is_imported,
+              COALESCE(i.imported_status, 'NO') AS imported_status,
+              COALESCE(po.pending_po_qty, 0) AS pending_po_qty,
+              COALESCE(ind.open_indent_qty, 0) AS open_indent_qty,
+              dup.id AS open_duplicate_id,
+              dup.status AS open_duplicate_status
          FROM auto_indents ai
+         LEFT JOIN items i ON i.id = ai.item_id
+         LEFT JOIN lookups u ON u.id = i.uom_id
+         LEFT JOIN lookups it ON it.id = COALESCE(ai.indent_type_id, i.indent_type_id)
+         ${REQUISITION_ALLOCATION_JOIN}
+         LEFT JOIN (
+           SELECT item_id, SUM(pending_grn_qty) AS pending_po_qty
+             FROM v_po_line_balance
+            WHERE is_receivable = TRUE
+            GROUP BY item_id
+         ) po ON po.item_id = ai.item_id
+         LEFT JOIN (
+           SELECT item_id, SUM(pending_qty) AS open_indent_qty
+             FROM v_indent_line_balance
+            WHERE indent_status IN ('APPROVED', 'PENDING_APPROVAL') AND is_closed = FALSE
+            GROUP BY item_id
+         ) ind ON ind.item_id = ai.item_id
          LEFT JOIN LATERAL (
            SELECT d.id, d.status FROM auto_indents d
             WHERE d.item_id = ai.item_id AND d.id <> ai.id
@@ -1861,6 +2021,7 @@ router.get(
        ${b.where()}
        ORDER BY
          CASE ai.status
+            WHEN 'NEEDS_CONFIG' THEN 0
             WHEN 'PENDING_APPROVAL' THEN 1
             WHEN 'STORE_APPROVED' THEN 2
             WHEN 'PURCHASE_APPROVED' THEN 3
@@ -1907,6 +2068,13 @@ router.get(
       b.params,
     );
     const byStatus = Object.fromEntries(counts.map((c) => [c.status, Number(c.n)]));
+    const reorderHeaders = await queryOne<{ docs: string; lines: string }>(
+      `SELECT COUNT(DISTINCT h.id)::int AS docs,
+              COUNT(l.id)::int AS lines
+         FROM purchase_indent_headers h
+         LEFT JOIN purchase_indent_lines l ON l.indent_id = h.id
+        WHERE h.indent_source = 'AUTO_REORDER'`,
+    );
 
     sendOk(res, {
       pending: (byStatus.PENDING_APPROVAL ?? 0) + (byStatus.STORE_APPROVED ?? 0),
@@ -1914,6 +2082,9 @@ router.get(
       approved: (byStatus.PURCHASE_APPROVED ?? 0) + (byStatus.APPROVED ?? 0),
       converted: (byStatus.CONVERTED ?? 0) + (byStatus.ORDERED ?? 0),
       rejected: byStatus.REJECTED ?? 0,
+      needsConfig: byStatus.NEEDS_CONFIG ?? 0,
+      autoReorderIndents: Number(reorderHeaders?.docs ?? 0),
+      autoReorderLines: Number(reorderHeaders?.lines ?? 0),
       total: Object.values(byStatus).reduce((a, b) => a + b, 0),
     });
   }),

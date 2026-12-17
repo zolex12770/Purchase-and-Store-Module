@@ -24,6 +24,8 @@ import { appCache, CACHE_NS, invalidateItemCache, invalidateLookupCache } from '
 import { propagateItemToOpenDocuments } from '../../domain/item-propagation.js';
 import { listSubMainGroupsForMainGroup, linkSubMainGroupParent } from '../../domain/item-groups.js';
 import { resolveItemInventoryCategory } from '../../domain/inventory.js';
+import { kickReorderIndentCheck } from '../../domain/reorder-indent.js';
+import { classifyAndUpdateImportedItems, fetchImportedMasterCodesFromSheet, syncImportedItemsColXToSheet } from '../../domain/imported-items-classifier.js';
 import sheetReconciliationRoutes from './item-sheet-reconciliation.routes.js';
 
 const router = Router();
@@ -72,6 +74,9 @@ const ITEM_SELECT = `
          i.rack_id, i.indent_type_source, i.lead_time_days,
          i.standard_rate, i.reorder_level, i.min_stock, i.max_stock, i.reorder_qty, i.gst_rate,
          i.live_stock_qty, i.qc_required, COALESCE(i.urs_require, FALSE) AS urs_require,
+         COALESCE(i.is_imported, FALSE) AS is_imported,
+         COALESCE(i.imported_status, 'NO') AS imported_status,
+         COALESCE(i.imported_notes, '') AS imported_notes,
          COALESCE((SELECT SUM(plb.open_pending_qty) FROM v_po_line_balance plb WHERE plb.item_id = i.id), 0) AS pending_grn_qty,
          i.is_active, i.created_at, i.updated_at,
          i.item_type_id,      it.name  AS item_type_name,
@@ -127,6 +132,7 @@ export const listSchema = listQuerySchema.extend({
   indentTypeId: csvIdArray,
   indentTypeSource: z.enum(['SHEET', 'MANUAL', 'UNSOURCED', 'NONE']).optional(),
   stockStatus: z.enum(['IN_STOCK', 'ZERO_STOCK', 'BELOW_REORDER', 'NEGATIVE_STOCK']).optional(),
+  importedStatus: z.enum(['YES', 'NO', 'VERIFICATION_REQUIRED']).optional(),
 });
 
 /** The Item Master list's filter, shared with its export (the export searched fewer
@@ -148,6 +154,9 @@ export function buildItemFilter(q: z.infer<typeof listSchema>): SqlBuilder {
   else if (q.stockStatus === 'ZERO_STOCK') b.addRaw('COALESCE(i.live_stock_qty, 0) = 0');
   else if (q.stockStatus === 'NEGATIVE_STOCK') b.addRaw('COALESCE(i.live_stock_qty, 0) < 0');
   else if (q.stockStatus === 'BELOW_REORDER') b.addRaw('COALESCE(i.reorder_level, 0) > 0 AND COALESCE(i.live_stock_qty, 0) <= i.reorder_level');
+  if (q.importedStatus === 'YES') b.addRaw(`COALESCE(i.is_imported, FALSE) = TRUE`);
+  else if (q.importedStatus === 'NO') b.addRaw(`COALESCE(i.is_imported, FALSE) = FALSE AND COALESCE(i.imported_status, 'NO') = 'NO'`);
+  else if (q.importedStatus === 'VERIFICATION_REQUIRED') b.addRaw(`i.imported_status = 'VERIFICATION_REQUIRED'`);
   b.addIn('i.item_type_id', q.itemTypeId);
   b.addIn('i.department_id', q.departmentId);
   b.addIn('i.cost_centre_id', q.costCentreId);
@@ -193,10 +202,14 @@ router.get(
     );
     const total = Number(totalRow?.n ?? 0);
 
-    const counts = await queryOne<{ active_count: string; inactive_count: string; qc_count: string }>(
+    const counts = await queryOne<{
+      active_count: string; inactive_count: string; qc_count: string; imported_count: string; ambiguous_imported_count: string;
+    }>(
       `SELECT COUNT(CASE WHEN i.is_active = TRUE THEN 1 END) AS active_count,
               COUNT(CASE WHEN i.is_active = FALSE THEN 1 END) AS inactive_count,
-              COUNT(CASE WHEN i.qc_required = TRUE THEN 1 END) AS qc_count
+              COUNT(CASE WHEN i.qc_required = TRUE THEN 1 END) AS qc_count,
+              COUNT(CASE WHEN i.is_imported = TRUE THEN 1 END) AS imported_count,
+              COUNT(CASE WHEN i.imported_status = 'VERIFICATION_REQUIRED' THEN 1 END) AS ambiguous_imported_count
          FROM items i ${b.where()}`,
       b.params,
     );
@@ -224,6 +237,8 @@ router.get(
         activeItems: Number(statusCounts?.active_count ?? counts?.active_count ?? 0),
         inactiveItems: Number(statusCounts?.inactive_count ?? counts?.inactive_count ?? 0),
         qcRequiredItems: Number(counts?.qc_count ?? 0),
+        importedItems: Number(counts?.imported_count ?? 0),
+        ambiguousImportedItems: Number(counts?.ambiguous_imported_count ?? 0),
       },
     });
   }),
@@ -562,6 +577,8 @@ router.get(
       isActive: item.is_active,
       qcRequired: Boolean(item.qc_required),
       ursRequire: Boolean(item.urs_require),
+      isImported: Boolean(item.is_imported),
+      importedStatus: (item.imported_status as string | null) ?? null,
       leadTimeDays: item.lead_time_days ?? null,
       live: {
         openIndentQty: live?.open_indent_qty ?? '0',
@@ -819,8 +836,7 @@ const itemSchema = z.object({
   // old default false switched QC off on every edit); a new item without it has no QC.
   qcRequired: z.boolean().optional(),
   ursRequire: z.boolean().optional(),
-  // p3-items: the item's own lead time in whole days (migration 068). Left out = unchanged on
-  // an edit; null clears it. The Item Master sync fills it from the sheet's "Lead Time" column.
+  isImported: z.boolean().optional(),
   leadTimeDays: z.number().int().min(0, 'Lead time cannot be negative.').max(3650, 'Lead time is at most 3,650 days.').nullable().optional(),
 }).refine((data) => Boolean(data.itemDescription.trim() || (data.itemName ?? '').trim()), {
   message: 'Item description is required.',
@@ -872,15 +888,21 @@ router.post(
             main_group_id, sub_main_group_id, indent_type_id, uom_id, hsn_code,
             item_specification, standard_rate, reorder_level, min_stock, max_stock,
             reorder_qty, gst_rate, is_active, qc_required, created_by, updated_by, source_date, source_time,
-            indent_type_source, lead_time_days, item_name, urs_require, urs_require_source, inventory_category)
+            indent_type_source, lead_time_days, item_name, urs_require, urs_require_source, inventory_category,
+            is_imported, imported_status, imported_source, imported_notes)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,COALESCE($19::boolean, FALSE),$20,$20,
                  CURRENT_DATE, to_char(now(),'HH24:MI:SS'),
                  CASE WHEN $8::bigint IS NULL THEN NULL ELSE 'MANUAL' END, $21::int, $22::text, COALESCE($23::boolean, FALSE),
                  CASE WHEN $23::boolean IS NOT NULL THEN 'MANUAL' ELSE NULL END,
-                 COALESCE($24::text, 'GENERAL'))
+                 COALESCE($24::text, 'GENERAL'),
+                 COALESCE($25::boolean, FALSE),
+                 CASE WHEN COALESCE($25::boolean, FALSE) THEN 'YES' ELSE 'NO' END,
+                 CASE WHEN $25::boolean IS NOT NULL THEN 'MANUAL' ELSE NULL END,
+                 CASE WHEN $25::boolean IS TRUE THEN 'Marked Imported on creation'
+                      WHEN $25::boolean IS FALSE THEN 'Marked Domestic on creation' ELSE '' END)
          -- qc_required: $19 is null when the request leaves it out (no QC for a new item).
          RETURNING id`,
-        [...itemParams(body, req.user!.id), body.leadTimeDays ?? null, itemName, body.ursRequire ?? false, invCat],
+        [...itemParams(body, req.user!.id), body.leadTimeDays ?? null, itemName, body.ursRequire ?? false, invCat, body.isImported ?? null],
       );
       const didLink = await linkSubMainGroupParent(tx, body.mainGroupId ?? null, body.subMainGroupId ?? null);
       await auditIn(tx, {
@@ -892,6 +914,9 @@ router.post(
 
     invalidateItemCache();
     if (linked) invalidateLookupCache();
+    if (created?.id && Number(body.reorderLevel ?? 0) > 0) {
+      kickReorderIndentCheck('REORDER_LEVEL_CHANGE', [Number(created.id)], req.user!.id);
+    }
     sendCreated(res, await queryOne(`${ITEM_SELECT} WHERE i.id = $1`, [created?.id]));
   }),
 );
@@ -936,10 +961,17 @@ router.put(
                 urs_require_source = CASE WHEN $27::boolean AND (urs_require IS DISTINCT FROM $28::boolean OR $28::boolean IS TRUE) THEN 'MANUAL' ELSE urs_require_source END,
                 lead_time_days = CASE WHEN $22::boolean THEN $23::int ELSE lead_time_days END,
                 inventory_category = COALESCE($29::text, inventory_category),
+                is_imported = CASE WHEN $30::boolean THEN $31::boolean ELSE is_imported END,
+                imported_status = CASE WHEN $30::boolean AND (is_imported IS DISTINCT FROM $31::boolean OR $31::boolean IS TRUE OR imported_status IS DISTINCT FROM 'VERIFICATION_REQUIRED')
+                                       THEN (CASE WHEN $31::boolean THEN 'YES' ELSE 'NO' END) ELSE imported_status END,
+                imported_source = CASE WHEN $30::boolean AND (is_imported IS DISTINCT FROM $31::boolean OR $31::boolean IS TRUE) THEN 'MANUAL' ELSE imported_source END,
+                imported_notes = CASE WHEN $30::boolean AND (is_imported IS DISTINCT FROM $31::boolean OR $31::boolean IS TRUE)
+                                      THEN (CASE WHEN $31::boolean THEN 'Manually marked Imported in ERP' ELSE 'Manually marked Domestic in ERP' END) ELSE imported_notes END,
                 updated_by = $20, updated_at = now()
           WHERE id = $21`,
         [...itemParams(body, req.user!.id), id, body.leadTimeDays !== undefined, body.leadTimeDays ?? null,
-         body.indentTypeId !== undefined, hasItemName, itemName, body.ursRequire !== undefined, body.ursRequire ?? false, invCat],
+         body.indentTypeId !== undefined, hasItemName, itemName, body.ursRequire !== undefined, body.ursRequire ?? false, invCat,
+         body.isImported !== undefined, body.isImported ?? false],
       );
       const didLink = await linkSubMainGroupParent(tx, body.mainGroupId ?? null, body.subMainGroupId ?? null);
       const propagated = await propagateItemToOpenDocuments(tx, id, {
@@ -959,6 +991,7 @@ router.put(
 
     invalidateItemCache();
     if (linked) invalidateLookupCache();
+    kickReorderIndentCheck('REORDER_LEVEL_CHANGE', [id], req.user!.id);
     sendOk(res, await queryOne(`${ITEM_SELECT} WHERE i.id = $1`, [id]));
   }),
 );
@@ -1015,7 +1048,25 @@ router.patch(
     });
 
     invalidateItemCache();
+    kickReorderIndentCheck('REORDER_LEVEL_CHANGE', [id], req.user!.id);
     sendOk(res, await queryOne(`${ITEM_SELECT} WHERE i.id = $1`, [id]));
+  }),
+);
+
+/* ── POST /items/classify-imported — historical audit & Col X sheet sync ────── */
+router.post(
+  '/classify-imported',
+  requirePermission('item.edit'),
+  asyncHandler(async (req, res) => {
+    const syncSheet = req.body?.syncSheet !== false;
+    const importedCodesMap = await fetchImportedMasterCodesFromSheet().catch(() => undefined);
+    const classification = await classifyAndUpdateImportedItems({ importedCodesMap, applyToDb: true });
+    let sheetSync = null;
+    if (syncSheet) {
+      sheetSync = await syncImportedItemsColXToSheet();
+    }
+    invalidateItemCache();
+    sendOk(res, { classification, sheetSync });
   }),
 );
 
